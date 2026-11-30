@@ -966,6 +966,11 @@ export type createBindingResponse413 = {
   status: 413;
 };
 
+export type createBindingResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type createBindingResponseSuccess = createBindingResponse201 & {
   headers: Headers;
 };
@@ -973,6 +978,7 @@ export type createBindingResponseError = (
   | createBindingResponse400
   | createBindingResponse409
   | createBindingResponse413
+  | createBindingResponse503
 ) & {
   headers: Headers;
 };
@@ -1046,7 +1052,7 @@ export type getBindingResponse =
   | getBindingResponseError;
 
 export const getGetBindingUrl = (id: string) => {
-  return `/api/v1/bindings/${id}`;
+  return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
 };
 
 export const getBinding = async (
@@ -1084,6 +1090,11 @@ export type updateBindingResponse413 = {
   status: 413;
 };
 
+export type updateBindingResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updateBindingResponseSuccess = updateBindingResponse200 & {
   headers: Headers;
 };
@@ -1092,6 +1103,7 @@ export type updateBindingResponseError = (
   | updateBindingResponse404
   | updateBindingResponse409
   | updateBindingResponse413
+  | updateBindingResponse503
 ) & {
   headers: Headers;
 };
@@ -1101,7 +1113,7 @@ export type updateBindingResponse =
   | updateBindingResponseError;
 
 export const getUpdateBindingUrl = (id: string) => {
-  return `/api/v1/bindings/${id}`;
+  return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
 };
 
 /**
@@ -1154,10 +1166,18 @@ export type deleteBindingResponse404 = {
   status: 404;
 };
 
+export type deleteBindingResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteBindingResponseSuccess = deleteBindingResponse200 & {
   headers: Headers;
 };
-export type deleteBindingResponseError = deleteBindingResponse404 & {
+export type deleteBindingResponseError = (
+  | deleteBindingResponse404
+  | deleteBindingResponse503
+) & {
   headers: Headers;
 };
 
@@ -1166,7 +1186,7 @@ export type deleteBindingResponse =
   | deleteBindingResponseError;
 
 export const getDeleteBindingUrl = (id: string) => {
-  return `/api/v1/bindings/${id}`;
+  return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
 };
 
 /**

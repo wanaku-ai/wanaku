@@ -6504,6 +6504,7 @@ dependencies = [
  "http",
  "nix 0.32.0",
  "openssl",
+ "percent-encoding",
  "praxis-ai-filters",
  "praxis-proxy-core",
  "praxis-proxy-filter",

@@ -501,6 +501,7 @@ mod tests {
             restrictions: Default::default(),
             cache: Default::default(),
             revision: 1,
+            cache_generation: 0,
         };
         assert!(
             profile

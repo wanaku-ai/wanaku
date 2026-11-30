@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import { beforeEach, describe, it } from 'node:test';
 import { browser, json, respondWith } from './test/browser-stub.ts';
 import { ApiError, customFetch } from './custom-fetch.ts';
+import {
+  getDeleteBindingUrl,
+  getGetBindingUrl,
+  getUpdateBindingUrl,
+} from './api/wanaku-router-api.ts';
 
 const REDIRECT_TS_KEY = 'wanaku_auth_redirect_ts';
 
@@ -33,6 +38,14 @@ describe('customFetch', () => {
     });
     assert.equal(response.status, 200);
     assert.deepEqual(response.data, [{ name: 'tool' }]);
+  });
+
+  it('constructs binding detail URLs with encoded legacy IDs', () => {
+    const id = 'a b/%2F+é?#';
+    const expected = '/api/v1/bindings/a%20b%2F%252F%2B%C3%A9%3F%23';
+    for (const getUrl of [getGetBindingUrl, getUpdateBindingUrl, getDeleteBindingUrl]) {
+      assert.equal(getUrl(id), expected);
+    }
   });
 
   it('keeps the status and message of a 404 response', async () => {

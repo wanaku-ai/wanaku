@@ -512,6 +512,7 @@ fn build_cache_key(
     CacheKey {
         binding_id: binding.id.clone(),
         binding_revision: binding.revision,
+        binding_generation: binding.cache_generation,
         resolver_scheme: secret_ref.scheme().to_owned(),
         secret_ref: secret_ref.clone(),
         purpose,
@@ -552,6 +553,7 @@ mod tests {
             restrictions: wanaku_types::credentials::binding::BindingRestrictions::default(),
             cache: wanaku_types::credentials::binding::CacheRules::default(),
             revision: 1,
+            cache_generation: 0,
         }
     }
 
@@ -624,6 +626,37 @@ mod tests {
         assert_eq!(second.audit.expiry_category, ExpiryCategory::BindingTtl);
         assert!(!format!("{:?}", second.audit).contains("fake:token"));
         assert!(broker.inflight.lock().is_ok_and(|locks| locks.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn recreated_binding_does_not_reuse_cache_at_the_same_revision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::registry::{BindingWrite, RuntimeRegistry};
+
+        let broker = CredentialBroker::new(registry());
+        let registry = RuntimeRegistry::new();
+        let mut definition = binding();
+        definition.cache.max_ttl_seconds = Some(60);
+        let original = registry.save_binding(definition.clone(), BindingWrite::Create)?;
+        let resolve = async |binding: &CredentialBinding| {
+            let credential = broker
+                .broker(
+                    binding,
+                    "fwd-a",
+                    "https://api.example.com",
+                    CredentialPurpose::Invocation,
+                    &UseScope::default(),
+                )
+                .await?;
+            Ok::<_, BrokerError>(credential.audit.outcome)
+        };
+        assert_eq!(resolve(&original).await?, ResolutionOutcome::Resolved);
+        assert!(registry.delete_binding(&definition.id)?);
+        let recreated = registry.save_binding(definition, BindingWrite::Create)?;
+        assert_eq!(original.revision, recreated.revision);
+        assert_eq!(resolve(&recreated).await?, ResolutionOutcome::Resolved);
+        assert_eq!(resolve(&recreated).await?, ResolutionOutcome::CacheHit);
+        Ok(())
     }
 
     #[tokio::test]

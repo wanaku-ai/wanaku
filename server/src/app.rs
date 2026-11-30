@@ -16,13 +16,13 @@ use tracing::info;
 use wanaku_infra::audit::InMemoryAuditStore;
 use wanaku_infra::credentials::{CredentialAuditSink, CredentialBroker};
 use wanaku_infra::metrics::MetricsStore;
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::registry::{BindingWrite, RuntimeRegistry};
 use wanaku_types::audit::{AuditHandle, AuditPersistence};
 use wanaku_types::credentials::CredentialBinding;
 use wanaku_types::feature::Feature;
 use wanaku_types::governance::GovernanceConfig;
 use wanaku_types::persistence::PersistenceBackend;
-use wanaku_types::registry::{BindingRegistry, ForwardEntry, NamespaceEntry};
+use wanaku_types::registry::{ForwardEntry, NamespaceEntry};
 
 use crate::management::WanakuManagementService;
 use crate::pipelines::{PipelineDeps, resolve_pipelines};
@@ -447,12 +447,17 @@ fn load_bindings(config: &serde_yaml::Value, registry: &RuntimeRegistry) {
                     );
                     continue;
                 }
-                info!(
-                    binding_id = %binding.id,
-                    forward_id = %binding.forward_id,
-                    "registered credential binding from config"
-                );
-                registry.register_binding(binding);
+                let id = binding.id.clone();
+                match registry.save_binding(binding, BindingWrite::Upsert) {
+                    Ok(stored) => info!(
+                        binding_id = %stored.id,
+                        forward_id = %stored.forward_id,
+                        "registered credential binding from config"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(binding_id = %id, %error, "could not register binding from config")
+                    }
+                }
             }
             Err(_) => {
                 tracing::warn!("failed to deserialize credential binding from config");
@@ -533,14 +538,15 @@ bindings:
         clippy::too_many_lines,
         reason = "checks configuration precedence across successive restarts"
     )]
-    fn startup_config_overlays_persisted_binding_updates_and_restores_deleted_ids() {
+    fn startup_config_overlays_persisted_binding_updates_and_restores_deleted_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
         use std::sync::Arc;
         use std::time::Duration;
 
         use wanaku_infra::persistence::FilePersistence;
         use wanaku_infra::registry::BindingWrite;
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir()?;
         let backend = Arc::new(FilePersistence::new(dir.path().join("registry.json")));
         let config = serde_yaml::from_str(
             r"
@@ -552,39 +558,48 @@ bindings:
     secret_refs: [env:CONFIG_TOKEN]
     allowed_purposes: [discovery]
 ",
-        )
-        .unwrap();
+        )?;
         let registry = super::build_registry(Some(backend.clone()));
         load_bindings(&config, &registry);
-        let original = registry.get_binding("b1").unwrap();
+        let original = registry
+            .get_binding("b1")
+            .ok_or("missing startup binding")?;
         let mut update = original.clone();
-        update.secret_refs = vec!["env:RUNTIME_TOKEN".to_owned().try_into().unwrap()];
-        let updated = registry.save_binding(update, BindingWrite::Update).unwrap();
-        registry.flush_persistence(Duration::from_secs(5)).unwrap();
+        update.secret_refs = vec!["env:RUNTIME_TOKEN".to_owned().try_into()?];
+        let updated = registry.save_binding(update, BindingWrite::Update)?;
+        registry.flush_persistence(Duration::from_secs(5))?;
         drop(registry);
 
         let registry = super::build_registry(Some(backend.clone()));
         load_bindings(&serde_yaml::Value::Null, &registry);
-        assert_eq!(registry.get_binding("b1"), Some(updated.clone()));
+        let restored = registry
+            .get_binding("b1")
+            .ok_or("missing persisted binding")?;
+        assert_eq!(restored.revision, updated.revision);
+        assert_eq!(restored.secret_refs, updated.secret_refs);
+        assert_ne!(restored.cache_generation, updated.cache_generation);
         load_bindings(&config, &registry);
-        let overlaid = registry.get_binding("b1").unwrap();
+        let overlaid = registry
+            .get_binding("b1")
+            .ok_or("missing overlaid binding")?;
         assert_eq!(overlaid.secret_refs, original.secret_refs);
         assert!(overlaid.revision > updated.revision);
         load_bindings(&config, &registry);
         assert_eq!(registry.get_binding("b1"), Some(overlaid));
 
-        assert!(registry.remove_binding("b1"));
-        registry.flush_persistence(Duration::from_secs(5)).unwrap();
+        assert!(registry.delete_binding("b1")?);
+        registry.flush_persistence(Duration::from_secs(5))?;
         drop(registry);
 
         let registry = super::build_registry(Some(backend));
         load_bindings(&serde_yaml::Value::Null, &registry);
         assert!(registry.get_binding("b1").is_none());
         load_bindings(&config, &registry);
-        assert_eq!(
-            registry.get_binding("b1").unwrap().secret_refs,
-            original.secret_refs
-        );
+        let recreated = registry
+            .get_binding("b1")
+            .ok_or("missing recreated binding")?;
+        assert_eq!(recreated.secret_refs, original.secret_refs);
+        Ok(())
     }
 
     #[test]

@@ -352,7 +352,7 @@ const fn delete_namespace() {}
 const fn list_bindings() {}
 
 #[utoipa::path(get, path = "/api/v1/bindings/{id}", tag = "Bindings",
-    params(("id" = String, Path, description = "Credential binding id")),
+    params(("id" = String, Path, description = "Credential binding ID, percent-encoded as one path component")),
     responses(
         (status = 200, description = "Binding found (non-secret metadata only)", body = CredentialBinding),
         (status = 404, description = "Binding not found"),
@@ -366,15 +366,16 @@ const fn get_binding() {}
     responses(
         (status = 201, description = "Credential binding created", body = WanakuResponse<CredentialBinding>),
         (status = 400, description = "Invalid credential binding definition", body = ManagementErrorResponse),
-        (status = 409, description = "Binding ID already exists or revision is exhausted", body = ManagementErrorResponse),
+        (status = 409, description = "Binding ID already exists", body = ManagementErrorResponse),
         (status = 413, description = "Request body too large", body = ManagementErrorResponse),
+        (status = 503, description = "Binding mutation unavailable", body = ManagementErrorResponse),
     )
 )]
 const fn create_binding() {}
 
 #[utoipa::path(put, path = "/api/v1/bindings/{id}", tag = "Bindings",
     description = "Replaces an existing binding definition. The body ID must match the path ID. The owning forward stays fixed.",
-    params(("id" = String, Path, description = "Credential binding id")),
+    params(("id" = String, Path, description = "Credential binding ID, percent-encoded as one path component")),
     request_body = CredentialBinding,
     responses(
         (status = 200, description = "Credential binding updated", body = WanakuResponse<CredentialBinding>),
@@ -382,16 +383,18 @@ const fn create_binding() {}
         (status = 404, description = "Binding not found", body = ManagementErrorResponse),
         (status = 409, description = "Owner changed or revision is exhausted", body = ManagementErrorResponse),
         (status = 413, description = "Request body too large", body = ManagementErrorResponse),
+        (status = 503, description = "Binding mutation unavailable", body = ManagementErrorResponse),
     )
 )]
 const fn update_binding() {}
 
 #[utoipa::path(delete, path = "/api/v1/bindings/{id}", tag = "Bindings",
     description = "Deletes a binding definition. Forward references stay in place and fail closed when used.",
-    params(("id" = String, Path, description = "Credential binding id")),
+    params(("id" = String, Path, description = "Credential binding ID, percent-encoded as one path component")),
     responses(
         (status = 200, description = "Credential binding removed", body = WanakuResponse<serde_json::Value>),
         (status = 404, description = "Binding not found", body = ManagementErrorResponse),
+        (status = 503, description = "Binding mutation unavailable", body = ManagementErrorResponse),
     )
 )]
 const fn delete_binding() {}
@@ -1507,14 +1510,18 @@ mod tests {
             (
                 "/api/v1/bindings",
                 "post",
-                &["201", "400", "409", "413"][..],
+                &["201", "400", "409", "413", "503"][..],
             ),
             (
                 "/api/v1/bindings/{id}",
                 "put",
-                &["200", "400", "404", "409", "413"][..],
+                &["200", "400", "404", "409", "413", "503"][..],
             ),
-            ("/api/v1/bindings/{id}", "delete", &["200", "404"][..]),
+            (
+                "/api/v1/bindings/{id}",
+                "delete",
+                &["200", "404", "503"][..],
+            ),
         ] {
             let operation = &value["paths"][path][method];
             for status in statuses {
@@ -1581,6 +1588,10 @@ mod tests {
         assert!(
             binding.is_some_and(|properties| properties.contains_key("secretRefs")),
             "binding must expose opaque secret references"
+        );
+        assert!(
+            binding.is_some_and(|properties| !properties.contains_key("cache_generation")),
+            "the cache generation is internal"
         );
     }
 

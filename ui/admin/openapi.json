@@ -977,7 +977,7 @@
             }
           },
           "409": {
-            "description": "Binding ID already exists or revision is exhausted",
+            "description": "Binding ID already exists",
             "content": {
               "application/json": {
                 "schema": {
@@ -988,6 +988,16 @@
           },
           "413": {
             "description": "Request body too large",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Binding mutation unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -1009,7 +1019,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "Credential binding id",
+            "description": "Credential binding ID, percent-encoded as one path component",
             "required": true,
             "schema": {
               "type": "string"
@@ -1042,7 +1052,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "Credential binding id",
+            "description": "Credential binding ID, percent-encoded as one path component",
             "required": true,
             "schema": {
               "type": "string"
@@ -1109,6 +1119,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Binding mutation unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -1122,7 +1142,7 @@
           {
             "name": "id",
             "in": "path",
-            "description": "Credential binding id",
+            "description": "Credential binding ID, percent-encoded as one path component",
             "required": true,
             "schema": {
               "type": "string"
@@ -1142,6 +1162,16 @@
           },
           "404": {
             "description": "Binding not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Binding mutation unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -3906,7 +3936,7 @@
           "revision": {
             "type": "integer",
             "format": "int64",
-            "description": "Monotonic binding revision. Any change to the binding must bump this so\ncached credentials for the old revision are never reused.",
+            "description": "Revision included in the credential cache key. Startup configuration may\nset the initial revision of a new binding (default: 0). Wanaku increments\nthe stored revision when an existing binding changes. If a startup\nchange exhausts the counter, Wanaku starts it at 1 with a new cache\nidentity. The management API assigns revisions and ignores the revision\nsupplied in write requests.",
             "minimum": 0
           },
           "secretRefs": {
@@ -6871,7 +6901,7 @@
               "revision": {
                 "type": "integer",
                 "format": "int64",
-                "description": "Monotonic binding revision. Any change to the binding must bump this so\ncached credentials for the old revision are never reused.",
+                "description": "Revision included in the credential cache key. Startup configuration may\nset the initial revision of a new binding (default: 0). Wanaku increments\nthe stored revision when an existing binding changes. If a startup\nchange exhausts the counter, Wanaku starts it at 1 with a new cache\nidentity. The management API assigns revisions and ignores the revision\nsupplied in write requests.",
                 "minimum": 0
               },
               "secretRefs": {

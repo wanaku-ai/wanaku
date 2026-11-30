@@ -36,7 +36,20 @@ export default defineConfig({
             mode: 'single',
             target: './src/api/wanaku-router-api.ts',
             schemas: './src/models',
-            client: 'fetch',
+            client: ({fetch}) => ({
+                ...fetch,
+                client: (operation, options, outputClient, output) => {
+                    if (options.pathRoute !== '/api/v1/bindings/{id}') {
+                        return fetch.client(operation, options, outputClient, output);
+                    }
+                    // Keep path encoding local to the routes that decode it.
+                    const context = {
+                        ...options.context,
+                        output: {...options.context.output, urlEncodeParameters: true},
+                    };
+                    return fetch.client(operation, {...options, context}, outputClient, output);
+                },
+            }),
             mock: false,
             override: {
                 mutator: {

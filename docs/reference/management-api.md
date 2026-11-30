@@ -326,17 +326,23 @@ Wanaku checks the labels and removes the forward in one registry operation. A co
 
 Binding responses contain metadata. Each `secretRefs` entry contains an opaque reference such as `env:API_TOKEN`. Wanaku resolves the reference when it uses the binding.
 
+Treat access to the management API as operator access. Put the management listener on a trusted network. If clients connect from outside that network, use an authenticated reverse proxy that authorizes binding writes for operators. Block direct access to the listener. See [Authentication](../operate/authentication.md).
+
 | Request | Success | Errors |
 | --- | --- | --- |
 | `GET /api/v1/bindings` | `200` with the array of bindings in `data`. | |
 | `GET /api/v1/bindings/{id}` | `200` with the binding in `data`. | `404` if the ID is absent. |
-| `POST /api/v1/bindings` | `201` with the stored binding in `data`. | `400` for an invalid definition. `409` if the ID exists or the revision is exhausted. |
+| `POST /api/v1/bindings` | `201` with the stored binding in `data`. | `400` for an invalid definition. `409` if the ID exists. |
 | `PUT /api/v1/bindings/{id}` | `200` with the stored binding in `data`. | `400` for an invalid definition or a body ID that differs from the path ID. `404` if the ID is absent. `409` if the owner changes or the revision is exhausted. |
 | `DELETE /api/v1/bindings/{id}` | `200` with `{"data":null,"error":null}`. | `404` if the ID is absent. |
 
 Write requests with bodies larger than 1 MiB return `413`. For POST and PUT, use the complete binding definition. For new IDs, use ASCII letters, digits, hyphens, underscores, periods, or tildes. The IDs `.` and `..` are invalid. Give the owning forward's name in `forwardId` and at least one purpose in `allowedPurposes`. The owner can be a forward that you plan to register. If you omit `restrictions` or `cache`, Wanaku uses their defaults. Wanaku normalizes `origin` to the scheme, host, and explicit port.
 
-Wanaku assigns the revision and ignores the revision in the request. A definition change increments the stored revision. An identical PUT keeps the revision. A recreated ID receives a new revision within the server process. Wanaku serializes binding mutations. If two creates race for an absent ID, one succeeds and the other returns `409`. Updates and deletes operate on the definition present when each operation takes effect. Among successful concurrent updates, the last one to take effect wins.
+Percent-encode the ID as one path component for GET, PUT, and DELETE. Use the original ID in the PUT body.
+
+Wanaku assigns the revision and ignores the revision in the request. A definition change increments the stored revision. An identical PUT keeps the revision. A recreated binding starts at revision `1` and receives a new cache identity. Wanaku serializes binding mutations. If two creates race for an absent ID, one succeeds and the other returns `409`. Updates and deletes operate on the definition present when each operation takes effect. Among successful concurrent updates, the last one to take effect wins.
+
+Mutation routes return `503` if Wanaku cannot prepare the mutation or queue it for persistence. Wanaku keeps the previous binding state in this case. With persistence enabled, a successful response means Wanaku queued the snapshot for an asynchronous write. See [registry persistence](../operate/persistence.md).
 
 A binding change does not rewrite forward references or trigger discovery. A discovery or invocation that uses a missing binding, an incorrect owner or origin, or a disallowed purpose or scope fails closed before sending a request upstream. A mutation can take effect after a request has already selected the previous definition. Wanaku discards a discovery result if a referenced binding changes before publication.
 

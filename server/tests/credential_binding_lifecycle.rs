@@ -15,11 +15,12 @@ use tracing::instrument::WithSubscriber as _;
 use wanaku_infra::credentials::CredentialBroker;
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
 use wanaku_types::credentials::{
-    ResolutionContext, ResolvedSecret, ResolverError, ResolverRegistry, SecretMaterial, SecretRef,
-    SecretResolver,
+    CredentialBinding, ResolutionContext, ResolvedSecret, ResolverError, ResolverRegistry,
+    SecretMaterial, SecretRef, SecretResolver,
 };
 use wanaku_types::feature::HttpContext;
 use wanaku_types::governance::{FailureBehavior, GovernanceConfig, NoMatchBehavior};
+use wanaku_types::registry::BindingRegistry;
 use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -396,6 +397,35 @@ async fn binding_update_discards_in_flight_authenticated_discovery() -> TestResu
     let tools = dispatch(app, "GET", "/api/v1/tools", None).await;
     let tools: Value = serde_json::from_slice(tools.body())?;
     assert_eq!(tools["data"], json!([]));
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_binding_id_can_be_read_updated_and_deleted() -> TestResult {
+    let app = app(Arc::new(AtomicUsize::new(0)))?;
+    let mut body = definition("https://example.net:443");
+    body["id"] = json!("legacy?#/%");
+    app.registry
+        .register_binding(serde_json::from_value::<CredentialBinding>(body.clone())?);
+    let path = "/api/v1/bindings/legacy%3F%23%2F%25";
+
+    assert_eq!(
+        dispatch(&app, "GET", path, None).await.status(),
+        StatusCode::OK
+    );
+    body["allowedPurposes"] = json!(["invocation"]);
+    let updated = dispatch(&app, "PUT", path, Some(&body)).await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let stored: Value = serde_json::from_slice(updated.body())?;
+    assert_eq!(stored["data"]["allowedPurposes"], json!(["invocation"]));
+    assert_eq!(
+        dispatch(&app, "DELETE", path, None).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        dispatch(&app, "GET", path, None).await.status(),
+        StatusCode::NOT_FOUND
+    );
     Ok(())
 }
 

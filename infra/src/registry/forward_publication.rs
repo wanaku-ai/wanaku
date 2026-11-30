@@ -78,12 +78,10 @@ pub enum ForwardPublicationError {
     ReplacementFailed(String),
 }
 
-/// Track live discovery tokens and the revisions of deleted bindings.
+/// Track tokens for live discovery requests.
 /// Remove a discovery token on mutation, including changes that restore identical values.
 #[derive(Default)]
 pub(super) struct ForwardChanges {
-    // The cache is process-local. Keep the last revision of each deleted binding.
-    pub(super) retired_binding_revisions: HashMap<String, u64>,
     pub(super) forwards: HashMap<String, Weak<()>>,
     pub(super) bindings: HashMap<String, Weak<()>>,
 }

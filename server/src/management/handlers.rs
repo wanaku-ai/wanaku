@@ -293,15 +293,18 @@ pub(super) fn handle_binding_write(
         BindingWriteError::AlreadyExists
         | BindingWriteError::OwnerChanged
         | BindingWriteError::RevisionExhausted => StatusCode::CONFLICT,
+        BindingWriteError::PersistenceUnavailable | BindingWriteError::GenerationExhausted => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
     };
     json_err(status, &error.to_string())
 }
 
 pub(super) fn handle_binding_delete(registry: &RuntimeRegistry, id: &str) -> Response<Vec<u8>> {
-    if registry.remove_binding(id) {
-        json_ok(&serde_json::Value::Null)
-    } else {
-        json_err(StatusCode::NOT_FOUND, "credential binding not found")
+    match registry.delete_binding(id) {
+        Ok(true) => json_ok(&serde_json::Value::Null),
+        Ok(false) => json_err(StatusCode::NOT_FOUND, "credential binding not found"),
+        Err(error) => json_err(StatusCode::SERVICE_UNAVAILABLE, &error.to_string()),
     }
 }
 
@@ -2291,6 +2294,7 @@ mod tests {
             restrictions: BindingRestrictions::default(),
             cache: CacheRules::default(),
             revision: 1,
+            cache_generation: 0,
         }
     }
 
@@ -2514,6 +2518,7 @@ mod tests {
                 ..CacheRules::default()
             },
             revision: 1,
+            cache_generation: 0,
         };
 
         let runtime = tokio::runtime::Builder::new_current_thread()

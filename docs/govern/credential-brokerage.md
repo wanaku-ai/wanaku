@@ -35,7 +35,7 @@ A `CredentialBinding` is a top-level resource, owned by exactly one forward. It 
 | `allowed_purposes` | array of strings | The purposes this binding may serve: `discovery`, `invocation`, or both. |
 | `restrictions` | object, optional | Additional scope restrictions. See [Scope and Restrictions](#scope-and-restrictions). |
 | `cache` | object, optional | Cache rules for resolved credentials. See [Caching and Invalidation](#caching-and-invalidation). |
-| `revision` | integer, optional | A counter in the credential cache key. Startup configuration can set the initial revision of a new binding. The default is `0`. For an existing binding, Wanaku increments the stored revision when the definition changes. For API writes, Wanaku assigns the revision and ignores the value in the request. |
+| `revision` | integer, optional | A counter in the credential cache key. Startup configuration can set the initial revision of a new binding. The default is `0`. Startup applies a changed definition with an exhausted revision by restarting its revision at `1`. For API writes, Wanaku assigns the revision and ignores the value in the request. |
 
 You can define bindings in the `wanaku.yaml` configuration file under the top-level `bindings` key, or create them through the management API. See [Configuring Credentials in wanaku.yaml](#configuring-credentials-in-wanakuyaml). The following binding injects a Bearer token that is read from the `API_TOKEN` environment variable:
 
@@ -318,7 +318,7 @@ Because of this, some restrictions deny every request:
 
 The broker caches a resolved credential only when it has an expiry: either the resolver supplies one, or the binding sets `cache.max_ttl_seconds`. When both are present, Wanaku uses the earlier of the two. When neither is present, Wanaku resolves the secret fresh on every use and never caches it.
 
-The cache key includes the binding id, the binding revision, the resolver scheme, the secret reference, the purpose, the forward id, the origin, and every scope dimension from the request (namespace, identity, governed item, operation) — whether or not the binding restricts that dimension. A cached credential is therefore never shared across scopes, origins, or purposes.
+The cache key includes the binding id, the binding revision, a process-local binding generation, the resolver scheme, the secret reference, the purpose, the forward id, the origin, and every scope dimension from the request (namespace, identity, governed item, operation) — whether or not the binding restricts that dimension. A cached credential is therefore never shared across scopes, origins, or purposes.
 
 Wanaku stops using cached credentials for new requests in these cases:
 
@@ -326,7 +326,7 @@ Wanaku stops using cached credentials for new requests in these cases:
 - The owning forward's address changes.
 - The forward is deleted.
 
-A recreated binding ID receives a new revision in the same server process. If the deleted binding's revision is exhausted, Wanaku rejects recreation of that ID until restart. A request that already selected the old definition can continue with that definition.
+A recreated binding receives a new cache identity, even if the ID and revision match a deleted definition. A request that already selected the old definition can continue with that definition.
 
 ## Security Guarantees
 
