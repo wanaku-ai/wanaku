@@ -1,16 +1,18 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::time::Duration;
 
 use http::{HeaderName, HeaderValue};
 use rmcp::{
-    ServiceError, ServiceExt as _,
+    RoleClient, ServiceError, ServiceExt as _,
     model::{
-        CallToolRequestParams, ClientConfig, ErrorCode, GetPromptRequestParams,
-        PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, ErrorCode,
+        GetPromptRequestParams, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
+        ServerJsonRpcMessage,
     },
     service::ClientInitializeError,
     transport::{
-        StreamableHttpClientTransport,
+        StreamableHttpClientTransport, Transport,
         streamable_http_client::{
             AuthRequiredError, InsufficientScopeError, StreamableHttpClientTransportConfig,
         },
@@ -18,6 +20,7 @@ use rmcp::{
 };
 use serde_json::Value;
 
+use crate::registry::ForwardAdmission;
 use wanaku_types::registry::McpServerInfo;
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -28,6 +31,9 @@ const MAX_PROMPTS: usize = 500;
 
 #[derive(Debug, thiserror::Error)]
 pub enum McpClientError {
+    #[error("forward was deleted before tool dispatch")]
+    ForwardDeleted,
+
     #[error("failed to connect to MCP server at {url}: {message}")]
     Connection { url: String, message: String },
 
@@ -81,7 +87,7 @@ impl McpClientError {
         use wanaku_types::wasm::HostErrorKind;
         match self {
             Self::Timeout { .. } => HostErrorKind::Timeout,
-            Self::Connection { .. } => HostErrorKind::Unavailable,
+            Self::Connection { .. } | Self::ForwardDeleted => HostErrorKind::Unavailable,
             Self::AuthRequired { .. } | Self::InsufficientScope { .. } => HostErrorKind::Denied,
             _ => HostErrorKind::Protocol,
         }
@@ -129,11 +135,14 @@ fn build_transport_with_headers(
     url: &str,
     headers: HashMap<HeaderName, HeaderValue>,
 ) -> impl rmcp::transport::Transport<rmcp::RoleClient> + use<> {
-    let mut config = StreamableHttpClientTransportConfig::with_uri(url);
-    if !headers.is_empty() {
-        config = config.custom_headers(headers);
-    }
-    StreamableHttpClientTransport::from_config(config)
+    StreamableHttpClientTransport::from_config(transport_config(url, headers))
+}
+
+fn transport_config(
+    url: &str,
+    headers: HashMap<HeaderName, HeaderValue>,
+) -> StreamableHttpClientTransportConfig {
+    StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers)
 }
 
 #[expect(
@@ -201,6 +210,15 @@ pub struct CallToolResponse {
     pub is_error: bool,
 }
 
+/// The inputs for one forwarded tool call.
+pub struct ToolInvocation<'a> {
+    pub address: &'a str,
+    pub tool_name: &'a str,
+    pub arguments: Value,
+    pub headers: HashMap<HeaderName, HeaderValue>,
+    pub admission: &'a ForwardAdmission,
+}
+
 /// The invocation contract for forwarded MCP operations.
 ///
 /// The terminal `tools/call`, `resources/read` and `prompts/get` filters use
@@ -210,13 +228,10 @@ pub struct CallToolResponse {
 /// the adapter. Discovery and listing calls are not part of this contract.
 #[async_trait::async_trait]
 pub trait McpInvoker: Send + Sync {
-    /// Call `tool_name` on the MCP server at `address`.
+    /// Check admission immediately before dispatching the tool request.
     async fn call_tool(
         &self,
-        address: &str,
-        tool_name: &str,
-        arguments: Value,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ToolInvocation<'_>,
     ) -> Result<CallToolResponse, McpClientError>;
 
     /// Read `resource_uri` from the MCP server at `address`.
@@ -245,12 +260,9 @@ pub struct RmcpInvoker;
 impl McpInvoker for RmcpInvoker {
     async fn call_tool(
         &self,
-        address: &str,
-        tool_name: &str,
-        arguments: Value,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ToolInvocation<'_>,
     ) -> Result<CallToolResponse, McpClientError> {
-        Box::pin(call_tool(address, tool_name, arguments, headers)).await
+        Box::pin(call_tool(request)).await
     }
 
     async fn read_resource(
@@ -273,18 +285,76 @@ impl McpInvoker for RmcpInvoker {
     }
 }
 
+/// Serialize the tool request's transport handoff with forward deletion.
+struct ToolTransport<T> {
+    inner: T,
+    admission: ForwardAdmission,
+}
+
+#[derive(Debug, thiserror::Error)]
+enum ToolTransportError {
+    #[error("forward was deleted before tool dispatch")]
+    ForwardDeleted,
+    #[error("{0}")]
+    Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl<T: Transport<RoleClient>> Transport<RoleClient> for ToolTransport<T> {
+    type Error = ToolTransportError;
+
+    fn send(
+        &mut self,
+        message: ClientJsonRpcMessage,
+    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
+        let send = if matches!(
+            &message,
+            ClientJsonRpcMessage::Request(request)
+                if matches!(request.request, ClientRequest::CallToolRequest(_))
+        ) {
+            self.admission.while_open(|| self.inner.send(message))
+        } else {
+            Ok(self.inner.send(message))
+        };
+        // The returned future does the network work after the gate is released.
+        async move {
+            send.map_err(|_| ToolTransportError::ForwardDeleted)?
+                .await
+                .map_err(|error| ToolTransportError::Transport(Box::new(error)))
+        }
+    }
+
+    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
+        self.inner.receive().await
+    }
+
+    async fn close(&mut self) -> Result<(), Self::Error> {
+        self.inner
+            .close()
+            .await
+            .map_err(|error| ToolTransportError::Transport(Box::new(error)))
+    }
+}
+
 #[expect(
     clippy::large_stack_frames,
     reason = "MCP client call with argument mapping"
 )]
-pub async fn call_tool(
-    url: &str,
-    tool_name: &str,
-    arguments: Value,
-    forward_headers: HashMap<HeaderName, HeaderValue>,
-) -> Result<CallToolResponse, McpClientError> {
-    let url = url.to_owned();
-    let transport = build_transport_with_headers(&url, forward_headers);
+pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, McpClientError> {
+    let ToolInvocation {
+        address,
+        tool_name,
+        arguments,
+        headers,
+        admission,
+    } = request;
+    admission.admit()?;
+    let url = address.to_owned();
+    let transport = ToolTransport {
+        inner: StreamableHttpClientTransport::from_config(
+            transport_config(&url, headers).reinit_on_expired_session(false),
+        ),
+        admission: admission.clone(),
+    };
 
     let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
@@ -296,14 +366,10 @@ pub async fn call_tool(
         params = params.with_arguments(args.clone());
     }
 
-    let result = tokio::time::timeout(TIMEOUT, Box::pin(client.call_tool(params)))
+    let result = tokio::time::timeout(TIMEOUT, Box::pin(client.peer().call_tool(params)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| McpClientError::CallTool {
-            url: url.clone(),
-            tool_name: tool_name.to_owned(),
-            message: call_tool_error_message(&e),
-        })?;
+        .map_err(|error| tool_dispatch_error(&url, tool_name, &error))?;
 
     let is_error = result.is_error.unwrap_or(false);
     let result = serde_json::to_value(result).map_err(|e| McpClientError::CallTool {
@@ -312,6 +378,22 @@ pub async fn call_tool(
         message: format!("unsupported MCP tool result: {e}"),
     })?;
     Ok(CallToolResponse { result, is_error })
+}
+
+fn tool_dispatch_error(url: &str, tool_name: &str, error: &ServiceError) -> McpClientError {
+    if let ServiceError::TransportSend(error) = error
+        && matches!(
+            error.error.downcast_ref::<ToolTransportError>(),
+            Some(ToolTransportError::ForwardDeleted)
+        )
+    {
+        return McpClientError::ForwardDeleted;
+    }
+    McpClientError::CallTool {
+        url: url.to_owned(),
+        tool_name: tool_name.to_owned(),
+        message: call_tool_error_message(error),
+    }
 }
 
 /// rmcp reports a result it cannot parse, such as a content block of an
@@ -770,7 +852,8 @@ fn to_values<T: serde::Serialize>(items: Vec<T>) -> Vec<Value> {
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
-    use wiremock::matchers::{body_partial_json, method};
+    use wanaku_types::registry::{ForwardRegistry, ToolRegistry};
+    use wiremock::matchers::{body_partial_json, header, method};
     use wiremock::{Mock, MockServer, Request, ResponseTemplate};
 
     use super::{McpClientError, McpInvoker as _, RmcpInvoker, list_tools};
@@ -785,6 +868,14 @@ mod tests {
         }
     }
 
+    fn initialization_reply() -> impl Fn(&Request) -> ResponseTemplate {
+        reply(json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": { "tools": {} },
+            "serverInfo": { "name": "upstream", "version": "1.0.0" }
+        }))
+    }
+
     async fn initialized_server() -> MockServer {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
@@ -792,11 +883,7 @@ mod tests {
                 "method": "initialize",
                 "params": { "protocolVersion": "2025-11-25" }
             })))
-            .respond_with(reply(json!({
-                "protocolVersion": "2025-11-25",
-                "capabilities": { "tools": {} },
-                "serverInfo": { "name": "upstream", "version": "1.0.0" }
-            })))
+            .respond_with(initialization_reply())
             .expect(1)
             .mount(&server)
             .await;
@@ -987,6 +1074,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletion_during_mcp_handshake_prevents_tool_dispatch() {
+        let server = MockServer::start().await;
+        let address = server.uri();
+        let registry = crate::registry::RuntimeRegistry::new();
+        registry.register_forward(
+            serde_json::from_value(json!({"name": "upstream", "address": address}))
+                .expect("forward"),
+        );
+        registry.register_tool(
+            serde_json::from_value(json!({
+                "name": "echo",
+                "uri": "echo",
+                "description": "echo",
+                "type": "mcp-forward",
+                "forwardId": "upstream",
+                "inputSchema": {"type": "object"}
+            }))
+            .expect("tool"),
+        );
+        let (_, admission) = registry
+            .select_tool_for_invocation("default", "echo")
+            .expect("tool selection");
+        let admission = admission.expect("forward admission");
+
+        let initialize = initialization_reply();
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(move |request: &Request| {
+                assert!(registry.remove_forward("upstream"));
+                initialize(request)
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            json!({"method": "notifications/initialized"}),
+            ResponseTemplate::new(202),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .respond_with(reply(json!({"content": []})))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        let result = RmcpInvoker
+            .call_tool(super::ToolInvocation {
+                address: &address,
+                tool_name: "echo",
+                arguments: json!({}),
+                headers: Default::default(),
+                admission: &admission,
+            })
+            .await;
+        assert!(matches!(result, Err(McpClientError::ForwardDeleted)));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn expired_session_does_not_replay_a_tool_call() {
+        let server = MockServer::start().await;
+        let initialize = initialization_reply();
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "initialize"})))
+            .respond_with(move |request: &Request| {
+                initialize(request).insert_header("mcp-session-id", "upstream-session")
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+        mount(
+            &server,
+            json!({"method": "notifications/initialized"}),
+            ResponseTemplate::new(202),
+        )
+        .await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(405))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .and(header("mcp-session-id", "upstream-session"))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let result = RmcpInvoker
+            .call_tool(super::ToolInvocation {
+                address: &server.uri(),
+                tool_name: "echo",
+                arguments: json!({}),
+                headers: Default::default(),
+                admission: &Default::default(),
+            })
+            .await;
+        assert!(matches!(result, Err(McpClientError::CallTool { .. })));
+        server.verify().await;
+    }
+
+    #[tokio::test]
     async fn forwards_complete_mixed_content_and_tool_errors() {
         for is_error in [false, true] {
             let result = json!({
@@ -1005,12 +1196,13 @@ mod tests {
             let server = tool_server(result.clone()).await;
             // Call through the production adapter that the filters use.
             let response = RmcpInvoker
-                .call_tool(
-                    &server.uri(),
-                    "route_support",
-                    json!({"message": "billing"}),
-                    Default::default(),
-                )
+                .call_tool(super::ToolInvocation {
+                    address: &server.uri(),
+                    tool_name: "route_support",
+                    arguments: json!({"message": "billing"}),
+                    headers: Default::default(),
+                    admission: &Default::default(),
+                })
                 .await
                 .expect("call tool");
             assert_eq!(response.result, result);
@@ -1021,12 +1213,13 @@ mod tests {
     #[tokio::test]
     async fn rejects_unsupported_content_without_silent_loss() {
         let server = tool_server(json!({"content": [{"type": "unknown_future_type"}]})).await;
-        let response = super::call_tool(
-            &server.uri(),
-            "route_support",
-            json!({"message": "billing"}),
-            Default::default(),
-        )
+        let response = super::call_tool(super::ToolInvocation {
+            address: &server.uri(),
+            tool_name: "route_support",
+            arguments: json!({"message": "billing"}),
+            headers: Default::default(),
+            admission: &Default::default(),
+        })
         .await
         .expect_err("unsupported content");
         assert!(matches!(
@@ -1039,12 +1232,13 @@ mod tests {
     #[tokio::test]
     async fn preserves_explicit_null_structured_content() {
         let server = tool_server(json!({"content": [], "structuredContent": null})).await;
-        let response = super::call_tool(
-            &server.uri(),
-            "route_support",
-            json!({"message": "billing"}),
-            Default::default(),
-        )
+        let response = super::call_tool(super::ToolInvocation {
+            address: &server.uri(),
+            tool_name: "route_support",
+            arguments: json!({"message": "billing"}),
+            headers: Default::default(),
+            admission: &Default::default(),
+        })
         .await
         .expect("call tool");
         assert_eq!(

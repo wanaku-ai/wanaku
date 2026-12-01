@@ -22,7 +22,7 @@ use wanaku_infra::credentials::{
     CredentialAuditRecord, CredentialAuditSink, CredentialBroker, ResolutionOutcome, record_audit,
 };
 use wanaku_infra::mcp_client::McpInvoker;
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::registry::{ForwardAdmission, RuntimeRegistry};
 
 // The redactor is shared with the forward discovery path, so it lives in
 // `wanaku-infra`. Re-export it here so filter code refers to it as
@@ -56,6 +56,8 @@ pub struct ForwardExchange {
 pub struct ForwardCredentialRequest<'a> {
     /// The owning forward (provides `forwardId` and the binding reference).
     pub forward: &'a ForwardEntry,
+    /// The pinned registration for a tool invocation.
+    pub admission: Option<&'a ForwardAdmission>,
     /// The already resolved and validated upstream address.
     pub address: &'a str,
     /// The credential purpose for this call.
@@ -207,12 +209,11 @@ async fn inject_forward_credentials_inner(
     }
 
     match broker
-        .broker(
+        .broker_with_admission(
             &binding,
-            forward.forward_id(),
-            request.address,
+            (forward.forward_id(), request.address),
             request.purpose,
-            &request.scope,
+            (&request.scope, request.admission),
         )
         .await
     {
@@ -351,6 +352,7 @@ mod tests {
     ) -> ForwardCredentialRequest<'a> {
         ForwardCredentialRequest {
             forward,
+            admission: None,
             address,
             purpose: CredentialPurpose::Invocation,
             scope: UseScope::default(),

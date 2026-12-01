@@ -70,6 +70,36 @@ fn insert_unless_taken<T>(
     }
 }
 
+/// Admission for one lifetime of a forward registration.
+#[derive(Debug, Clone, Default)]
+pub struct ForwardAdmission(Arc<Mutex<bool>>);
+
+impl ForwardAdmission {
+    fn closed(&self) -> std::sync::MutexGuard<'_, bool> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Admit a dispatch if deletion has not closed this registration.
+    pub fn admit(&self) -> Result<(), crate::mcp_client::McpClientError> {
+        self.while_open(|| ())
+    }
+
+    /// Run a synchronous handoff before deletion closes admission.
+    pub(crate) fn while_open<T>(
+        &self,
+        handoff: impl FnOnce() -> T,
+    ) -> Result<T, crate::mcp_client::McpClientError> {
+        let closed = self.closed();
+        if *closed {
+            Err(crate::mcp_client::McpClientError::ForwardDeleted)
+        } else {
+            Ok(handoff())
+        }
+    }
+}
+
 /// Shared runtime registry for the pipeline and management API, with optional persistence.
 #[derive(Clone)]
 pub struct RuntimeRegistry {
@@ -214,6 +244,36 @@ impl RuntimeRegistry {
         outcome
     }
 
+    /// Select a tool and pin its forward lifetime in the same registry operation.
+    pub fn select_tool_for_invocation(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<(ToolEntry, Option<ForwardAdmission>)> {
+        let mut changes = self.lock_namespaces();
+        let tool = self.get_tool_in_namespace(namespace, name)?;
+        let admission = tool.forward_id.as_ref().and_then(|id| {
+            self.forwards
+                .contains_key(id)
+                .then(|| changes.admissions.entry(id.clone()).or_default().clone())
+        });
+        Some((tool, admission))
+    }
+
+    /// Read the current configuration of the pinned registration.
+    pub fn forward_for_invocation(
+        &self,
+        name: &str,
+        admission: &ForwardAdmission,
+    ) -> Option<ForwardEntry> {
+        let changes = self.lock_namespaces();
+        let current = changes.admissions.get(name)?;
+        if !Arc::ptr_eq(&current.0, &admission.0) {
+            return None;
+        }
+        self.get_forward(name)
+    }
+
     /// Remove a forward and its discovered capabilities when the predicate
     /// holds for the stored entry.
     ///
@@ -228,6 +288,7 @@ impl RuntimeRegistry {
         let _persistence_guard = self.lock_persistence();
         let outcome = match self.forwards.entry(name.to_owned()) {
             dashmap::mapref::entry::Entry::Occupied(occupied) if predicate(occupied.get()) => {
+                changes.close_admission(name);
                 ConditionalRemoval::Removed(occupied.remove())
             }
             dashmap::mapref::entry::Entry::Occupied(_) => ConditionalRemoval::PreconditionFailed,
@@ -2071,16 +2132,23 @@ mod tests {
             ConditionalRemoval::NotFound
         ));
         registry.register_forward(owned_forward("a"));
+        registry.register_tool(owned_tool("echo", DEFAULT_NAMESPACE, "owned"));
+        let (_, admission) = registry
+            .select_tool_for_invocation(DEFAULT_NAMESPACE, "echo")
+            .expect("tool selection");
+        let admission = admission.expect("forward admission");
         assert!(matches!(
             registry.remove_forward_if("owned", owned_by("b")),
             ConditionalRemoval::PreconditionFailed
         ));
         assert!(registry.get_forward("owned").is_some());
+        assert!(admission.admit().is_ok());
         assert!(matches!(
             registry.remove_forward_if("owned", owned_by("a")),
             ConditionalRemoval::Removed(forward) if forward.labels["owner"] == "a"
         ));
         assert!(registry.get_forward("owned").is_none());
+        assert!(admission.admit().is_err());
     }
 
     #[test]
@@ -2128,6 +2196,49 @@ mod tests {
                     .map(|f| f.labels["owner"].clone()),
                 Some("b".to_owned())
             );
+        }
+    }
+
+    #[test]
+    fn concurrent_tool_selection_stays_bound_to_its_forward_registration() {
+        for _ in 0..64 {
+            let registry = RuntimeRegistry::new();
+            let mut tool = owned_tool("echo", DEFAULT_NAMESPACE, "owned");
+            tool.type_ = "mcp-forward".to_owned();
+            tool.description = "original".to_owned();
+            registry.register_forward(owned_forward("original"));
+            registry.register_tool(tool.clone());
+
+            let start = std::sync::Barrier::new(2);
+            let selection = std::thread::scope(|scope| {
+                let lookup = scope.spawn(|| {
+                    start.wait();
+                    registry.select_tool_for_invocation(DEFAULT_NAMESPACE, "echo")
+                });
+                start.wait();
+                assert!(registry.remove_forward("owned"));
+                registry.register_forward(owned_forward("replacement"));
+                tool.description = "replacement".to_owned();
+                registry.register_tool(tool);
+                lookup.join().expect("lookup thread")
+            });
+
+            // Nothing can be selected after removal and before the new tool is registered.
+            if let Some((tool, admission)) = selection {
+                let admission = admission.expect("forward admission");
+                let forward = registry.forward_for_invocation("owned", &admission);
+                if tool.description == "original" {
+                    assert!(forward.is_none());
+                    assert!(admission.admit().is_err());
+                } else {
+                    assert_eq!(tool.description, "replacement");
+                    assert_eq!(
+                        forward.expect("replacement forward").labels["owner"],
+                        "replacement"
+                    );
+                    assert!(admission.admit().is_ok());
+                }
+            }
         }
     }
 

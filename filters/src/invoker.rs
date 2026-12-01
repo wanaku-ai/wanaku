@@ -41,8 +41,9 @@ pub mod testing {
     use http::{HeaderName, HeaderValue};
     use praxis_filter::{FilterAction, HttpFilterContext, Request, RequestExtensions};
     use serde_json::Value;
+    use tokio::sync::Notify;
     use wanaku_infra::credentials::CredentialBroker;
-    use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, McpInvoker};
+    use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, McpInvoker, ToolInvocation};
     use wanaku_infra::registry::RuntimeRegistry;
     use wanaku_types::credentials::CredentialPurpose;
     use wanaku_types::credentials::binding::{
@@ -77,23 +78,39 @@ pub mod testing {
     pub struct RecordingInvoker {
         outcome: Result<Value, String>,
         calls: Mutex<Vec<Invocation>>,
+        tool_pause: Option<Arc<InvocationPause>>,
+    }
+
+    #[derive(Default)]
+    pub struct InvocationPause {
+        pub entered: Notify,
+        pub resume: Notify,
     }
 
     impl RecordingInvoker {
+        fn new(
+            outcome: Result<Value, String>,
+            tool_pause: Option<Arc<InvocationPause>>,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                outcome,
+                calls: Mutex::new(Vec::new()),
+                tool_pause,
+            })
+        }
+
         /// Return `value` as the upstream result for every call.
         pub fn succeeding(value: Value) -> Arc<Self> {
-            Arc::new(Self {
-                outcome: Ok(value),
-                calls: Mutex::new(Vec::new()),
-            })
+            Self::new(Ok(value), None)
         }
 
         /// Return a connection error with `message` for every call.
         pub fn failing(message: &str) -> Arc<Self> {
-            Arc::new(Self {
-                outcome: Err(message.to_owned()),
-                calls: Mutex::new(Vec::new()),
-            })
+            Self::new(Err(message.to_owned()), None)
+        }
+
+        pub fn pausing(value: Value, pause: Arc<InvocationPause>) -> Arc<Self> {
+            Self::new(Ok(value), Some(pause))
         }
 
         pub fn calls(&self) -> Vec<Invocation> {
@@ -113,18 +130,20 @@ pub mod testing {
     impl McpInvoker for RecordingInvoker {
         async fn call_tool(
             &self,
-            address: &str,
-            tool_name: &str,
-            arguments: Value,
-            headers: HashMap<HeaderName, HeaderValue>,
+            request: ToolInvocation<'_>,
         ) -> Result<CallToolResponse, McpClientError> {
+            request.admission.admit()?;
             let result = self.record(Invocation {
                 operation: crate::TOOLS_CALL,
-                address: address.to_owned(),
-                target: tool_name.to_owned(),
-                arguments: Some(arguments),
-                headers,
+                address: request.address.to_owned(),
+                target: request.tool_name.to_owned(),
+                arguments: Some(request.arguments),
+                headers: request.headers,
             })?;
+            if let Some(pause) = &self.tool_pause {
+                pause.entered.notify_one();
+                pause.resume.notified().await;
+            }
             Ok(CallToolResponse {
                 result,
                 is_error: false,

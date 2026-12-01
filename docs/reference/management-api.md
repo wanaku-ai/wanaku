@@ -311,6 +311,17 @@ You can delete or replace a static forward through this API. The change stays un
 
 ### Delete a Forward Conditionally
 
+A successful delete closes admission for tool calls to that registration. Calls
+that have not reached dispatch fail, including calls waiting for credentials or
+MCP session setup. Registering the same name again does not let those calls use
+the new registration.
+
+Wanaku admits a tool call for dispatch when it hands the request to the MCP
+transport after session setup. A call admitted before deletion can complete
+independently. The delete response does not wait for those calls. The upstream
+server can receive or execute an admitted call after the delete response.
+Wanaku does not cancel or automatically replay admitted calls on deletion.
+
 A runtime that registers its own forward can mark the forward with a label, such as `cic.instance`. A replacement instance can register the same forward name with `replace=true` before the old instance stops. To prevent the old instance from deleting the new forward, send the label as a precondition:
 
 ```bash

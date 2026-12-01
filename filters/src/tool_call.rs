@@ -4,11 +4,12 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::mcp_client::ToolInvocation;
+use wanaku_infra::registry::{ForwardAdmission, RuntimeRegistry};
 use wanaku_types::config::ENV;
 use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
-use wanaku_types::registry::{ForwardRegistry, ToolEntry, ToolRegistry};
+use wanaku_types::registry::ToolEntry;
 use wanaku_types::wasm::HostErrorKind;
 
 crate::body_filter_boilerplate!(ToolCallFilter, "wanaku_tool_call");
@@ -37,7 +38,7 @@ fn resolve_tool(
     namespace: &str,
     tool_name: &str,
     id: &serde_json::Value,
-) -> Result<ToolEntry, FilterAction> {
+) -> Result<(ToolEntry, Option<ForwardAdmission>), FilterAction> {
     let selected = ctx
         .extensions
         .get::<wanaku_types::wasm::ResolvedTool>()
@@ -50,7 +51,12 @@ fn resolve_tool(
                     .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE)
                     == namespace
         })
-        .map(|selected| selected.0.clone())
+        .map(|selected| {
+            (
+                selected.0.clone(),
+                ctx.extensions.get::<ForwardAdmission>().cloned(),
+            )
+        })
         .or_else(|| {
             // Legacy standalone filter callers have no namespace-resolution stage.
             // Once that stage ran, absence and identity must stay fixed.
@@ -63,20 +69,20 @@ fn resolve_tool(
                     .get::<wanaku_types::wasm::ResolvedTool>()
                     .is_none()
             {
-                registry.get_tool_in_namespace(namespace, tool_name)
+                registry.select_tool_for_invocation(namespace, tool_name)
             } else {
                 None
             }
         });
     match selected {
-        Some(t) => {
+        Some((t, admission)) => {
             tracing::debug!(
                 tool = %t.name,
                 uri = %t.uri,
                 type_ = %t.type_,
                 "resolved tool from registry"
             );
-            Ok(t)
+            Ok((t, admission))
         }
         None => {
             warn!(tool = %tool_name, "tool not found in registry");
@@ -103,11 +109,12 @@ fn arguments_are_object(body: &Option<Bytes>) -> bool {
         .is_some_and(|arguments| !arguments.is_object())
 }
 
-fn resolve_forward(
+fn resolve_forward<'a>(
     ctx: &HttpFilterContext<'_>,
     tool: &ToolEntry,
+    admission: Option<&'a ForwardAdmission>,
     id: &serde_json::Value,
-) -> Result<wanaku_types::registry::ForwardEntry, FilterAction> {
+) -> Result<(wanaku_types::registry::ForwardEntry, &'a ForwardAdmission), FilterAction> {
     let tool_name = tool.name.as_str();
     let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
         return Err(crate::response::json_rpc_error(
@@ -129,7 +136,11 @@ fn resolve_forward(
             "forwarded tool has no forwardId provenance",
         ));
     };
-    let Some(forward) = registry.get_forward(forward_id) else {
+    let Some((forward, admission)) = admission.and_then(|gate| {
+        registry
+            .forward_for_invocation(forward_id, gate)
+            .map(|forward| (forward, gate))
+    }) else {
         warn!(tool = %tool_name, forward_id = %forward_id, "forward not found for tool provenance");
         return Err(crate::response::json_rpc_host_error(
             id,
@@ -149,7 +160,7 @@ fn resolve_forward(
             &format!("forward unavailable for tool: {tool_name}"),
         ));
     }
-    Ok(forward)
+    Ok((forward, admission))
 }
 
 impl ToolCallFilter {
@@ -251,7 +262,8 @@ impl ToolCallFilter {
             ));
         };
 
-        let tool = match resolve_tool(ctx, registry, namespace, &tool_name, &parsed.id) {
+        let (tool, admission) = match resolve_tool(ctx, registry, namespace, &tool_name, &parsed.id)
+        {
             Ok(tool) => tool,
             Err(action) => return Ok(action),
         };
@@ -269,7 +281,12 @@ impl ToolCallFilter {
 
         if tool.is_mcp_forward() {
             return self
-                .forward_tool(ctx, &mut parsed, &tool, &conversation_id)
+                .forward_tool(
+                    ctx,
+                    &mut parsed,
+                    (&tool, admission.as_ref()),
+                    &conversation_id,
+                )
                 .await;
         }
 
@@ -288,7 +305,7 @@ impl ToolCallFilter {
         &self,
         ctx: &mut HttpFilterContext<'_>,
         parsed: &mut ParsedBody,
-        tool: &ToolEntry,
+        (tool, admission): (&ToolEntry, Option<&ForwardAdmission>),
         conversation_id: &str,
     ) -> Result<FilterAction, FilterError> {
         let tool_name = tool.name.as_str();
@@ -296,7 +313,7 @@ impl ToolCallFilter {
             .namespace
             .as_deref()
             .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
-        let forward = match resolve_forward(ctx, tool, &parsed.id) {
+        let (forward, admission) = match resolve_forward(ctx, tool, admission, &parsed.id) {
             Ok(forward) => forward,
             Err(action) => return Ok(action),
         };
@@ -335,6 +352,7 @@ impl ToolCallFilter {
         // credentials never leak into tool arguments.
         let request = crate::credentials::ForwardCredentialRequest {
             forward: &forward,
+            admission: Some(admission),
             address: &address,
             purpose: CredentialPurpose::Invocation,
             scope: UseScope {
@@ -362,7 +380,13 @@ impl ToolCallFilter {
         };
 
         let response = self
-            .handle_forwarded_call(&address, tool_name, parsed, exchange, conversation_id)
+            .handle_forwarded_call(
+                (&address, admission),
+                tool_name,
+                parsed,
+                exchange,
+                conversation_id,
+            )
             .await?;
         Ok(crate::integrity::inspect_response(
             ctx,
@@ -378,7 +402,7 @@ impl ToolCallFilter {
     )]
     async fn handle_forwarded_call(
         &self,
-        address: &str,
+        (address, admission): (&str, &ForwardAdmission),
         tool_name: &str,
         parsed: &ParsedBody,
         exchange: crate::credentials::ForwardExchange,
@@ -413,7 +437,13 @@ impl ToolCallFilter {
         let forwarded_values = forwarded_header_values(&forward_headers);
 
         match invoker
-            .call_tool(address, tool_name, arguments, forward_headers)
+            .call_tool(ToolInvocation {
+                address,
+                tool_name,
+                arguments,
+                headers: forward_headers,
+                admission,
+            })
             .await
         {
             Ok(call_result) => {
@@ -1176,16 +1206,25 @@ mod tests {
 #[cfg(test)]
 mod filter_tests {
     use std::sync::Arc;
+    use std::time::Duration;
 
-    use praxis_filter::FilterAction;
+    use praxis_filter::{FilterAction, HttpFilterContext};
     use serde_json::{Value, json};
+    use wanaku_infra::credentials::CredentialBroker;
     use wanaku_infra::registry::RuntimeRegistry;
-    use wanaku_types::registry::{FORWARD_HEADERS_LABEL, ToolEntry, ToolRegistry};
+    use wanaku_types::credentials::fake_resolver::FakeResolver;
+    use wanaku_types::credentials::resolver::{
+        ResolutionContext, ResolvedSecret, ResolverError, ResolverRegistry, SecretRef,
+        SecretResolver,
+    };
+    use wanaku_types::registry::{
+        BindingRegistry, FORWARD_HEADERS_LABEL, ForwardRegistry, ToolEntry, ToolRegistry,
+    };
 
     use super::ToolCallFilter;
     use crate::invoker::testing::{
-        ADDRESS, FORWARD_ID, Invocation, RecordingInvoker, SECRET, filter_context, registry,
-        request, response_json,
+        ADDRESS, FORWARD_ID, Invocation, InvocationPause, RecordingInvoker, SECRET, filter_context,
+        registry, request, response_json,
     };
 
     const BODY: &str = r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"echo","arguments":{"message":"hi"}}}"#;
@@ -1221,6 +1260,15 @@ mod filter_tests {
         filter.handle_body(&mut ctx, &mut body).await.unwrap()
     }
 
+    async fn pin_tool(ctx: &mut HttpFilterContext<'_>, body: &mut Option<bytes::Bytes>) {
+        ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
+        let namespace = crate::NamespaceFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        assert!(matches!(
+            namespace.on_request_body(ctx, body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+    }
+
     #[tokio::test]
     async fn missing_namespace_selection_cannot_be_replaced_after_policy_evaluation() {
         let registry = registry(None, None);
@@ -1228,16 +1276,8 @@ mod filter_tests {
         let mut request = request(&[]);
         request.uri = "/default/mcp".parse().unwrap();
         let mut ctx = filter_context(&request, crate::TOOLS_CALL, &registry, &invoker);
-        ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
-        let namespace = crate::NamespaceFilter::from_config(&serde_yaml::Value::Null).unwrap();
         let mut body = Some(bytes::Bytes::from_static(BODY.as_bytes()));
-        assert!(matches!(
-            namespace
-                .on_request_body(&mut ctx, &mut body, true)
-                .await
-                .unwrap(),
-            FilterAction::Continue
-        ));
+        pin_tool(&mut ctx, &mut body).await;
         assert!(
             ctx.extensions
                 .get::<wanaku_types::wasm::ToolResolutionComplete>()
@@ -1257,6 +1297,122 @@ mod filter_tests {
         let response = response_json(filter.handle_body(&mut ctx, &mut body).await.unwrap());
         assert_eq!(response["error"]["data"]["kind"], "not_found");
         assert!(invoker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_tool_cannot_use_a_recreated_forward() {
+        let registry = registry(None, None);
+        registry.register_tool(tool(Some(FORWARD_ID), true));
+        let original = registry.get_forward(FORWARD_ID).unwrap();
+        let invoker = RecordingInvoker::succeeding(json!({"content": []}));
+        let mut req = request(&[]);
+        req.uri = "/default/mcp".parse().unwrap();
+        let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
+        let mut body = Some(bytes::Bytes::from_static(BODY.as_bytes()));
+        pin_tool(&mut ctx, &mut body).await;
+
+        assert!(registry.remove_forward(FORWARD_ID));
+        registry.register_forward(original);
+        registry.register_tool(tool(Some(FORWARD_ID), true));
+
+        let filter = ToolCallFilter {
+            max_body_bytes: 1024,
+        };
+        let response = response_json(filter.handle_body(&mut ctx, &mut body).await.unwrap());
+        assert_eq!(response["error"]["data"]["kind"], "unavailable");
+        assert!(invoker.calls().is_empty());
+
+        let response = response_json(run(&registry, &invoker).await);
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(invoker.calls().len(), 1);
+    }
+
+    struct PausingResolver {
+        pause: Arc<InvocationPause>,
+        resolver: FakeResolver,
+    }
+
+    #[async_trait::async_trait]
+    impl SecretResolver for PausingResolver {
+        fn scheme(&self) -> &str {
+            self.resolver.scheme()
+        }
+
+        async fn resolve(
+            &self,
+            secret_ref: &SecretRef,
+            context: &ResolutionContext,
+        ) -> Result<ResolvedSecret, ResolverError> {
+            self.pause.entered.notify_one();
+            self.pause.resume.notified().await;
+            self.resolver.resolve(secret_ref, context).await
+        }
+    }
+
+    #[tokio::test]
+    async fn deletion_rejects_a_call_waiting_for_credentials() {
+        let registry = registry(Some("b1"), Some("fake:token"));
+        let mut binding = registry.get_binding("b1").unwrap();
+        binding.cache.max_ttl_seconds = Some(60);
+        registry.register_binding(binding);
+        registry.register_tool(tool(Some(FORWARD_ID), true));
+        let pause = Arc::new(InvocationPause::default());
+        let resolvers = ResolverRegistry::new().with_resolver(Arc::new(PausingResolver {
+            pause: pause.clone(),
+            resolver: FakeResolver::new().with_value("token", SECRET),
+        }));
+        let broker = Arc::new(CredentialBroker::new(resolvers));
+        let invoker = RecordingInvoker::succeeding(json!({"content": []}));
+        let req = request(&[]);
+        let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
+        ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
+        ctx.extensions.insert(broker.clone());
+        let filter = ToolCallFilter {
+            max_body_bytes: 1024,
+        };
+        let mut body = Some(bytes::Bytes::from_static(BODY.as_bytes()));
+
+        let (action, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(filter.handle_body(&mut ctx, &mut body), async {
+                pause.entered.notified().await;
+                assert!(registry.remove_forward(FORWARD_ID));
+                broker.cache().invalidate_forward(FORWARD_ID);
+                pause.resume.notify_one();
+            })
+        })
+        .await
+        .unwrap();
+
+        let response = response_json(action.unwrap());
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["error"]["data"]["kind"], "unavailable");
+        assert!(invoker.calls().is_empty());
+        assert!(broker.cache().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deletion_allows_an_active_upstream_call_to_complete() {
+        let registry = registry(None, None);
+        registry.register_tool(tool(Some(FORWARD_ID), true));
+        let pause = Arc::new(InvocationPause::default());
+        let invoker = RecordingInvoker::pausing(json!({"content": []}), pause.clone());
+
+        let (action, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(run(&registry, &invoker), async {
+                pause.entered.notified().await;
+                assert!(registry.remove_forward(FORWARD_ID));
+                let response = response_json(run(&registry, &invoker).await);
+                assert_eq!(response["error"]["data"]["kind"], "not_found");
+                pause.resume.notify_one();
+            })
+        })
+        .await
+        .unwrap();
+
+        let response = response_json(action);
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["result"]["isError"], false);
+        assert_eq!(invoker.calls().len(), 1);
     }
 
     /// Assert one call with the resolved address, target, mapped arguments, and
@@ -1409,7 +1565,6 @@ rules:
     async fn unavailable_forward_does_not_invoke() {
         let registry = registry(None, None);
         registry.register_tool(tool(Some(FORWARD_ID), true));
-        use wanaku_types::registry::ForwardRegistry as _;
         let mut forward = registry.get_forward(FORWARD_ID).unwrap();
         forward.available = false;
         registry.register_forward(forward);
@@ -1434,7 +1589,6 @@ rules:
 
     #[tokio::test]
     async fn lookup_uses_the_request_namespace() {
-        use wanaku_types::registry::ForwardRegistry as _;
         const OTHER_ADDRESS: &str = "https://other.example.com/mcp";
         let registry = registry(None, None);
         registry.register_forward(
