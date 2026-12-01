@@ -14,8 +14,20 @@ on:
       - '**.md'
       - .claude/**
       - .github/dependabot.yml
+      - .github/workflows/early-access.yml
+      - .github/workflows/lychee-links.yml
+      - .github/workflows/release.yml
+      - .github/workflows/ui-e2e-tests.yml
+      - .oss-ai-helper-rules/**
       - docs/**
       - LICENSE
+      - xtask/**
+      - deploy/**
+      - artwork/**
+      - examples/**
+      - jreleaser/**
+      - tests/**
+      - ui/**
 
 permissions:
   contents: read

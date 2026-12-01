@@ -9,7 +9,15 @@ on:
       - '**.md'
       - .claude/**
       - .github/dependabot.yml
+      - .github/workflows/early-access.yml
+      - .github/workflows/lychee-links.yml
+      - .github/workflows/release.yml
+      - .oss-ai-helper-rules/**
+      - artwork/**
+      - deploy/**
       - docs/**
+      - examples/**
+      - jreleaser/**
       - LICENSE
   push:
     branches:
@@ -20,7 +28,15 @@ on:
       - '**.md'
       - .claude/**
       - .github/dependabot.yml
+      - .github/workflows/early-access.yml
+      - .github/workflows/lychee-links.yml
+      - .github/workflows/release.yml
+      - .oss-ai-helper-rules/**
+      - artwork/**
+      - deploy/**
       - docs/**
+      - examples/**
+      - jreleaser/**
       - LICENSE
 
 permissions:
