@@ -1,19 +1,20 @@
 use crate::{SimulationDeps, SimulationLimits};
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::registry::{ForwardInventorySnapshot, RuntimeRegistry};
 use wanaku_types::registry::{
-    BindingRegistry, ForwardRegistry, NamespaceRegistry, PromptRegistry, ResourceRegistry,
-    ToolRegistry,
+    BindingRegistry, NamespaceRegistry, PromptRegistry, ResourceRegistry, ToolRegistry,
 };
 pub(crate) fn capture(
     deps: &SimulationDeps,
     limits: &SimulationLimits,
 ) -> Result<SimulationDeps, &'static str> {
     check_counts(deps, limits)?;
-    let tools = deps.registry.list_tools();
-    let resources = deps.registry.list_resources();
-    let prompts = deps.registry.list_prompts();
+    let ForwardInventorySnapshot {
+        tools,
+        resources,
+        prompts,
+        forwards,
+    } = deps.registry.forward_inventory_snapshot();
     let namespaces = deps.registry.list_namespaces();
-    let forwards = deps.registry.list_forwards();
     let bindings = deps.registry.list_bindings();
     let entries = RegistryEntries {
         tools,
@@ -101,6 +102,86 @@ fn check_counts(deps: &SimulationDeps, limits: &SimulationLimits) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn replace_inventory(registry: &RuntimeRegistry, generation: usize) {
+        use wanaku_infra::registry::{DiscoveredForward, ForwardCapabilities};
+
+        let address = format!("https://generation-{generation}.example/mcp");
+        let forward = serde_json::from_value(serde_json::json!({
+            "name": "remote", "address": address,
+        }))
+        .unwrap();
+        let request = registry.begin_forward_registration(forward, true).unwrap();
+        let names = (0..32).map(|index| format!("{generation}-{index}"));
+        let tools = names.clone().map(|name| serde_json::json!({
+            "name": name, "description": "", "uri": address, "type": "mcp-forward", "inputSchema": {},
+        })).collect();
+        let resources = names
+            .clone()
+            .map(|name| {
+                serde_json::json!({
+                    "name": name, "location": address, "type": "mcp-forward",
+                })
+            })
+            .collect();
+        let prompts = names
+            .map(|name| serde_json::json!({"name": name, "description": address}))
+            .collect();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools: serde_json::from_value(serde_json::Value::Array(tools)).unwrap(),
+                        resources: serde_json::from_value(serde_json::Value::Array(resources))
+                            .unwrap(),
+                        prompts: serde_json::from_value(serde_json::Value::Array(prompts)).unwrap(),
+                    },
+                }),
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn capture_keeps_capabilities_and_forward_from_one_publication() {
+        use std::sync::Barrier;
+        use wanaku_types::registry::ForwardRegistry;
+
+        let deps = crate::tests::deps();
+        replace_inventory(&deps.registry, 0);
+        let start = Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                start.wait();
+                for generation in 1..128 {
+                    replace_inventory(&deps.registry, generation);
+                }
+            });
+            start.wait();
+            for _ in 0..128 {
+                let registry = capture(&deps, &SimulationLimits::default())
+                    .unwrap()
+                    .registry;
+                let forward = registry.get_forward("remote").unwrap();
+                let tools = registry.list_tools();
+                let resources = registry.list_resources();
+                let prompts = registry.list_prompts();
+                assert_eq!((tools.len(), resources.len(), prompts.len()), (32, 32, 32));
+                assert!(tools.iter().all(|tool| tool.uri == forward.address));
+                assert!(
+                    resources
+                        .iter()
+                        .all(|resource| resource.location == forward.address)
+                );
+                assert!(
+                    prompts
+                        .iter()
+                        .all(|prompt| prompt.description == forward.address)
+                );
+            }
+        });
+    }
 
     #[test]
     fn virtual_members_survive_copy_regardless_of_namespace_order() {
