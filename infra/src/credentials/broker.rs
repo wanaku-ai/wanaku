@@ -248,6 +248,19 @@ impl CredentialBroker {
         purpose: CredentialPurpose,
         scope: &UseScope<'_>,
     ) -> Result<BrokeredCredential, BrokerError> {
+        self.broker_with_admission(binding, (forward_id, address), purpose, (scope, None))
+            .await
+    }
+
+    /// Resolve credentials. When admission is supplied, cache the result only
+    /// while that forward registration is open.
+    pub async fn broker_with_admission(
+        &self,
+        binding: &CredentialBinding,
+        (forward_id, address): (&str, &str),
+        purpose: CredentialPurpose,
+        (scope, admission): (&UseScope<'_>, Option<&crate::registry::ForwardAdmission>),
+    ) -> Result<BrokeredCredential, BrokerError> {
         let now = OffsetDateTime::now_utc();
         let origin = binding.origin.as_str().to_owned();
 
@@ -292,7 +305,7 @@ impl CredentialBroker {
             let key = build_cache_key(binding, purpose, forward_id, &origin, secret_ref, scope);
 
             match self
-                .resolve_one(binding, secret_ref, &key, &context, now)
+                .resolve_one(binding, secret_ref, &key, &context, (now, admission))
                 .await
             {
                 Ok(Resolved {
@@ -362,7 +375,7 @@ impl CredentialBroker {
         secret_ref: &SecretRef,
         key: &CacheKey,
         context: &ResolutionContext,
-        now: OffsetDateTime,
+        (now, admission): (OffsetDateTime, Option<&crate::registry::ForwardAdmission>),
     ) -> Result<Resolved, BrokerErrorKind> {
         if let Some((material, category)) = self.cache.get(key, now) {
             return Ok(Resolved {
@@ -396,8 +409,17 @@ impl CredentialBroker {
                     classify_expiry(resolved.expires_at(), binding.cache.max_ttl_seconds);
                 let material = resolved.into_material();
                 if let Some(expires_at) = expiry {
-                    self.cache
-                        .insert(key.clone(), material.clone(), expires_at, category);
+                    let cache = || {
+                        self.cache
+                            .insert(key.clone(), material.clone(), expires_at, category)
+                    };
+                    if let Some(admission) = admission {
+                        // Deletion closes admission before invalidating the cache.
+                        // A pending resolution must not refill it after deletion.
+                        let _ = admission.while_open(cache);
+                    } else {
+                        cache();
+                    }
                 }
                 Ok(Resolved {
                     material,

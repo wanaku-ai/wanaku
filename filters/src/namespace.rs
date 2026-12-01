@@ -1,8 +1,8 @@
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use serde_json::Value;
-use wanaku_infra::registry::RuntimeRegistry;
-use wanaku_types::registry::{NamespaceEntry, NamespaceRegistry, ToolRegistry};
+use wanaku_infra::registry::{ForwardAdmission, RuntimeRegistry};
+use wanaku_types::registry::{NamespaceEntry, NamespaceRegistry};
 
 pub use wanaku_types::metadata::NAMESPACE_METADATA_KEY;
 use wanaku_types::metadata::VIRTUAL_NAMESPACE_METADATA_KEY;
@@ -144,16 +144,20 @@ fn pin_tool(ctx: &mut HttpFilterContext<'_>) {
     ctx.extensions
         .insert(wanaku_types::wasm::ToolResolutionComplete);
     ctx.extensions.remove::<wanaku_types::wasm::ResolvedTool>();
+    ctx.extensions.remove::<ForwardAdmission>();
     let tool = ctx
         .extensions
         .get::<RuntimeRegistry>()
         .and_then(|registry| {
-            registry.get_tool_in_namespace(
+            registry.select_tool_for_invocation(
                 ctx.get_metadata(NAMESPACE_METADATA_KEY)?,
                 ctx.get_metadata(crate::MCP_NAME_KEY)?,
             )
         });
-    if let Some(tool) = tool {
+    if let Some((tool, admission)) = tool {
+        if let Some(admission) = admission {
+            ctx.extensions.insert(admission);
+        }
         ctx.extensions
             .insert(wanaku_types::wasm::ResolvedTool(tool));
     }

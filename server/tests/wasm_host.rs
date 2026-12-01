@@ -9,7 +9,7 @@ use praxis_filter::FilterAction;
 use praxis_protocol::http::pingora::context::PingoraRequestCtx;
 use serde_json::{Value, json};
 use wanaku_infra::credentials::CredentialBroker;
-use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, McpInvoker};
+use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, McpInvoker, ToolInvocation};
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
 use wanaku_types::credentials::fake_resolver::FakeResolver;
 use wanaku_types::credentials::{CredentialBinding, ResolverRegistry};
@@ -54,11 +54,16 @@ impl RecordingInvoker {
 impl McpInvoker for RecordingInvoker {
     async fn call_tool(
         &self,
-        address: &str,
-        name: &str,
-        arguments: Value,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ToolInvocation<'_>,
     ) -> Result<CallToolResponse, McpClientError> {
+        request.admission.admit()?;
+        let ToolInvocation {
+            address,
+            tool_name: name,
+            arguments,
+            headers,
+            ..
+        } = request;
         self.calls
             .lock()
             .map_err(|_| McpClientError::Connection {
@@ -485,13 +490,10 @@ impl ProtocolInvoker {
 impl McpInvoker for ProtocolInvoker {
     async fn call_tool(
         &self,
-        address: &str,
-        _name: &str,
-        _arguments: Value,
-        _headers: HashMap<HeaderName, HeaderValue>,
+        request: ToolInvocation<'_>,
     ) -> Result<CallToolResponse, McpClientError> {
         Err(McpClientError::Connection {
-            url: address.to_owned(),
+            url: request.address.to_owned(),
             message: "unexpected tool call".to_owned(),
         })
     }

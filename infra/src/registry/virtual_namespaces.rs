@@ -156,6 +156,7 @@ impl RuntimeRegistry {
         self.validate_concrete_namespace(
             forward.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE),
         )?;
+        changes.close_admission(&forward.name);
         changes.forwards.remove(&forward.name);
         self.insert_forward(forward);
         self.persist();

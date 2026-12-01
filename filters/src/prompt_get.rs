@@ -120,6 +120,7 @@ impl PromptGetFilter {
 
             let mut forward_headers: HashMap<HeaderName, HeaderValue> = HashMap::new();
             let request = crate::credentials::ForwardCredentialRequest {
+                admission: None,
                 forward: &forward,
                 address: &address,
                 purpose: CredentialPurpose::Invocation,

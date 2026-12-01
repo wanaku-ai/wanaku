@@ -78,12 +78,13 @@ pub enum ForwardPublicationError {
     ReplacementFailed(String),
 }
 
-/// Track tokens for live discovery requests.
+/// Track invocation admission and tokens for live discovery requests.
 /// Remove a discovery token on mutation, including changes that restore identical values.
 #[derive(Default)]
 pub(super) struct ForwardChanges {
     pub(super) forwards: HashMap<String, Weak<()>>,
     pub(super) bindings: HashMap<String, Weak<()>>,
+    pub(super) admissions: HashMap<String, super::ForwardAdmission>,
 }
 
 fn capture(changes: &mut HashMap<String, Weak<()>>, id: &str) -> Arc<()> {
@@ -102,6 +103,12 @@ fn is_current(changes: &HashMap<String, Weak<()>>, id: &str, generation: &Arc<()
 }
 
 impl ForwardChanges {
+    pub(super) fn close_admission(&mut self, name: &str) {
+        if let Some(admission) = self.admissions.remove(name) {
+            *admission.closed() = true;
+        }
+    }
+
     fn is_current(&self, request: &ForwardDiscoveryRequest) -> bool {
         is_current(&self.forwards, &request.target.name, &request.generation)
             && request
@@ -187,6 +194,9 @@ impl RuntimeRegistry {
             result,
             request.previous.is_some(),
         )?;
+        if request.previous.is_some() {
+            changes.close_admission(&target.name);
+        }
         changes.forwards.remove(&target.name);
         target.namespace = Some(namespace);
         self.insert_forward(target.clone());
@@ -216,8 +226,8 @@ impl RuntimeRegistry {
             }
         };
 
-        // Invocation readers resolve the owner by name without this lock.
-        // Block calls while its configuration and inventory are changing.
+        // Resource and prompt readers can look up the forward without the
+        // namespace lock. Block them while its configuration and inventory change.
         target.available = false;
         self.insert_forward(target.clone());
         let (counts, skipped) =
