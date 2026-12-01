@@ -1770,7 +1770,7 @@ export const getDeleteForwardUrl = (name: string) => {
 };
 
 /**
- * Removes a forward and the tools, resources and prompts discovered from it. A successful delete prevents pending tool calls from reaching the MCP transport. Tool calls already handed to the transport can complete independently. Add `label.<key>=<value>` query parameters to delete only when the forward has all the given labels. Without `label.*` parameters, the delete is unconditional.
+ * Removes a forward and the tools, resources and prompts discovered from it. A successful delete prevents pending tool calls from submitting an upstream HTTP POST. Tool calls whose HTTP POST was already submitted can complete independently. Add `label.<key>=<value>` query parameters to delete only when the forward has all the given labels. Without `label.*` parameters, the delete is unconditional.
  */
 export const deleteForward = async (
   name: string,
