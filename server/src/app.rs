@@ -668,3 +668,6 @@ bindings:
         assert_eq!(registry.binding_count(), 0);
     }
 }
+
+#[cfg(test)]
+mod forward_inventory_tests;

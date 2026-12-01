@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use wanaku_filters::json_rpc::{McpRequestView, RequestViewError};
+use wanaku_filters::resource_read::ResourceResolution;
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::audit::{AuditCategory, AuditDecision, AuditEvent, AuditHandle, AuditStore};
 use wanaku_types::governance::{
@@ -151,6 +152,7 @@ fn evaluate_snapshot_in_scope(
                 .extensions
                 .get::<wanaku_types::wasm::ResolvedTool>()
                 .map(|selected| &selected.0),
+            selected_resource: ctx.extensions.get::<ResourceResolution>(),
             body,
             policy: active.policy(),
             posture,
@@ -183,6 +185,7 @@ struct RequestEvaluation<'a> {
     agent: Option<&'a str>,
     concrete_namespace: Option<&'a str>,
     selected_tool: Option<&'a wanaku_types::registry::ToolEntry>,
+    selected_resource: Option<&'a ResourceResolution>,
 }
 
 struct DecisionAuditContext<'a> {
@@ -285,7 +288,13 @@ fn scoped_action_context(
     view: &McpRequestView,
 ) -> Result<ActionContext, RequestViewError> {
     let concrete = input.concrete_namespace.unwrap_or(input.namespace);
-    let mut context = action_context(input.method, concrete, view, input.registry)?;
+    let mut context = action_context_with_resource(
+        input.method,
+        concrete,
+        view,
+        input.registry,
+        input.selected_resource,
+    )?;
     match (input.method, input.selected_tool) {
         (TOOLS_CALL, Some(tool)) => context = context.with_labels(to_labels(&tool.labels)),
         _ => {}
@@ -595,10 +604,20 @@ pub fn action_context(
     view: &McpRequestView,
     registry: &RuntimeRegistry,
 ) -> Result<ActionContext, RequestViewError> {
+    action_context_with_resource(method, namespace, view, registry, None)
+}
+
+fn action_context_with_resource(
+    method: &str,
+    namespace: &str,
+    view: &McpRequestView,
+    registry: &RuntimeRegistry,
+    selected_resource: Option<&ResourceResolution>,
+) -> Result<ActionContext, RequestViewError> {
     let input = serde_json::Value::Object(view.params()?.clone());
     match method {
         TOOLS_CALL => tool_context(namespace, view, registry, input),
-        RESOURCES_READ => resource_context(namespace, view, registry, input),
+        RESOURCES_READ => resource_context(namespace, view, registry, input, selected_resource),
         PROMPTS_GET => prompt_context(namespace, view, input),
         method if crate::a2a::is_supported_method(method) => Ok(ActionContext::new(
             namespace,
@@ -634,13 +653,17 @@ fn resource_context(
     view: &McpRequestView,
     registry: &RuntimeRegistry,
     input: serde_json::Value,
+    selected: Option<&ResourceResolution>,
 ) -> Result<ActionContext, RequestViewError> {
     let request = view.resource_read()?;
-    let resource = wanaku_filters::resource_read::find_resource_in_namespace(
-        registry,
-        namespace,
-        request.uri(),
-    );
+    let resource = match selected {
+        Some(selected) => selected.entry(namespace, request.uri()).cloned(),
+        None => wanaku_filters::resource_read::find_resource_in_namespace(
+            registry,
+            namespace,
+            request.uri(),
+        ),
+    };
     let context = ActionContext::new(namespace, RESOURCES_READ, TargetType::Resource, input)
         .with_uri(request.uri());
     Ok(match resource {
@@ -830,6 +853,7 @@ mod tests {
             id: &serde_json::json!(7),
             agent: None,
             selected_tool: Some(&selected),
+            selected_resource: None,
         });
         assert_denied(action, DEFAULT_DENY_REASON_CODE);
     }
@@ -855,6 +879,7 @@ mod tests {
             id: &serde_json::json!(7),
             agent: None,
             selected_tool: None,
+            selected_resource: None,
         });
         assert!(matches!(action, FilterAction::Continue));
         Ok(())
@@ -946,6 +971,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             });
             assert_denied(action, reason);
         }
@@ -976,6 +1002,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             }),
             FilterAction::Continue
         ));
@@ -993,6 +1020,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             }),
             FilterAction::Continue
         ));
@@ -1045,6 +1073,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             },
         );
         assert!(matches!(allow_action, FilterAction::Continue));
@@ -1091,6 +1120,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             },
         );
         assert_denied(deny_action, DEFAULT_DENY_REASON_CODE);
@@ -1189,6 +1219,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             }),
             DEFAULT_DENY_REASON_CODE,
         );
@@ -1216,6 +1247,7 @@ mod tests {
                 agent: None,
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             }),
             FilterAction::Continue
         ));
@@ -1241,6 +1273,7 @@ mod tests {
             agent: None,
             concrete_namespace: None,
             selected_tool: None,
+            selected_resource: None,
         });
         assert_denied(action, INVALID_ACTION_REASON_CODE);
     }
@@ -1329,6 +1362,7 @@ mod tests {
                     agent: None,
                     concrete_namespace: None,
                     selected_tool: None,
+                    selected_resource: None,
                 }
             ),
             FilterAction::Continue
@@ -1377,6 +1411,7 @@ mod tests {
                 agent: Some("worker"),
                 concrete_namespace: None,
                 selected_tool: None,
+                selected_resource: None,
             }),
             "agent_denied",
         );
@@ -1422,6 +1457,7 @@ mod tests {
             agent: Some("worker"),
             concrete_namespace: None,
             selected_tool: None,
+            selected_resource: None,
         };
         assert!(matches!(
             evaluate_request_impl(Some(&audit), input),
@@ -1548,6 +1584,7 @@ mod tests {
             agent: None,
             concrete_namespace: None,
             selected_tool: None,
+            selected_resource: None,
         };
         let audit = DecisionAuditContext::from_http(&ctx, Some(1));
         assert_denied(

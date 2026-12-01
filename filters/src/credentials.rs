@@ -22,7 +22,7 @@ use wanaku_infra::credentials::{
     CredentialAuditRecord, CredentialAuditSink, CredentialBroker, ResolutionOutcome, record_audit,
 };
 use wanaku_infra::mcp_client::McpInvoker;
-use wanaku_infra::registry::{ForwardAdmission, RuntimeRegistry};
+use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
 
 // The redactor is shared with the forward discovery path, so it lives in
 // `wanaku-infra`. Re-export it here so filter code refers to it as
@@ -32,6 +32,50 @@ use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::credentials::injection::detect_collisions;
 use wanaku_types::registry::{BindingRegistry, ForwardEntry};
+
+pub(crate) fn require_available_forward<'a>(
+    invocation: Option<&'a ForwardInvocation>,
+    kind: &str,
+    target: &str,
+    id: &serde_json::Value,
+) -> Result<&'a ForwardInvocation, FilterAction> {
+    let status = match invocation {
+        Some(invocation) if invocation.forward.available => return Ok(invocation),
+        Some(_) => "unavailable",
+        None => "not found",
+    };
+    warn!(target, kind, status, "forward cannot serve request");
+    Err(crate::response::json_rpc_host_error(
+        id,
+        crate::response::JSONRPC_INTERNAL_ERROR,
+        wanaku_types::wasm::HostErrorKind::Unavailable,
+        &format!("forward {status} for {kind}: {target}"),
+    ))
+}
+
+/// Prepare credentials first, then admit the request immediately before invocation.
+pub(crate) async fn prepare_forward_exchange(
+    ctx: &HttpFilterContext<'_>,
+    invocation: &ForwardInvocation,
+    request: &ForwardCredentialRequest<'_>,
+    mut headers: HashMap<HeaderName, HeaderValue>,
+    invoker: Arc<dyn McpInvoker>,
+) -> Result<ForwardExchange, FilterAction> {
+    let redactor = inject_forward_credentials(ctx, request, &mut headers).await?;
+    if invocation.admission.admit().is_err() {
+        return Err(crate::response::json_rpc_host_error(
+            request.json_rpc_id,
+            crate::response::JSONRPC_INTERNAL_ERROR,
+            wanaku_types::wasm::HostErrorKind::Unavailable,
+            "forward deleted before invocation",
+        ));
+    }
+    Ok(ForwardExchange {
+        invoker,
+        headers,
+        redactor,
+    })
+}
 
 /// The transport inputs and output sanitizer for one forwarded MCP call.
 ///
@@ -56,8 +100,8 @@ pub struct ForwardExchange {
 pub struct ForwardCredentialRequest<'a> {
     /// The owning forward (provides `forwardId` and the binding reference).
     pub forward: &'a ForwardEntry,
-    /// The pinned registration for a tool invocation.
-    pub admission: Option<&'a ForwardAdmission>,
+    /// The pinned registration gates credential cache writes.
+    pub admission: Option<&'a wanaku_infra::registry::ForwardAdmission>,
     /// The already resolved and validated upstream address.
     pub address: &'a str,
     /// The credential purpose for this call.

@@ -3,9 +3,8 @@ use std::sync::MutexGuard;
 
 use wanaku_types::persistence::RegistrySnapshot;
 use wanaku_types::registry::{
-    DEFAULT_NAMESPACE, ForwardEntry, NamespaceEntry, NamespaceRegistry, PromptEntry,
-    PromptRegistry, ResourceEntry, ResourceRegistry, ToolEntry, ToolRegistry,
-    validate_namespace_name,
+    DEFAULT_NAMESPACE, ForwardEntry, NamespaceEntry, NamespaceRegistry, PromptEntry, ResourceEntry,
+    ToolEntry, validate_namespace_name,
 };
 
 use super::{ForwardChanges, RuntimeRegistry};
@@ -120,10 +119,14 @@ impl RuntimeRegistry {
         self.tools.iter().any(|entry| entry.key().0 == name)
             || self.resources.iter().any(|entry| entry.key().0 == name)
             || self.prompts.iter().any(|entry| entry.key().0 == name)
-            || self
-                .forwards
-                .iter()
-                .any(|entry| entry.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE) == name)
+            || self.forwards.iter().any(|entry| {
+                entry
+                    .forward
+                    .namespace
+                    .as_deref()
+                    .unwrap_or(DEFAULT_NAMESPACE)
+                    == name
+            })
             || self
                 .agents
                 .iter()
@@ -156,9 +159,14 @@ impl RuntimeRegistry {
         self.validate_concrete_namespace(
             forward.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE),
         )?;
-        changes.close_admission(&forward.name);
         changes.forwards.remove(&forward.name);
-        self.insert_forward(forward);
+        {
+            let _publication = self.lock_forward_publication();
+            if let Some((_, registration)) = self.forwards.remove(&forward.name) {
+                registration.close_admission();
+            }
+            self.insert_forward(forward);
+        }
         self.persist();
         Ok(())
     }
@@ -183,7 +191,7 @@ impl RuntimeRegistry {
             .virtual_members(name)
             .into_iter()
             .flat_map(|member| {
-                self.list_tools_in_namespace(&member)
+                self.list_tools_in_namespace_unlocked(&member)
                     .into_iter()
                     .map(move |mut tool| {
                         tool.name = format!("{member}/{}", tool.name);
@@ -200,7 +208,7 @@ impl RuntimeRegistry {
             .virtual_members(name)
             .into_iter()
             .flat_map(|member| {
-                self.list_resources_in_namespace(&member)
+                self.list_resources_in_namespace_unlocked(&member)
                     .into_iter()
                     .map(move |mut resource| {
                         resource.name = format!("{member}/{}", resource.name);
@@ -218,7 +226,7 @@ impl RuntimeRegistry {
             .virtual_members(name)
             .into_iter()
             .flat_map(|member| {
-                self.list_prompts_in_namespace(&member)
+                self.list_prompts_in_namespace_unlocked(&member)
                     .into_iter()
                     .map(move |mut prompt| {
                         prompt.name = format!("{member}/{}", prompt.name);
@@ -307,7 +315,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     use wanaku_types::persistence::{PersistenceBackend, PersistenceError};
-    use wanaku_types::registry::ForwardRegistry;
+    use wanaku_types::registry::{ForwardRegistry, PromptRegistry, ResourceRegistry, ToolRegistry};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
