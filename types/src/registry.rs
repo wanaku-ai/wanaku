@@ -261,8 +261,10 @@ pub struct ForwardEntry {
     pub credential_bindings: HashMap<CredentialPurpose, String>,
     /// `true` when the forward comes from `wanaku.yaml`. Wanaku registers a
     /// static forward again at each startup and does not persist it. The
-    /// management API always creates forwards with `false`.
+    /// management API creates forwards with `false`; a replacement of a static
+    /// forward stays static.
     #[serde(default, rename = "static")]
+    #[cfg_attr(feature = "openapi", schema(read_only))]
     pub is_static: bool,
 }
 

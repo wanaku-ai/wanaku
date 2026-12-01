@@ -134,7 +134,7 @@ impl App {
             settings.wanaku_config,
             &registry,
             &broker,
-            Some(audit_sink.as_ref()),
+            Some(audit_sink.clone()),
             &features,
         )?;
         for feature in &features {
@@ -307,7 +307,7 @@ fn load_config(
     wanaku_config: Option<&serde_yaml::Value>,
     wanaku_registry: &RuntimeRegistry,
     broker: &Arc<CredentialBroker>,
-    audit_sink: Option<&dyn CredentialAuditSink>,
+    audit_sink: Option<Arc<dyn CredentialAuditSink>>,
     features: &[Box<dyn Feature>],
 ) -> Result<(), String> {
     if let Some(yaml) = wanaku_config {
@@ -341,10 +341,12 @@ fn load_core_config(config: &serde_yaml::Value, registry: &RuntimeRegistry) -> R
 /// Discover every registered forward: the static forwards from `wanaku.yaml`
 /// and the forwards restored from persistence. Wanaku does not persist
 /// discovered entries, so each forward gets its inventory from its upstream.
+/// The discoveries run concurrently, so startup waits for the slowest
+/// upstream, not for the sum of their timeouts.
 fn discover_forwards(
     registry: &RuntimeRegistry,
     broker: &Arc<CredentialBroker>,
-    audit_sink: Option<&dyn CredentialAuditSink>,
+    audit_sink: Option<Arc<dyn CredentialAuditSink>>,
 ) -> Result<(), String> {
     registry.remove_orphaned_forward_entries();
     let forwards = registry.list_forwards();
@@ -356,10 +358,22 @@ fn discover_forwards(
         .build()
         .map_err(|e| format!("failed to create runtime for forward discovery: {e}"))?;
     rt.block_on(async {
-        for fwd in &forwards {
+        let mut discoveries = tokio::task::JoinSet::new();
+        for fwd in forwards {
             info!(forward = %fwd.name, "discovering from forward");
-            crate::management::discover_and_update_forward(registry, broker, audit_sink, fwd).await;
+            let (registry, broker, audit_sink) =
+                (registry.clone(), broker.clone(), audit_sink.clone());
+            discoveries.spawn(async move {
+                crate::management::discover_and_update_forward(
+                    &registry,
+                    &broker,
+                    audit_sink.as_deref(),
+                    &fwd,
+                )
+                .await;
+            });
         }
+        while discoveries.join_next().await.is_some() {}
     });
     Ok(())
 }

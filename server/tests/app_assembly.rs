@@ -663,6 +663,10 @@ fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data()
         !from_api.available,
         "discovery of the restored forward ran and failed"
     );
+    assert!(
+        from_api.status_message.is_some(),
+        "startup discovery recorded its failure on the restored forward"
+    );
     let mut tools: Vec<_> = app
         .registry
         .list_tools()

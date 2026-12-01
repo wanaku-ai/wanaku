@@ -531,15 +531,23 @@ impl RuntimeRegistry {
     }
 
     /// Remove the restored discovered entries whose forward is no longer
-    /// registered, for example a static forward removed from `wanaku.yaml`.
+    /// registered in their namespace, for example a static forward removed
+    /// from `wanaku.yaml` or moved to another namespace.
     pub fn remove_orphaned_forward_entries(&self) {
         let _guard = self.lock_namespaces();
-        let owned =
-            |forward_id: Option<&str>| forward_id.is_none_or(|id| self.forwards.contains_key(id));
+        let owned = |key: &EntryKey, forward_id: Option<&str>| {
+            forward_id.is_none_or(|id| {
+                self.forwards
+                    .get(id)
+                    .is_some_and(|forward| forward.namespace.as_deref() == Some(key.0.as_str()))
+            })
+        };
         let before = self.tools.len() + self.resources.len() + self.prompts.len();
-        self.tools.retain(|_, e| owned(e.forward_id.as_deref()));
-        self.resources.retain(|_, e| owned(e.forward_id.as_deref()));
-        self.prompts.retain(|_, e| owned(e.forward_id.as_deref()));
+        self.tools.retain(|k, e| owned(k, e.forward_id.as_deref()));
+        self.resources
+            .retain(|k, e| owned(k, e.forward_id.as_deref()));
+        self.prompts
+            .retain(|k, e| owned(k, e.forward_id.as_deref()));
         if self.tools.len() + self.resources.len() + self.prompts.len() != before {
             self.persist();
         }
@@ -2534,6 +2542,8 @@ mod tests {
         ));
         assert!(registry.set_tool_enabled(DEFAULT_NAMESPACE, "disabled", false));
         assert!(registry.set_tool_enabled(DEFAULT_NAMESPACE, "config-disabled", false));
+        registry.register_tool(owned_tool("moved", "other", "from-api"));
+        assert!(registry.set_tool_enabled("other", "moved", false));
         registry
             .flush_persistence(Duration::from_secs(2))
             .expect("persisted");
@@ -2552,12 +2562,33 @@ mod tests {
         };
         assert_eq!(
             names(&recovered),
-            ["config-disabled", "direct", "disabled"],
+            ["config-disabled", "direct", "disabled", "moved"],
             "only direct tools and disabled overrides are persisted"
         );
 
         recovered.remove_orphaned_forward_entries();
-        assert_eq!(names(&recovered), ["direct", "disabled"]);
+        assert_eq!(
+            names(&recovered),
+            ["direct", "disabled"],
+            "entries of a removed forward or of another namespace are dropped"
+        );
+    }
+
+    #[test]
+    fn replacing_a_static_forward_keeps_it_static() {
+        let registry = RuntimeRegistry::new();
+        registry.register_forward(ForwardEntry {
+            is_static: true,
+            ..sample_forward("from-config", None)
+        });
+        let replace = registry
+            .begin_forward_registration(sample_forward("from-config", None), true)
+            .expect("replacement");
+        assert!(replace.target().is_static);
+        let create = registry
+            .begin_forward_registration(sample_forward("from-api", None), false)
+            .expect("creation");
+        assert!(!create.target().is_static);
     }
 
     #[test]

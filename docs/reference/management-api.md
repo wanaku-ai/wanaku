@@ -305,7 +305,7 @@ The request body can also contain `credentialBindings`, a map from purpose (`dis
 
 ### Static Forwards
 
-A forward from `wanaku.yaml` has `"static": true`. Wanaku does not persist a static forward. Wanaku registers it again at each startup. A forward that you create through this API has `"static": false`. The API ignores a `static` value in the request body.
+A forward from `wanaku.yaml` has `"static": true`. Wanaku does not persist a static forward. Wanaku registers it again at each startup. A forward that you create through this API has `"static": false`. The API ignores a `static` value in the request body. A forward that replaces a static forward (`replace=true`) stays static.
 
 You can delete or replace a static forward through this API. The change stays until the next startup. To remove a static forward permanently, remove it from `wanaku.yaml`. See [Registry data at startup](../operate/persistence.md#registry-data-at-startup).
 
