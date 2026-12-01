@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
-use wanaku_types::registry::{ForwardRegistry, PromptRegistry};
 use wanaku_types::wasm::HostErrorKind;
 
 crate::body_filter_boilerplate!(PromptGetFilter, "wanaku_prompt_get");
@@ -77,7 +75,7 @@ impl PromptGetFilter {
             ));
         };
 
-        let Some(prompt) = registry.get_prompt_in_namespace(namespace, prompt_name) else {
+        let Some((prompt, invocation)) = registry.resolve_prompt(namespace, prompt_name) else {
             warn!(prompt = %prompt_name, "prompt not found in registry");
             return Ok(crate::response::json_rpc_host_error(
                 &parsed.id,
@@ -87,41 +85,27 @@ impl PromptGetFilter {
             ));
         };
 
-        if prompt.messages.is_empty()
-            && let Some(forward_id) = prompt.forward_id.as_deref()
-        {
-            // Resolve the current upstream address from the immutable forwardId
-            // provenance. The address can change while the forwardId stays stable.
-            let Some(forward) = registry.get_forward(forward_id) else {
-                warn!(prompt = %prompt_name, forward_id = %forward_id, "forward not found for prompt provenance");
-                return Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    HostErrorKind::Unavailable,
-                    &format!("forward not found for prompt: {prompt_name}"),
-                ));
+        if prompt.messages.is_empty() && prompt.forward_id.is_some() {
+            let invocation = match crate::credentials::require_available_forward(
+                invocation.as_ref(),
+                "prompt",
+                prompt_name,
+                &parsed.id,
+            ) {
+                Ok(invocation) => invocation,
+                Err(action) => return Ok(action),
             };
-            // A forward whose last discovery failed keeps its previous entries,
-            // but it is unavailable: refuse the call until discovery succeeds.
-            if !forward.available {
-                warn!(prompt = %prompt_name, forward_id = %forward_id, "forward unavailable for prompt provenance");
-                return Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    HostErrorKind::Unavailable,
-                    &format!("forward unavailable for prompt: {prompt_name}"),
-                ));
-            }
+            let forward = &invocation.forward;
             let address = forward.address.clone();
             let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
                 Ok(invoker) => invoker,
                 Err(action) => return Ok(action),
             };
 
-            let mut forward_headers: HashMap<HeaderName, HeaderValue> = HashMap::new();
+            let forward_headers = HashMap::new();
             let request = crate::credentials::ForwardCredentialRequest {
-                admission: None,
-                forward: &forward,
+                forward,
+                admission: Some(&invocation.admission),
                 address: &address,
                 purpose: CredentialPurpose::Invocation,
                 scope: UseScope {
@@ -132,20 +116,17 @@ impl PromptGetFilter {
                 },
                 json_rpc_id: &parsed.id,
             };
-            let redactor = match crate::credentials::inject_forward_credentials(
+            let exchange = match crate::credentials::prepare_forward_exchange(
                 ctx,
+                invocation,
                 &request,
-                &mut forward_headers,
+                forward_headers,
+                invoker,
             )
             .await
             {
-                Ok(redactor) => redactor,
+                Ok(exchange) => exchange,
                 Err(action) => return Ok(action),
-            };
-            let exchange = crate::credentials::ForwardExchange {
-                invoker,
-                headers: forward_headers,
-                redactor,
             };
 
             let response = self

@@ -283,7 +283,7 @@ When discovery fails or is incomplete, Wanaku does not publish a partial list:
 - Wanaku keeps the previous entries of the forward in the registry. A new forward has no entries.
 - Wanaku sets `available` to `false` and writes the cause to `statusMessage`.
 - The response counts are zero.
-- The `tools/call`, `resources/read`, and `prompts/get` requests for entries of an unavailable forward return a JSON-RPC error. Wanaku does not call the upstream.
+- The `tools/call`, `resources/read`, and `prompts/get` requests that resolve an entry of an unavailable forward return a JSON-RPC error. Wanaku does not call the upstream for these requests.
 - The background reconnect loop runs discovery again. When discovery succeeds, the forward becomes available again.
 
 Wanaku identifies the entries of a forward by `forwardId`, not by address. When two forwards use the same address, the discovery of one forward does not change the entries of the other forward.
@@ -299,7 +299,11 @@ A name is unique in one namespace. When a forward discovers an entry, and a diff
 
 Entries in different namespaces do not conflict. When you delete a forward, Wanaku removes only the entries that the forward owns. The entries of other forwards stay. After the owner of a name is deleted, refresh the other forward to publish its entry with that name.
 
-The publication is not atomic for concurrent readers. A concurrent reader can see the new forward status before the new entries.
+Wanaku publishes the forward record, tools, resources, and prompts together. A list request sees the complete previous inventory or the complete new inventory of each forward. A call uses the forward record from the same publication as its selected entry. During discovery, calls can continue to use the previous publication.
+
+The snapshot queued for persistence uses the same publication. The snapshot stores dynamic forward records and disabled overrides. Startup discovery restores the full inventory.
+
+Deletion closes admission for calls that are still preparing their upstream requests. Wanaku checks admission after credential resolution, before it hands the request to the upstream transport. A call admitted before deletion can finish independently.
 
 The request body can also contain `credentialBindings`, a map from purpose (`discovery`, `invocation`) to binding id. Create the definitions through the binding API or declare them in `wanaku.yaml`. See [Credential Brokerage](../govern/credential-brokerage.md#attaching-a-binding-to-a-forward).
 

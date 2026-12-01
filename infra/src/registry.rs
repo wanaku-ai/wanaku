@@ -3,13 +3,13 @@ mod virtual_namespaces;
 
 use forward_publication::ForwardChanges;
 pub use forward_publication::{
-    DiscoveredForward, ForwardCapabilities, ForwardDiscoveryRequest, ForwardPublicationError,
-    PublishedCounts, PublishedForwardUpdate,
+    DiscoveredForward, ForwardCapabilities, ForwardDiscoveryRequest, ForwardInvocation,
+    ForwardPublicationError, PublishedCounts, PublishedForwardUpdate,
 };
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
@@ -107,7 +107,10 @@ pub struct RuntimeRegistry {
     tools: Arc<DashMap<EntryKey, ToolEntry>>,
     resources: Arc<DashMap<EntryKey, ResourceEntry>>,
     prompts: Arc<DashMap<EntryKey, PromptEntry>>,
-    forwards: Arc<DashMap<String, ForwardEntry>>,
+    forwards: Arc<DashMap<String, ForwardInvocation>>,
+    // Writers acquire this after the namespace and persistence locks, and
+    // release it before persistence, callbacks, or other external work.
+    forward_publication: Arc<RwLock<()>>,
     namespaces: Arc<DashMap<String, NamespaceEntry>>,
     bindings: Arc<DashMap<String, CredentialBinding>>,
     persistence: Option<PersistenceCoordinator>,
@@ -136,6 +139,7 @@ impl RuntimeRegistry {
             resources: Arc::new(DashMap::new()),
             prompts: Arc::new(DashMap::new()),
             forwards: Arc::new(DashMap::new()),
+            forward_publication: Arc::new(RwLock::new(())),
             namespaces: Arc::new(namespaces),
             bindings: Arc::new(DashMap::new()),
             persistence: None,
@@ -250,35 +254,27 @@ impl RuntimeRegistry {
         namespace: &str,
         name: &str,
     ) -> Option<(ToolEntry, Option<ForwardAdmission>)> {
-        let mut changes = self.lock_namespaces();
-        let tool = self.get_tool_in_namespace(namespace, name)?;
-        let admission = tool.forward_id.as_ref().and_then(|id| {
-            self.forwards
-                .contains_key(id)
-                .then(|| changes.admissions.entry(id.clone()).or_default().clone())
-        });
-        Some((tool, admission))
+        self.resolve_tool(namespace, name)
+            .map(|(tool, invocation)| (tool, invocation.map(|invocation| invocation.admission)))
     }
 
-    /// Read the current configuration of the pinned registration.
+    /// Read the current configuration for an open registration.
     pub fn forward_for_invocation(
         &self,
         name: &str,
         admission: &ForwardAdmission,
     ) -> Option<ForwardEntry> {
-        let changes = self.lock_namespaces();
-        let current = changes.admissions.get(name)?;
-        if !Arc::ptr_eq(&current.0, &admission.0) {
-            return None;
-        }
-        self.get_forward(name)
+        self.read_forward_publication(|| {
+            let current = self.forwards.get(name)?;
+            Arc::ptr_eq(&current.admission.0, &admission.0).then(|| current.forward.clone())
+        })
     }
 
     /// Remove a forward and its discovered capabilities when the predicate
     /// holds for the stored entry.
     ///
-    /// The check and the removal run under one map write lock, so a
-    /// concurrent upsert of the same name cannot occur between them.
+    /// The namespace lock serializes writers. The publication lock commits
+    /// deletion, capability removal, and closure of invocation admission together.
     pub fn remove_forward_if(
         &self,
         name: &str,
@@ -286,20 +282,22 @@ impl RuntimeRegistry {
     ) -> ConditionalRemoval<ForwardEntry> {
         let mut changes = self.lock_namespaces();
         let _persistence_guard = self.lock_persistence();
-        let outcome = match self.forwards.entry(name.to_owned()) {
-            dashmap::mapref::entry::Entry::Occupied(occupied) if predicate(occupied.get()) => {
-                changes.close_admission(name);
-                ConditionalRemoval::Removed(occupied.remove())
-            }
-            dashmap::mapref::entry::Entry::Occupied(_) => ConditionalRemoval::PreconditionFailed,
-            dashmap::mapref::entry::Entry::Vacant(_) => ConditionalRemoval::NotFound,
+        let Some(forward) = self.get_forward(name) else {
+            return ConditionalRemoval::NotFound;
         };
-        if let ConditionalRemoval::Removed(forward) = &outcome {
-            changes.forwards.remove(name);
-            self.remove_forward_capabilities(forward.forward_id());
-            self.persist_locked();
+        if !predicate(&forward) {
+            return ConditionalRemoval::PreconditionFailed;
         }
-        outcome
+        {
+            let _publication = self.lock_forward_publication();
+            if let Some((_, registration)) = self.forwards.remove(name) {
+                registration.close_admission();
+            }
+            self.remove_forward_capabilities(forward.forward_id());
+        }
+        changes.forwards.remove(name);
+        self.persist_locked();
+        ConditionalRemoval::Removed(forward)
     }
 
     /// Change a stored forward only when `predicate` holds for it.
@@ -315,8 +313,8 @@ impl RuntimeRegistry {
     ) -> bool {
         let mut changes = self.lock_namespaces();
         let updated = match self.forwards.get_mut(name) {
-            Some(mut stored) if predicate(&stored) => {
-                update(&mut stored);
+            Some(mut stored) if predicate(&stored.forward) => {
+                update(&mut stored.forward);
                 true
             }
             _ => false,
@@ -598,18 +596,21 @@ impl RuntimeRegistry {
         let _guard = self.lock_namespaces();
         let owned = |key: &EntryKey, forward_id: Option<&str>| {
             forward_id.is_none_or(|id| {
-                self.forwards
-                    .get(id)
-                    .is_some_and(|forward| forward.namespace.as_deref() == Some(key.0.as_str()))
+                self.forwards.get(id).is_some_and(|forward| {
+                    forward.forward.namespace.as_deref() == Some(key.0.as_str())
+                })
             })
         };
+        let publication = self.lock_forward_publication();
         let before = self.tools.len() + self.resources.len() + self.prompts.len();
         self.tools.retain(|k, e| owned(k, e.forward_id.as_deref()));
         self.resources
             .retain(|k, e| owned(k, e.forward_id.as_deref()));
         self.prompts
             .retain(|k, e| owned(k, e.forward_id.as_deref()));
-        if self.tools.len() + self.resources.len() + self.prompts.len() != before {
+        let changed = self.tools.len() + self.resources.len() + self.prompts.len() != before;
+        drop(publication);
+        if changed {
             self.persist();
         }
     }
@@ -687,7 +688,12 @@ impl RuntimeRegistry {
                 });
         }
 
-        self.forwards.insert(forward.name.clone(), forward);
+        match self.forwards.entry(forward.name.clone()) {
+            dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().forward = forward,
+            dashmap::mapref::entry::Entry::Vacant(entry) => {
+                entry.insert(ForwardInvocation::new(forward));
+            }
+        }
     }
 }
 
@@ -925,15 +931,8 @@ impl Default for RuntimeRegistry {
     }
 }
 
-impl ToolRegistry for RuntimeRegistry {
-    fn list_tools(&self) -> Vec<ToolEntry> {
-        self.tools
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
-    }
-
-    fn list_tools_in_namespace(&self, namespace: &str) -> Vec<ToolEntry> {
+impl RuntimeRegistry {
+    fn list_tools_in_namespace_unlocked(&self, namespace: &str) -> Vec<ToolEntry> {
         match namespace.strip_prefix("virtual-ns/") {
             Some(name) => self.virtual_tools(name),
             None => self
@@ -944,11 +943,28 @@ impl ToolRegistry for RuntimeRegistry {
                 .collect(),
         }
     }
+}
+
+impl ToolRegistry for RuntimeRegistry {
+    fn list_tools(&self) -> Vec<ToolEntry> {
+        self.read_forward_publication(|| {
+            self.tools
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
+    }
+
+    fn list_tools_in_namespace(&self, namespace: &str) -> Vec<ToolEntry> {
+        self.read_forward_publication(|| self.list_tools_in_namespace_unlocked(namespace))
+    }
 
     fn get_tool(&self, namespace: &str, name: &str) -> Option<ToolEntry> {
-        self.tools
-            .get(&entry_key(namespace, name))
-            .map(|entry| entry.value().clone())
+        self.read_forward_publication(|| {
+            self.tools
+                .get(&entry_key(namespace, name))
+                .map(|entry| entry.value().clone())
+        })
     }
 
     fn get_tool_in_namespace(&self, namespace: &str, name: &str) -> Option<ToolEntry> {
@@ -1038,19 +1054,12 @@ impl ToolRegistry for RuntimeRegistry {
     }
 
     fn tool_count(&self) -> usize {
-        self.tools.len()
+        self.read_forward_publication(|| self.tools.len())
     }
 }
 
-impl ResourceRegistry for RuntimeRegistry {
-    fn list_resources(&self) -> Vec<ResourceEntry> {
-        self.resources
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
-    }
-
-    fn list_resources_in_namespace(&self, namespace: &str) -> Vec<ResourceEntry> {
+impl RuntimeRegistry {
+    fn list_resources_in_namespace_unlocked(&self, namespace: &str) -> Vec<ResourceEntry> {
         match namespace.strip_prefix("virtual-ns/") {
             Some(name) => self.virtual_resources(name),
             None => self
@@ -1061,11 +1070,28 @@ impl ResourceRegistry for RuntimeRegistry {
                 .collect(),
         }
     }
+}
+
+impl ResourceRegistry for RuntimeRegistry {
+    fn list_resources(&self) -> Vec<ResourceEntry> {
+        self.read_forward_publication(|| {
+            self.resources
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
+    }
+
+    fn list_resources_in_namespace(&self, namespace: &str) -> Vec<ResourceEntry> {
+        self.read_forward_publication(|| self.list_resources_in_namespace_unlocked(namespace))
+    }
 
     fn get_resource(&self, namespace: &str, name: &str) -> Option<ResourceEntry> {
-        self.resources
-            .get(&entry_key(namespace, name))
-            .map(|entry| entry.value().clone())
+        self.read_forward_publication(|| {
+            self.resources
+                .get(&entry_key(namespace, name))
+                .map(|entry| entry.value().clone())
+        })
     }
 
     fn get_resource_in_namespace(&self, namespace: &str, name: &str) -> Option<ResourceEntry> {
@@ -1148,19 +1174,12 @@ impl ResourceRegistry for RuntimeRegistry {
     }
 
     fn resource_count(&self) -> usize {
-        self.resources.len()
+        self.read_forward_publication(|| self.resources.len())
     }
 }
 
-impl PromptRegistry for RuntimeRegistry {
-    fn list_prompts(&self) -> Vec<PromptEntry> {
-        self.prompts
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
-    }
-
-    fn list_prompts_in_namespace(&self, namespace: &str) -> Vec<PromptEntry> {
+impl RuntimeRegistry {
+    fn list_prompts_in_namespace_unlocked(&self, namespace: &str) -> Vec<PromptEntry> {
         match namespace.strip_prefix("virtual-ns/") {
             Some(name) => self.virtual_prompts(name),
             None => self
@@ -1171,11 +1190,28 @@ impl PromptRegistry for RuntimeRegistry {
                 .collect(),
         }
     }
+}
+
+impl PromptRegistry for RuntimeRegistry {
+    fn list_prompts(&self) -> Vec<PromptEntry> {
+        self.read_forward_publication(|| {
+            self.prompts
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
+    }
+
+    fn list_prompts_in_namespace(&self, namespace: &str) -> Vec<PromptEntry> {
+        self.read_forward_publication(|| self.list_prompts_in_namespace_unlocked(namespace))
+    }
 
     fn get_prompt(&self, namespace: &str, name: &str) -> Option<PromptEntry> {
-        self.prompts
-            .get(&entry_key(namespace, name))
-            .map(|entry| entry.value().clone())
+        self.read_forward_publication(|| {
+            self.prompts
+                .get(&entry_key(namespace, name))
+                .map(|entry| entry.value().clone())
+        })
     }
 
     fn get_prompt_in_namespace(&self, namespace: &str, name: &str) -> Option<PromptEntry> {
@@ -1258,7 +1294,7 @@ impl PromptRegistry for RuntimeRegistry {
     }
 
     fn prompt_count(&self) -> usize {
-        self.prompts.len()
+        self.read_forward_publication(|| self.prompts.len())
     }
 }
 
@@ -1293,14 +1329,16 @@ impl NamespaceRegistry for RuntimeRegistry {
 
 impl ForwardRegistry for RuntimeRegistry {
     fn list_forwards(&self) -> Vec<ForwardEntry> {
-        self.forwards
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.read_forward_publication(|| {
+            self.forwards
+                .iter()
+                .map(|entry| entry.forward.clone())
+                .collect()
+        })
     }
 
     fn get_forward(&self, name: &str) -> Option<ForwardEntry> {
-        self.forwards.get(name).map(|entry| entry.value().clone())
+        self.read_forward_publication(|| self.forwards.get(name).map(|entry| entry.forward.clone()))
     }
 
     fn register_forward(&self, forward: ForwardEntry) {
@@ -2683,6 +2721,47 @@ mod tests {
             ["direct", "disabled"],
             "entries of a removed forward or of another namespace are dropped"
         );
+    }
+
+    #[test]
+    fn forward_publication_persists_the_new_registration_and_disabled_overrides() {
+        let backend = Arc::new(Backend(Mutex::new(String::new())));
+        let registry = RuntimeRegistry::with_persistence(backend.clone());
+        registry.register_forward(sample_forward("remote", None));
+        let mut tool = owned_tool("disabled", DEFAULT_NAMESPACE, "remote");
+        tool.enabled = false;
+        registry.register_tool(tool.clone());
+
+        let mut target = sample_forward("remote", Some("moved"));
+        target.address = "https://replacement.example.com/mcp".to_owned();
+        let request = registry.begin_forward_registration(target, true).unwrap();
+        tool.description = "replacement".to_owned();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools: vec![tool],
+                        resources: vec![],
+                        prompts: vec![],
+                    },
+                }),
+            )
+            .unwrap();
+        registry.flush_persistence(Duration::from_secs(2)).unwrap();
+
+        let snapshot = backend.load().unwrap();
+        let forward = registry.get_forward("remote").unwrap();
+        let tool = registry.get_tool("moved", "disabled").unwrap();
+        assert_eq!(snapshot.forwards[0].address, forward.address);
+        assert_eq!(snapshot.forwards[0].namespace, forward.namespace);
+        assert!(snapshot.forwards[0].available);
+        assert!(registry.get_tool(DEFAULT_NAMESPACE, "disabled").is_none());
+        assert_eq!(snapshot.tools.len(), 1);
+        assert_eq!(snapshot.tools[0].namespace, tool.namespace);
+        assert_eq!(snapshot.tools[0].description, tool.description);
+        assert!(!snapshot.tools[0].enabled && !tool.enabled);
     }
 
     #[test]

@@ -1,13 +1,11 @@
 use std::collections::HashMap;
 
 use bytes::Bytes;
-use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
 use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
-use wanaku_types::registry::{ForwardRegistry, ResourceRegistry};
 use wanaku_types::wasm::HostErrorKind;
 
 crate::body_filter_boilerplate!(ResourceReadFilter, "wanaku_resource_read");
@@ -55,6 +53,57 @@ fn matches_uri_template(template: &str, uri: &str) -> bool {
     pos == uri.len()
 }
 
+type ResourceSelection = (
+    wanaku_types::registry::ResourceEntry,
+    Option<ForwardInvocation>,
+);
+
+/// The result of resource selection before governance, including a missing entry.
+#[derive(Clone)]
+pub struct ResourceResolution {
+    namespace: String,
+    uri: String,
+    selection: Option<ResourceSelection>,
+}
+
+impl ResourceResolution {
+    /// The same resource entry that the terminal filter will use for this URI.
+    #[must_use]
+    pub fn entry(
+        &self,
+        namespace: &str,
+        uri: &str,
+    ) -> Option<&wanaku_types::registry::ResourceEntry> {
+        self.selection(namespace, uri).map(|(entry, _)| entry)
+    }
+
+    fn selection(&self, namespace: &str, uri: &str) -> Option<&ResourceSelection> {
+        if self.namespace == namespace && self.uri == uri {
+            self.selection.as_ref()
+        } else {
+            None
+        }
+    }
+}
+
+pub(crate) fn pin_resource(ctx: &mut HttpFilterContext<'_>, body: &Option<Bytes>) {
+    let Some(namespace) = ctx.get_metadata(crate::NAMESPACE_METADATA_KEY) else {
+        return;
+    };
+    let Some(uri) = crate::json_rpc::JsonRpcParams::parse(body).uri else {
+        return;
+    };
+    let selection = ctx
+        .extensions
+        .get::<RuntimeRegistry>()
+        .and_then(|registry| resolve_resource(registry, namespace, &uri));
+    ctx.extensions.insert(ResourceResolution {
+        namespace: namespace.to_owned(),
+        uri,
+        selection,
+    });
+}
+
 /// Resolve the registry resource used for one exact requested URI.
 ///
 /// The returned entry can use either an exact location or a URI template.
@@ -64,13 +113,23 @@ pub fn find_resource_in_namespace(
     namespace: &str,
     uri: &str,
 ) -> Option<wanaku_types::registry::ResourceEntry> {
-    registry
-        .list_resources_in_namespace(namespace)
-        .into_iter()
-        .find(|resource| {
-            (!resource.is_template() && resource.location == uri)
-                || (resource.is_template() && matches_uri_template(&resource.location, uri))
-        })
+    resolve_resource(registry, namespace, uri).map(|(resource, _)| resource)
+}
+
+fn resolve_resource(
+    registry: &RuntimeRegistry,
+    namespace: &str,
+    uri: &str,
+) -> Option<ResourceSelection> {
+    registry.resolve_resource(namespace, |resource| resource_matches(resource, uri))
+}
+
+fn resource_matches(resource: &wanaku_types::registry::ResourceEntry, uri: &str) -> bool {
+    if resource.is_template() {
+        matches_uri_template(&resource.location, uri)
+    } else {
+        resource.location == uri
+    }
 }
 
 struct ParsedBody {
@@ -137,7 +196,11 @@ impl ResourceReadFilter {
             ));
         };
 
-        let Some(resource) = find_resource_in_namespace(registry, namespace, resource_uri) else {
+        let selection = match ctx.extensions.get::<ResourceResolution>() {
+            Some(pinned) => pinned.selection(namespace, resource_uri).cloned(),
+            None => resolve_resource(registry, namespace, resource_uri),
+        };
+        let Some((resource, invocation)) = selection else {
             warn!(uri = %resource_uri, namespace = %namespace, "resource not found in registry");
             return Ok(crate::response::json_rpc_host_error(
                 &parsed.id,
@@ -148,9 +211,7 @@ impl ResourceReadFilter {
         };
 
         if resource.is_mcp_forward() {
-            // Resolve the current upstream address from the immutable forwardId
-            // provenance. The address can change while the forwardId stays stable.
-            let Some(forward_id) = resource.forward_id.as_deref() else {
+            if resource.forward_id.is_none() {
                 warn!(uri = %resource_uri, "forwarded resource missing forwardId provenance");
                 return Ok(crate::response::json_rpc_host_error(
                     &parsed.id,
@@ -158,37 +219,27 @@ impl ResourceReadFilter {
                     HostErrorKind::Unavailable,
                     "forwarded resource has no forwardId provenance",
                 ));
-            };
-            let Some(forward) = registry.get_forward(forward_id) else {
-                warn!(uri = %resource_uri, forward_id = %forward_id, "forward not found for resource provenance");
-                return Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    HostErrorKind::Unavailable,
-                    &format!("forward not found for resource: {resource_uri}"),
-                ));
-            };
-            // A forward whose last discovery failed keeps its previous entries,
-            // but it is unavailable: refuse the call until discovery succeeds.
-            if !forward.available {
-                warn!(uri = %resource_uri, forward_id = %forward_id, "forward unavailable for resource provenance");
-                return Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    HostErrorKind::Unavailable,
-                    &format!("forward unavailable for resource: {resource_uri}"),
-                ));
             }
+            let invocation = match crate::credentials::require_available_forward(
+                invocation.as_ref(),
+                "resource",
+                resource_uri,
+                &parsed.id,
+            ) {
+                Ok(invocation) => invocation,
+                Err(action) => return Ok(action),
+            };
+            let forward = &invocation.forward;
             let address = forward.address.clone();
             let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
                 Ok(invoker) => invoker,
                 Err(action) => return Ok(action),
             };
 
-            let mut forward_headers: HashMap<HeaderName, HeaderValue> = HashMap::new();
+            let forward_headers = HashMap::new();
             let request = crate::credentials::ForwardCredentialRequest {
-                admission: None,
-                forward: &forward,
+                forward,
+                admission: Some(&invocation.admission),
                 address: &address,
                 purpose: CredentialPurpose::Invocation,
                 scope: UseScope {
@@ -199,20 +250,17 @@ impl ResourceReadFilter {
                 },
                 json_rpc_id: &parsed.id,
             };
-            let redactor = match crate::credentials::inject_forward_credentials(
+            let exchange = match crate::credentials::prepare_forward_exchange(
                 ctx,
+                invocation,
                 &request,
-                &mut forward_headers,
+                forward_headers,
+                invoker,
             )
             .await
             {
-                Ok(redactor) => redactor,
+                Ok(exchange) => exchange,
                 Err(action) => return Ok(action),
-            };
-            let exchange = crate::credentials::ForwardExchange {
-                invoker,
-                headers: forward_headers,
-                redactor,
             };
 
             let response = self
@@ -494,6 +542,61 @@ mod filter_tests {
         );
         assert_eq!(response["id"], 7);
         assert_eq!(response["result"]["contents"][0]["text"], "key <redacted>");
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "resolve before replacing the complete inventory"
+    )]
+    async fn pinned_resource_uses_its_previous_registration_after_replacement() {
+        use wanaku_infra::registry::{DiscoveredForward, ForwardCapabilities};
+        use wanaku_types::registry::ForwardRegistry as _;
+
+        let registry = registry(None, None);
+        registry.register_resource(resource(Some(FORWARD_ID), true));
+        let invoker = RecordingInvoker::succeeding(json!({"uri": URI, "text": "notes"}));
+        let mut request = request(&[]);
+        request.uri = "/default/mcp".parse().unwrap();
+        let mut ctx = filter_context(&request, crate::RESOURCES_READ, &registry, &invoker);
+        let namespace = crate::NamespaceFilter::from_config(&serde_yaml::Value::Null).unwrap();
+        let mut body = Some(bytes::Bytes::from(
+            json!({
+                "jsonrpc": "2.0", "id": 7, "method": crate::RESOURCES_READ, "params": {"uri": URI}
+            })
+            .to_string(),
+        ));
+        assert!(matches!(
+            namespace
+                .on_request_body(&mut ctx, &mut body, true)
+                .await
+                .unwrap(),
+            FilterAction::Continue
+        ));
+
+        let mut forward = registry.get_forward(FORWARD_ID).unwrap();
+        forward.address = "https://replacement.example.com/mcp".to_owned();
+        let request = registry.begin_forward_registration(forward, true).unwrap();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools: vec![],
+                        resources: vec![],
+                        prompts: vec![],
+                    },
+                }),
+            )
+            .unwrap();
+
+        let filter = ResourceReadFilter {
+            max_body_bytes: 1024,
+        };
+        let response = response_json(filter.handle_body(&mut ctx, &mut body).await.unwrap());
+        assert!(response.get("result").is_some(), "{response}");
+        assert_eq!(invoker.calls()[0].address, ADDRESS);
     }
 
     #[tokio::test]

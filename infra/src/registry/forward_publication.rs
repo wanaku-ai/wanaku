@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, RwLockWriteGuard, Weak};
 
 use dashmap::DashMap;
 use wanaku_types::registry::{
@@ -8,7 +8,7 @@ use wanaku_types::registry::{
     inject_request_id_arg,
 };
 
-use super::{EntryKey, RuntimeRegistry};
+use super::{EntryKey, ForwardAdmission, RuntimeRegistry};
 
 /// An in-flight discovery request captured before contacting an upstream.
 pub struct ForwardDiscoveryRequest {
@@ -78,13 +78,106 @@ pub enum ForwardPublicationError {
     ReplacementFailed(String),
 }
 
-/// Track invocation admission and tokens for live discovery requests.
+/// Forward configuration captured with the capability selected for a request.
+#[derive(Clone)]
+pub struct ForwardInvocation {
+    pub forward: ForwardEntry,
+    pub admission: ForwardAdmission,
+}
+
+impl ForwardInvocation {
+    pub(super) fn new(forward: ForwardEntry) -> Self {
+        Self {
+            forward,
+            admission: ForwardAdmission::default(),
+        }
+    }
+
+    pub(super) fn close_admission(&self) {
+        *self.admission.closed() = true;
+    }
+}
+
+impl RuntimeRegistry {
+    pub(super) fn lock_forward_publication(&self) -> RwLockWriteGuard<'_, ()> {
+        self.forward_publication
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(super) fn read_forward_publication<T>(&self, read: impl FnOnce() -> T) -> T {
+        let _publication = self
+            .forward_publication
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        read()
+    }
+
+    fn forward_invocation(&self, owner: Option<&str>) -> Option<ForwardInvocation> {
+        self.forwards.get(owner?).map(|entry| entry.value().clone())
+    }
+
+    /// Resolve an enabled tool and its owning forward from the same publication.
+    pub fn resolve_tool(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<(ToolEntry, Option<ForwardInvocation>)> {
+        self.read_forward_publication(|| {
+            let tool = self.tools.get(&super::entry_key(namespace, name))?;
+            tool.enabled.then(|| {
+                (
+                    tool.value().clone(),
+                    self.forward_invocation(tool.forward_id.as_deref()),
+                )
+            })
+        })
+    }
+
+    /// Resolve an enabled prompt and its owning forward from the same publication.
+    pub fn resolve_prompt(
+        &self,
+        namespace: &str,
+        name: &str,
+    ) -> Option<(PromptEntry, Option<ForwardInvocation>)> {
+        self.read_forward_publication(|| {
+            let prompt = self.prompts.get(&super::entry_key(namespace, name))?;
+            prompt.enabled.then(|| {
+                (
+                    prompt.value().clone(),
+                    self.forward_invocation(prompt.forward_id.as_deref()),
+                )
+            })
+        })
+    }
+
+    /// Select an enabled resource by location or template and capture its owner.
+    /// The predicate runs under the publication read lock and must only inspect the entry.
+    pub fn resolve_resource(
+        &self,
+        namespace: &str,
+        mut matches: impl FnMut(&ResourceEntry) -> bool,
+    ) -> Option<(ResourceEntry, Option<ForwardInvocation>)> {
+        self.read_forward_publication(|| {
+            let resource = match namespace.strip_prefix("virtual-ns/") {
+                Some(name) => self.virtual_resources(name).into_iter().find(matches),
+                None => self.resources.iter().find_map(|entry| {
+                    (entry.key().0 == namespace && entry.enabled && matches(entry.value()))
+                        .then(|| entry.value().clone())
+                }),
+            }?;
+            let forward = self.forward_invocation(resource.forward_id.as_deref());
+            Some((resource, forward))
+        })
+    }
+}
+
+/// Track tokens for live discovery requests.
 /// Remove a discovery token on mutation, including changes that restore identical values.
 #[derive(Default)]
 pub(super) struct ForwardChanges {
     pub(super) forwards: HashMap<String, Weak<()>>,
     pub(super) bindings: HashMap<String, Weak<()>>,
-    pub(super) admissions: HashMap<String, super::ForwardAdmission>,
 }
 
 fn capture(changes: &mut HashMap<String, Weak<()>>, id: &str) -> Arc<()> {
@@ -103,12 +196,6 @@ fn is_current(changes: &HashMap<String, Weak<()>>, id: &str, generation: &Arc<()
 }
 
 impl ForwardChanges {
-    pub(super) fn close_admission(&mut self, name: &str) {
-        if let Some(admission) = self.admissions.remove(name) {
-            *admission.closed() = true;
-        }
-    }
-
     fn is_current(&self, request: &ForwardDiscoveryRequest) -> bool {
         is_current(&self.forwards, &request.target.name, &request.generation)
             && request
@@ -188,18 +275,10 @@ impl RuntimeRegistry {
             .map_err(ForwardPublicationError::InvalidNamespace)?;
 
         let _persistence_guard = self.lock_persistence();
-        let counts = self.apply_discovery_result(
-            &mut target,
-            &namespace,
-            result,
-            request.previous.is_some(),
-        )?;
-        if request.previous.is_some() {
-            changes.close_admission(&target.name);
-        }
-        changes.forwards.remove(&target.name);
         target.namespace = Some(namespace);
-        self.insert_forward(target.clone());
+        let counts =
+            self.apply_discovery_result(&mut target, result, request.previous.is_some())?;
+        changes.forwards.remove(&target.name);
         self.persist_locked();
         Ok(PublishedForwardUpdate {
             forward: target,
@@ -210,32 +289,20 @@ impl RuntimeRegistry {
     fn apply_discovery_result(
         &self,
         target: &mut ForwardEntry,
-        namespace: &str,
         result: Result<DiscoveredForward, String>,
         replacing: bool,
     ) -> Result<PublishedCounts, ForwardPublicationError> {
-        let discovered = match result {
-            Ok(discovered) => discovered,
-            Err(message) if replacing => {
-                return Err(ForwardPublicationError::ReplacementFailed(message));
-            }
+        match result {
+            Ok(discovered) => Ok(self.replace_forward_capabilities(target, discovered)),
+            Err(message) if replacing => Err(ForwardPublicationError::ReplacementFailed(message)),
             Err(message) => {
                 target.available = false;
                 target.status_message = Some(message);
-                return Ok(PublishedCounts::default());
+                let _publication = self.lock_forward_publication();
+                self.insert_forward(target.clone());
+                Ok(PublishedCounts::default())
             }
-        };
-
-        // Resource and prompt readers can look up the forward without the
-        // namespace lock. Block them while its configuration and inventory change.
-        target.available = false;
-        self.insert_forward(target.clone());
-        let (counts, skipped) =
-            self.replace_forward_capabilities(&target.name, namespace, discovered.capabilities);
-        target.server_info = discovered.server_info;
-        target.available = true;
-        target.status_message = skipped_status(namespace, &skipped);
-        Ok(counts)
+        }
     }
 
     pub(super) fn remove_forward_capabilities(&self, forward_id: &str) {
@@ -253,13 +320,15 @@ impl RuntimeRegistry {
     )]
     fn replace_forward_capabilities(
         &self,
-        forward_id: &str,
-        namespace: &str,
-        capabilities: ForwardCapabilities,
-    ) -> (PublishedCounts, Vec<String>) {
+        target: &mut ForwardEntry,
+        discovered: DiscoveredForward,
+    ) -> PublishedCounts {
+        let forward_id = &target.name;
+        let namespace = namespace(target);
+        let capabilities = discovered.capabilities;
         let mut skipped = Vec::new();
         let inject = self.inject_request_id.load(Ordering::Relaxed);
-        let tools = Inventory::new(&self.tools, "tool", forward_id, namespace).replace(
+        let tools = Inventory::new(&self.tools, "tool", forward_id, namespace).prepare(
             capabilities.tools,
             &mut skipped,
             |tool| (&tool.name, tool.forward_id.as_deref(), tool.enabled),
@@ -272,7 +341,7 @@ impl RuntimeRegistry {
                 }
             },
         );
-        let resources = Inventory::new(&self.resources, "resource", forward_id, namespace).replace(
+        let resources = Inventory::new(&self.resources, "resource", forward_id, namespace).prepare(
             capabilities.resources,
             &mut skipped,
             |resource| {
@@ -288,7 +357,7 @@ impl RuntimeRegistry {
                 resource.enabled = enabled;
             },
         );
-        let prompts = Inventory::new(&self.prompts, "prompt", forward_id, namespace).replace(
+        let prompts = Inventory::new(&self.prompts, "prompt", forward_id, namespace).prepare(
             capabilities.prompts,
             &mut skipped,
             |prompt| (&prompt.name, prompt.forward_id.as_deref(), prompt.enabled),
@@ -298,14 +367,17 @@ impl RuntimeRegistry {
                 prompt.enabled = enabled;
             },
         );
-        (
-            PublishedCounts {
-                tools,
-                resources,
-                prompts,
-            },
-            skipped,
-        )
+        target.status_message = skipped_status(namespace, &skipped);
+        target.server_info = discovered.server_info;
+        target.available = true;
+        let _publication = self.lock_forward_publication();
+        let counts = PublishedCounts {
+            tools: tools.apply(&self.tools),
+            resources: resources.apply(&self.resources),
+            prompts: prompts.apply(&self.prompts),
+        };
+        self.insert_forward(target.clone());
+        counts
     }
 }
 
@@ -337,35 +409,60 @@ impl<'a, T> Inventory<'a, T> {
         }
     }
 
-    fn replace(
+    /// The namespace mutex keeps owners and disabled overrides stable through commit.
+    fn prepare(
         &self,
         incoming: Vec<T>,
         skipped: &mut Vec<String>,
         metadata: InventoryMetadata<T>,
         set_metadata: impl Fn(&mut T, bool),
-    ) -> usize {
+    ) -> InventoryUpdate<T> {
         let mut disabled = HashSet::new();
-        self.entries.retain(|_, entry| {
-            let (name, owner, enabled) = metadata(entry);
-            let owned = owner == Some(self.forward_id);
-            if owned && !enabled {
-                disabled.insert(name.to_owned());
+        let mut removed = HashSet::new();
+        for entry in self.entries {
+            let (name, owner, enabled) = metadata(entry.value());
+            if owner == Some(self.forward_id) {
+                removed.insert(entry.key().clone());
+                if !enabled {
+                    disabled.insert(name.to_owned());
+                }
             }
-            !owned
-        });
+        }
 
-        let mut count = 0;
+        let mut inserted = Vec::with_capacity(incoming.len());
         for mut entry in incoming {
-            let name = metadata(&entry).0.to_owned();
-            set_metadata(&mut entry, !disabled.contains(&name));
-            let key = super::entry_key(self.namespace, &name);
-            if super::insert_unless_taken(self.entries, key, entry, |entry| metadata(entry).1)
-                .is_some()
+            let name = metadata(&entry).0;
+            let key = super::entry_key(self.namespace, name);
+            if self
+                .entries
+                .get(&key)
+                .is_some_and(|existing| metadata(existing.value()).1 != Some(self.forward_id))
             {
                 skipped.push(format!("{} {name}", self.kind));
-            } else {
-                count += 1;
+                continue;
             }
+            removed.remove(&key);
+            let enabled = !disabled.contains(name);
+            set_metadata(&mut entry, enabled);
+            inserted.push((key, entry));
+        }
+        InventoryUpdate { removed, inserted }
+    }
+}
+
+struct InventoryUpdate<T> {
+    removed: HashSet<EntryKey>,
+    inserted: Vec<(EntryKey, T)>,
+}
+
+impl<T> InventoryUpdate<T> {
+    fn apply(self, entries: &DashMap<EntryKey, T>) -> usize {
+        let count = self.inserted.len();
+        for key in self.removed {
+            entries.remove(&key);
+        }
+        for (key, entry) in self.inserted {
+            entries.insert(key, entry);
         }
         count
     }

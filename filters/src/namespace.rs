@@ -1,7 +1,7 @@
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use serde_json::Value;
-use wanaku_infra::registry::{ForwardAdmission, RuntimeRegistry};
+use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
 use wanaku_types::registry::{NamespaceEntry, NamespaceRegistry};
 
 pub use wanaku_types::metadata::NAMESPACE_METADATA_KEY;
@@ -85,7 +85,7 @@ impl NamespaceFilter {
             ));
         }
         ctx.set_metadata(NAMESPACE_METADATA_KEY, namespace);
-        pin_tool(ctx);
+        pin_invocation(ctx, body);
         Ok(FilterAction::Continue)
     }
 }
@@ -133,30 +133,35 @@ fn resolve_virtual_context(
         }
         None => ctx.set_metadata(NAMESPACE_METADATA_KEY, format!("virtual-ns/{group}")),
     }
-    pin_tool(ctx);
+    pin_invocation(ctx, body);
     Ok(FilterAction::Continue)
 }
 
-fn pin_tool(ctx: &mut HttpFilterContext<'_>) {
-    if ctx.get_metadata(crate::MCP_METHOD_KEY) != Some(crate::TOOLS_CALL) {
-        return;
+fn pin_invocation(ctx: &mut HttpFilterContext<'_>, body: &Option<Bytes>) {
+    match ctx.get_metadata(crate::MCP_METHOD_KEY) {
+        Some(crate::TOOLS_CALL) => pin_tool(ctx),
+        Some(crate::RESOURCES_READ) => crate::resource_read::pin_resource(ctx, body),
+        _ => {}
     }
+}
+
+fn pin_tool(ctx: &mut HttpFilterContext<'_>) {
     ctx.extensions
         .insert(wanaku_types::wasm::ToolResolutionComplete);
     ctx.extensions.remove::<wanaku_types::wasm::ResolvedTool>();
-    ctx.extensions.remove::<ForwardAdmission>();
-    let tool = ctx
+    ctx.extensions.remove::<ForwardInvocation>();
+    let selection = ctx
         .extensions
         .get::<RuntimeRegistry>()
         .and_then(|registry| {
-            registry.select_tool_for_invocation(
+            registry.resolve_tool(
                 ctx.get_metadata(NAMESPACE_METADATA_KEY)?,
                 ctx.get_metadata(crate::MCP_NAME_KEY)?,
             )
         });
-    if let Some((tool, admission)) = tool {
-        if let Some(admission) = admission {
-            ctx.extensions.insert(admission);
+    if let Some((tool, forward)) = selection {
+        if let Some(forward) = forward {
+            ctx.extensions.insert(forward);
         }
         ctx.extensions
             .insert(wanaku_types::wasm::ResolvedTool(tool));
