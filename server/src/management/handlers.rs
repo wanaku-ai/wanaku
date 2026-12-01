@@ -2413,6 +2413,109 @@ mod tests {
         assert_eq!(handle_forward_get(&registry, "del-fwd").status(), 404);
     }
 
+    #[tokio::test]
+    async fn forward_delete_succeeds_while_upstream_tool_response_is_pending() {
+        use serde_json::{Value, json};
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        use wanaku_infra::mcp_client::{McpInvoker, RmcpInvoker, ToolInvocation};
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let address = server.uri();
+        let registry = RuntimeRegistry::new();
+        let mut forward = cached_forward("upstream");
+        forward.address.clone_from(&address);
+        registry.register_forward(forward);
+        let mut tool = test_tool("echo");
+        tool.forward_id = Some("upstream".to_owned());
+        tool.type_ = wanaku_types::registry::MCP_FORWARD_TYPE.to_owned();
+        registry.register_tool(tool);
+        let (_, admission) = registry
+            .select_tool_for_invocation("default", "echo")
+            .expect("tool selection");
+        let admission = admission.expect("forward admission");
+
+        let reply = |request: &Request, result: Value| {
+            let request: Value = serde_json::from_slice(&request.body).expect("JSON-RPC request");
+            ResponseTemplate::new(200)
+                .set_body_json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
+        };
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "method": "initialize" })))
+            .respond_with(move |request: &Request| {
+                reply(
+                    request,
+                    json!({
+                        "protocolVersion": "2025-11-25",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "upstream", "version": "1.0.0" }
+                    }),
+                )
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(
+                json!({ "method": "notifications/initialized" }),
+            ))
+            .respond_with(ResponseTemplate::new(202))
+            .mount(&server)
+            .await;
+
+        let received = Arc::new(Notify::new());
+        let (release, response_pending) = mpsc::channel();
+        let response_pending = Mutex::new(response_pending);
+        let received_by_upstream = Arc::clone(&received);
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({ "method": "tools/call" })))
+            .respond_with(move |request: &Request| {
+                received_by_upstream.notify_one();
+                // Wiremock serves requests on its own thread.
+                response_pending
+                    .lock()
+                    .expect("response barrier")
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("release upstream response after deletion");
+                reply(
+                    request,
+                    json!({"content": [{"type": "text", "text": "echo"}]}),
+                )
+            })
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let call = RmcpInvoker.call_tool(ToolInvocation {
+            address: &address,
+            tool_name: "echo",
+            arguments: json!({}),
+            headers: Default::default(),
+            admission: &admission,
+        });
+        let delete = async {
+            received.notified().await;
+            let response = tokio::task::spawn_blocking(move || {
+                handle_forward_delete(&registry, &test_broker(), "upstream", None)
+            })
+            .await
+            .expect("deletion task");
+            assert_eq!(response.status(), http::StatusCode::OK);
+            release
+                .send(())
+                .expect("upstream response is still pending");
+        };
+        let (result, ()) =
+            tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(call, delete) })
+                .await
+                .expect("deletion and tool call complete");
+        let call_result = result.expect("admitted call completes");
+        assert_eq!(call_result.result["content"][0]["text"], "echo");
+        server.verify().await;
+    }
+
     #[test]
     fn forward_delete_nonexistent_returns_404() {
         let registry = RuntimeRegistry::new();

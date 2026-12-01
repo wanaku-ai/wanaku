@@ -1,24 +1,28 @@
 use std::collections::HashMap;
-use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
-use http::{HeaderName, HeaderValue};
+use futures::stream::BoxStream;
+use http::{HeaderName, HeaderValue, StatusCode};
 use rmcp::{
-    RoleClient, ServiceError, ServiceExt as _,
+    ServiceError, ServiceExt as _,
     model::{
         CallToolRequestParams, ClientConfig, ClientJsonRpcMessage, ClientRequest, ErrorCode,
         GetPromptRequestParams, PaginatedRequestParams, ProtocolVersion, ReadResourceRequestParams,
-        ServerJsonRpcMessage,
     },
     service::ClientInitializeError,
     transport::{
-        StreamableHttpClientTransport, Transport,
+        StreamableHttpClientTransport,
         streamable_http_client::{
-            AuthRequiredError, InsufficientScopeError, StreamableHttpClientTransportConfig,
+            AuthRequiredError, InsufficientScopeError, SseError, StreamableHttpClient,
+            StreamableHttpClientTransportConfig, StreamableHttpError, StreamableHttpPostResponse,
+            StreamableHttpResponseLimits,
         },
     },
 };
 use serde_json::Value;
+use sse_stream::Sse;
+use tokio_util::task::AbortOnDropHandle;
 
 use crate::registry::ForwardAdmission;
 use wanaku_types::registry::McpServerInfo;
@@ -285,54 +289,144 @@ impl McpInvoker for RmcpInvoker {
     }
 }
 
-/// Serialize the tool request's transport handoff with forward deletion.
-struct ToolTransport<T> {
-    inner: T,
+/// Gate tool POSTs after the MCP worker has dequeued them.
+#[derive(Clone)]
+struct ToolHttpClient {
+    inner: rmcp_http::Client,
     admission: ForwardAdmission,
 }
 
-#[derive(Debug, thiserror::Error)]
-enum ToolTransportError {
-    #[error("forward was deleted before tool dispatch")]
-    ForwardDeleted,
-    #[error("{0}")]
-    Transport(#[source] Box<dyn std::error::Error + Send + Sync>),
-}
+impl StreamableHttpClient for ToolHttpClient {
+    type Error = rmcp_http::Error;
 
-impl<T: Transport<RoleClient>> Transport<RoleClient> for ToolTransport<T> {
-    type Error = ToolTransportError;
-
-    fn send(
-        &mut self,
+    async fn post_message(
+        &self,
+        uri: Arc<str>,
         message: ClientJsonRpcMessage,
-    ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let send = if matches!(
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        self.post_message_with_response_limits(
+            uri,
+            message,
+            session_id,
+            auth_header,
+            headers,
+            StreamableHttpResponseLimits::default(),
+        )
+        .await
+    }
+
+    async fn post_message_with_response_limits(
+        &self,
+        uri: Arc<str>,
+        message: ClientJsonRpcMessage,
+        session_id: Option<Arc<str>>,
+        auth_header: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+        limits: StreamableHttpResponseLimits,
+    ) -> Result<StreamableHttpPostResponse, StreamableHttpError<Self::Error>> {
+        let is_tool_call = matches!(
             &message,
             ClientJsonRpcMessage::Request(request)
                 if matches!(request.request, ClientRequest::CallToolRequest(_))
-        ) {
-            self.admission.while_open(|| self.inner.send(message))
-        } else {
-            Ok(self.inner.send(message))
-        };
-        // The returned future does the network work after the gate is released.
-        async move {
-            send.map_err(|_| ToolTransportError::ForwardDeleted)?
+        );
+        let client = self.inner.clone();
+        let post = async move {
+            client
+                .post_message_with_response_limits(
+                    uri,
+                    message,
+                    session_id,
+                    auth_header,
+                    headers,
+                    limits,
+                )
                 .await
-                .map_err(|error| ToolTransportError::Transport(Box::new(error)))
+        };
+        if is_tool_call {
+            // Spawning submits the POST for execution while the gate is held.
+            // The HTTP operation runs independently of the gate after submission.
+            let task = self
+                .admission
+                .while_open(|| tokio::spawn(post))
+                .map_err(std::io::Error::other)?;
+            AbortOnDropHandle::new(task).await?
+        } else {
+            post.await
         }
     }
 
-    async fn receive(&mut self) -> Option<ServerJsonRpcMessage> {
-        self.inner.receive().await
+    async fn delete_session(
+        &self,
+        uri: Arc<str>,
+        session_id: Arc<str>,
+        auth_header: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<(), StreamableHttpError<Self::Error>> {
+        self.inner
+            .delete_session(uri, session_id, auth_header, headers)
+            .await
     }
 
-    async fn close(&mut self) -> Result<(), Self::Error> {
+    async fn get_stream(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
         self.inner
-            .close()
+            .get_stream(uri, session_id, last_event_id, auth_header, headers)
             .await
-            .map_err(|error| ToolTransportError::Transport(Box::new(error)))
     }
+
+    async fn get_stream_with_max_sse_event_size(
+        &self,
+        uri: Arc<str>,
+        session_id: Option<Arc<str>>,
+        last_event_id: Option<String>,
+        auth_header: Option<String>,
+        headers: HashMap<HeaderName, HeaderValue>,
+        max_sse_event_size: usize,
+    ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<Self::Error>> {
+        self.inner
+            .get_stream_with_max_sse_event_size(
+                uri,
+                session_id,
+                last_event_id,
+                auth_header,
+                headers,
+                max_sse_event_size,
+            )
+            .await
+    }
+}
+
+/// Match rmcp's default HTTP settings, including its credential-safe redirects.
+fn tool_http_client() -> Result<rmcp_http::Client, rmcp_http::Error> {
+    rmcp_http::Client::builder()
+        .pool_max_idle_per_host(0)
+        .redirect(rmcp_http::redirect::Policy::custom(|attempt| {
+            let preserves_body = matches!(
+                attempt.status(),
+                StatusCode::TEMPORARY_REDIRECT | StatusCode::PERMANENT_REDIRECT
+            );
+            let same_origin = attempt
+                .previous()
+                .first()
+                .is_some_and(|original| original.origin() == attempt.url().origin());
+            if !preserves_body || !same_origin {
+                attempt.stop()
+            } else if attempt.previous().len() > 10 {
+                attempt.error("exceeded 10 redirects")
+            } else {
+                attempt.follow()
+            }
+        }))
+        .build()
 }
 
 #[expect(
@@ -349,12 +443,16 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
     } = request;
     admission.admit()?;
     let url = address.to_owned();
-    let transport = ToolTransport {
-        inner: StreamableHttpClientTransport::from_config(
-            transport_config(&url, headers).reinit_on_expired_session(false),
-        ),
-        admission: admission.clone(),
-    };
+    let transport = StreamableHttpClientTransport::with_client(
+        ToolHttpClient {
+            inner: tool_http_client().map_err(|error| McpClientError::Connection {
+                url: url.clone(),
+                message: error.to_string(),
+            })?,
+            admission: admission.clone(),
+        },
+        transport_config(&url, headers).reinit_on_expired_session(false),
+    );
 
     let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
@@ -382,9 +480,14 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
 
 fn tool_dispatch_error(url: &str, tool_name: &str, error: &ServiceError) -> McpClientError {
     if let ServiceError::TransportSend(error) = error
+        && let Some(StreamableHttpError::Io(error)) = error
+            .error
+            .downcast_ref::<StreamableHttpError<rmcp_http::Error>>()
         && matches!(
-            error.error.downcast_ref::<ToolTransportError>(),
-            Some(ToolTransportError::ForwardDeleted)
+            error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<McpClientError>()),
+            Some(McpClientError::ForwardDeleted)
         )
     {
         return McpClientError::ForwardDeleted;
@@ -1073,10 +1176,9 @@ mod tests {
         server
     }
 
-    #[tokio::test]
-    async fn deletion_during_mcp_handshake_prevents_tool_dispatch() {
-        let server = MockServer::start().await;
-        let address = server.uri();
+    fn registered_tool(
+        address: &str,
+    ) -> (crate::registry::RuntimeRegistry, super::ForwardAdmission) {
         let registry = crate::registry::RuntimeRegistry::new();
         registry.register_forward(
             serde_json::from_value(json!({"name": "upstream", "address": address}))
@@ -1096,7 +1198,56 @@ mod tests {
         let (_, admission) = registry
             .select_tool_for_invocation("default", "echo")
             .expect("tool selection");
-        let admission = admission.expect("forward admission");
+        (registry, admission.expect("forward admission"))
+    }
+
+    #[tokio::test]
+    async fn deletion_before_http_handoff_prevents_pending_post() {
+        use super::{StreamableHttpClient as _, StreamableHttpError, StreamableHttpResponseLimits};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(body_partial_json(json!({"method": "tools/call"})))
+            .respond_with(reply(json!({"content": []})))
+            .expect(0)
+            .mount(&server)
+            .await;
+        let address = server.uri();
+        let (registry, admission) = registered_tool(&address);
+        let client = super::ToolHttpClient {
+            inner: super::tool_http_client().expect("HTTP client"),
+            admission,
+        };
+        let request = serde_json::from_value(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "echo"}
+        }))
+        .expect("tool request");
+        // rmcp has offered the POST to the HTTP client, but the dispatch
+        // future has not been polled yet.
+        let pending = client.post_message_with_response_limits(
+            address.into(),
+            request,
+            None,
+            None,
+            Default::default(),
+            StreamableHttpResponseLimits::default(),
+        );
+        assert!(registry.remove_forward("upstream"));
+        assert!(matches!(
+            pending.await,
+            Err(StreamableHttpError::Io(error)) if error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<McpClientError>())
+                .is_some_and(|source| matches!(source, McpClientError::ForwardDeleted))
+        ));
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn deletion_during_mcp_handshake_prevents_tool_dispatch() {
+        let server = MockServer::start().await;
+        let address = server.uri();
+        let (registry, admission) = registered_tool(&address);
 
         let initialize = initialization_reply();
         Mock::given(method("POST"))
