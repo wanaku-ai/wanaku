@@ -15,6 +15,7 @@
 # limitations under the License.
 #
 
+# actions/labeler v7 uses regular expressions for branch matching.
 wanaku-main:
   - base-branch:
       - '^main$'
@@ -31,6 +32,8 @@ ci:
 needs-test:
   - changed-files:
       - any-glob-to-any-file:
+          - actions/**
+          - features/**
           - filters/**
           - infra/**
           - server/**
