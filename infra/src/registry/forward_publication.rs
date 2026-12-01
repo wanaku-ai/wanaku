@@ -144,9 +144,11 @@ impl RuntimeRegistry {
 
     /// Capture the state required to create or replace a forward. The candidate
     /// remains outside the registry until a prepared result is published.
+    /// A replacement of a static forward stays static, so it does not persist
+    /// and `wanaku.yaml` still decides it at the next startup.
     pub fn begin_forward_registration(
         &self,
-        target: ForwardEntry,
+        mut target: ForwardEntry,
         replace: bool,
     ) -> Result<ForwardDiscoveryRequest, ForwardPublicationError> {
         let mut changes = self.lock_namespaces();
@@ -156,6 +158,7 @@ impl RuntimeRegistry {
         if previous.is_some() && !replace {
             return Err(ForwardPublicationError::AlreadyExists(target.name));
         }
+        target.is_static = previous.as_ref().is_some_and(|forward| forward.is_static);
         Ok(changes.request(self, target, previous))
     }
 

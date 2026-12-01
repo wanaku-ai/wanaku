@@ -26,9 +26,10 @@ export interface ForwardEntry {
   /**
    * `true` when the forward comes from `wanaku.yaml`. Wanaku registers a
    * static forward again at each startup and does not persist it. The
-   * management API always creates forwards with `false`.
+   * management API creates forwards with `false`; a replacement of a static
+   * forward stays static.
    */
-  static?: boolean;
+  readonly static?: boolean;
   /** @nullable */
   statusMessage?: string | null;
 }

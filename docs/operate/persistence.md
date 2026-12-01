@@ -69,17 +69,17 @@ The management API always creates a forward with `"static": false`. The API igno
 2. Wanaku registers the `namespaces` from `wanaku.yaml`.
 3. Wanaku registers the `forwards` from `wanaku.yaml` as static forwards and marks each one unavailable.
 4. Wanaku registers the `bindings` from `wanaku.yaml`.
-5. Wanaku removes the restored disabled entries of forwards that are not registered.
+5. Wanaku removes the restored disabled entries of forwards that are not registered, and the entries that are not in the current namespace of their forward.
 6. Wanaku discovers each registered forward, static or restored. If the discovery succeeds, Wanaku publishes the entries of the forward and marks the forward available. An entry that was disabled stays disabled.
 7. The features load their sections of `wanaku.yaml`.
 
-Startup discovers the forwards one after the other. Each unreachable upstream adds its connection timeout to the startup time. If a discovery fails, the forward stays unavailable and has no entries. The background reconnect loop tries the discovery again. See `WANAKU_FORWARD_HEALTHCHECK_INTERVAL` in [Wanaku environment variables](../reference/environment-variables.md).
+Startup discovers the forwards at the same time. Startup waits for the slowest upstream. An unreachable upstream adds its connection timeout to the startup time. If a discovery fails, the forward stays unavailable. It keeps only its restored disabled entries. MCP clients do not see disabled entries. The background reconnect loop tries the discovery again. See `WANAKU_FORWARD_HEALTHCHECK_INTERVAL` in [Wanaku environment variables](../reference/environment-variables.md).
 
 ### Precedence
 
 - An entry in `wanaku.yaml` replaces a persisted entry with the same name. This rule applies to forwards, namespaces, and credential bindings. `wanaku.yaml` wins at each startup.
 - You can delete a static forward through the management API or the Admin UI. Wanaku removes it until the next startup. To remove it permanently, also remove it from `wanaku.yaml`. The Admin UI shows a warning before it deletes a static forward.
-- A change that you make through the management API to a static forward stays until the next startup. At the next startup, the `wanaku.yaml` entry replaces it.
+- A change that you make through the management API to a static forward stays until the next startup. The forward stays static, so Wanaku does not persist the change. At the next startup, the `wanaku.yaml` entry replaces it.
 - If you remove a forward from `wanaku.yaml`, Wanaku does not register it at the next startup.
 - In one namespace, a discovered name belongs to one forward. Discovery does not replace an entry that a different forward owns. See [Name Conflicts in a Namespace](../reference/management-api.md#name-conflicts-in-a-namespace).
 - Evaluator and action-policy revisions and WASM tool handlers have their own rules. See [Evaluator Revision Persistence](#evaluator-revision-persistence), [Action Policy Revision Persistence](#action-policy-revision-persistence), and [WASM tool handler persistence](#wasm-tool-handler-persistence).
@@ -87,6 +87,8 @@ Startup discovers the forwards one after the other. Each unreachable upstream ad
 ### Snapshots from earlier versions
 
 A snapshot from an earlier version can contain forwards from `wanaku.yaml` and all discovered entries. At startup, Wanaku ignores the discovered entries that are enabled. Wanaku restores the persisted forwards as runtime forwards. A forward that is still in `wanaku.yaml` becomes static again, and Wanaku removes it from the next snapshot. A forward that you removed from `wanaku.yaml` before the upgrade stays in the registry. Delete it through the management API.
+
+An earlier version can read a snapshot from this version, but it does not discover the restored forwards at startup. After a downgrade, refresh each forward to get its entries back.
 
 ## Embedded redb Persistence
 
