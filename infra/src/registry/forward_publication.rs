@@ -78,6 +78,14 @@ pub enum ForwardPublicationError {
     ReplacementFailed(String),
 }
 
+/// The capability entries and forward records visible at one publication boundary.
+pub struct ForwardInventorySnapshot {
+    pub tools: Vec<ToolEntry>,
+    pub resources: Vec<ResourceEntry>,
+    pub prompts: Vec<PromptEntry>,
+    pub forwards: Vec<ForwardEntry>,
+}
+
 /// Forward configuration captured with the capability selected for a request.
 #[derive(Clone)]
 pub struct ForwardInvocation {
@@ -111,6 +119,45 @@ impl RuntimeRegistry {
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         read()
+    }
+
+    /// Capture all capability kinds and their forward records in one read.
+    #[must_use]
+    pub fn forward_inventory_snapshot(&self) -> ForwardInventorySnapshot {
+        self.read_forward_publication(|| ForwardInventorySnapshot {
+            tools: self.collect_tools(),
+            resources: self.collect_resources(),
+            prompts: self.collect_prompts(),
+            forwards: self.collect_forwards(),
+        })
+    }
+
+    pub(super) fn collect_tools(&self) -> Vec<ToolEntry> {
+        self.tools
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
+    pub(super) fn collect_resources(&self) -> Vec<ResourceEntry> {
+        self.resources
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
+    pub(super) fn collect_prompts(&self) -> Vec<PromptEntry> {
+        self.prompts
+            .iter()
+            .map(|entry| entry.value().clone())
+            .collect()
+    }
+
+    pub(super) fn collect_forwards(&self) -> Vec<ForwardEntry> {
+        self.forwards
+            .iter()
+            .map(|entry| entry.forward.clone())
+            .collect()
     }
 
     fn forward_invocation(&self, owner: Option<&str>) -> Option<ForwardInvocation> {

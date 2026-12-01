@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use wanaku_types::credentials::ResolverRegistry;
 use wanaku_types::feature::HttpContext;
 use wanaku_types::governance::{FailureBehavior, NoMatchBehavior};
-use wanaku_types::registry::{ForwardRegistry, PromptRegistry, ResourceRegistry, ToolRegistry};
+use wanaku_types::registry::ForwardRegistry;
 use wiremock::{Mock, MockServer, Request as UpstreamRequest, ResponseTemplate, matchers::method};
 
 use super::{App, AppPersistence, AppResources, AppSettings, discover_forwards};
@@ -176,49 +176,59 @@ fn from_version([tool, resource, prompt]: &[Value; 3], version: &str) -> bool {
         && prompt["result"]["messages"][0]["content"]["text"] == version
 }
 
-fn assert_list(names: impl Iterator<Item = String>, publication: Publication) {
+fn assert_list(names: impl Iterator<Item = String>, version: Option<&str>) {
     let mut names: Vec<_> = names.collect();
-    if matches!(publication, Publication::Startup) && names.is_empty() {
-        return;
-    }
+    let mut expected: Vec<_> = version
+        .into_iter()
+        .flat_map(|version| (0..COUNT).map(move |index| format!("{version}-{index}")))
+        .collect();
     names.sort_unstable();
-    assert_eq!(names.len(), COUNT);
-    assert!(
-        ["old", "new"].into_iter().any(|version| {
-            let mut expected: Vec<_> = (0..COUNT)
-                .map(|index| format!("{version}-{index}"))
-                .collect();
-            expected.sort_unstable();
-            names == expected
-        }),
-        "partial inventory: {names:?}"
-    );
+    expected.sort_unstable();
+    assert_eq!(names, expected);
 }
 
 fn assert_readers(registry: &RuntimeRegistry, publication: Publication) {
+    let snapshot = registry.forward_inventory_snapshot();
+    assert_eq!(snapshot.forwards.len(), 1);
+    let forward = &snapshot.forwards[0];
+    let version = forward
+        .server_info
+        .as_ref()
+        .map(|info| info.server_name.as_str());
+    assert!(
+        matches!(version, Some("old" | "new"))
+            || (matches!(publication, Publication::Startup) && version.is_none()),
+        "unexpected forward generation: {version:?}"
+    );
+    if let Some(echo) = snapshot.tools.iter().find(|tool| tool.name == "echo") {
+        assert_eq!(echo.uri, forward.address);
+        assert_eq!(Some(echo.description.as_str()), version);
+    } else {
+        assert!(version.is_none());
+    }
     assert_list(
-        registry
-            .list_tools_in_namespace("default")
+        snapshot
+            .tools
             .into_iter()
             .map(|tool| tool.name)
             .filter(|name| name != "echo"),
-        publication,
+        version,
     );
     assert_list(
-        registry
-            .list_resources()
+        snapshot
+            .resources
             .into_iter()
             .map(|resource| resource.name)
             .filter(|name| name != "notes"),
-        publication,
+        version,
     );
     assert_list(
-        registry
-            .list_prompts_in_namespace("default")
+        snapshot
+            .prompts
             .into_iter()
             .map(|prompt| prompt.name)
             .filter(|name| name != "greet"),
-        publication,
+        version,
     );
 
     match registry.resolve_tool("default", "echo") {

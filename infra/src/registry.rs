@@ -3,8 +3,8 @@ mod virtual_namespaces;
 
 use forward_publication::ForwardChanges;
 pub use forward_publication::{
-    DiscoveredForward, ForwardCapabilities, ForwardDiscoveryRequest, ForwardInvocation,
-    ForwardPublicationError, PublishedCounts, PublishedForwardUpdate,
+    DiscoveredForward, ForwardCapabilities, ForwardDiscoveryRequest, ForwardInventorySnapshot,
+    ForwardInvocation, ForwardPublicationError, PublishedCounts, PublishedForwardUpdate,
 };
 
 use std::collections::HashMap;
@@ -947,12 +947,7 @@ impl RuntimeRegistry {
 
 impl ToolRegistry for RuntimeRegistry {
     fn list_tools(&self) -> Vec<ToolEntry> {
-        self.read_forward_publication(|| {
-            self.tools
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect()
-        })
+        self.read_forward_publication(|| self.collect_tools())
     }
 
     fn list_tools_in_namespace(&self, namespace: &str) -> Vec<ToolEntry> {
@@ -1074,12 +1069,7 @@ impl RuntimeRegistry {
 
 impl ResourceRegistry for RuntimeRegistry {
     fn list_resources(&self) -> Vec<ResourceEntry> {
-        self.read_forward_publication(|| {
-            self.resources
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect()
-        })
+        self.read_forward_publication(|| self.collect_resources())
     }
 
     fn list_resources_in_namespace(&self, namespace: &str) -> Vec<ResourceEntry> {
@@ -1194,12 +1184,7 @@ impl RuntimeRegistry {
 
 impl PromptRegistry for RuntimeRegistry {
     fn list_prompts(&self) -> Vec<PromptEntry> {
-        self.read_forward_publication(|| {
-            self.prompts
-                .iter()
-                .map(|entry| entry.value().clone())
-                .collect()
-        })
+        self.read_forward_publication(|| self.collect_prompts())
     }
 
     fn list_prompts_in_namespace(&self, namespace: &str) -> Vec<PromptEntry> {
@@ -1329,12 +1314,7 @@ impl NamespaceRegistry for RuntimeRegistry {
 
 impl ForwardRegistry for RuntimeRegistry {
     fn list_forwards(&self) -> Vec<ForwardEntry> {
-        self.read_forward_publication(|| {
-            self.forwards
-                .iter()
-                .map(|entry| entry.forward.clone())
-                .collect()
-        })
+        self.read_forward_publication(|| self.collect_forwards())
     }
 
     fn get_forward(&self, name: &str) -> Option<ForwardEntry> {
