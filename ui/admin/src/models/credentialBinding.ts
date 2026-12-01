@@ -34,8 +34,12 @@ export interface CredentialBinding {
   /** Optional additional restrictions. */
   restrictions?: BindingRestrictions;
   /**
-   * Monotonic binding revision. Any change to the binding must bump this so
-   * cached credentials for the old revision are never reused.
+   * Revision included in the credential cache key. Startup configuration may
+   * set the initial revision of a new binding (default: 0). Wanaku increments
+   * the stored revision when an existing binding changes. If a startup
+   * change exhausts the counter, Wanaku starts it at 1 with a new cache
+   * identity. The management API assigns revisions and ignores the revision
+   * supplied in write requests.
    * @minimum 0
    */
   revision?: number;

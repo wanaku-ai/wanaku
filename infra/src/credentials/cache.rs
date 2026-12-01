@@ -20,6 +20,8 @@ pub struct CacheKey {
     pub binding_id: String,
     /// Binding revision — a change invalidates prior entries.
     pub binding_revision: u64,
+    /// Process-local identity that distinguishes separate binding registrations.
+    pub binding_generation: u64,
     /// The resolver scheme.
     pub resolver_scheme: String,
     /// The opaque secret reference.
@@ -167,6 +169,7 @@ mod tests {
         CacheKey {
             binding_id: "b1".to_owned(),
             binding_revision: 1,
+            binding_generation: 0,
             resolver_scheme: "fake".to_owned(),
             secret_ref: SecretRef::parse("fake:token").unwrap(),
             purpose: CredentialPurpose::Invocation,

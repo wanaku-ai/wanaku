@@ -78,8 +78,8 @@ pub enum ForwardPublicationError {
     ReplacementFailed(String),
 }
 
-/// Track only registrations and bindings with live discovery requests. Remove
-/// the token on mutation, including mutations that restore identical values.
+/// Track tokens for live discovery requests.
+/// Remove a discovery token on mutation, including changes that restore identical values.
 #[derive(Default)]
 pub(super) struct ForwardChanges {
     pub(super) forwards: HashMap<String, Weak<()>>,

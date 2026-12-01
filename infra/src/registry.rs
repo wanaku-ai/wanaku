@@ -8,7 +8,7 @@ pub use forward_publication::{
 };
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -482,7 +482,12 @@ impl RuntimeRegistry {
             changes.forwards.remove(&forward.name);
             self.insert_forward(forward);
         }
-        for binding in snapshot.bindings {
+        for mut binding in snapshot.bindings {
+            let Ok(generation) = next_binding_generation() else {
+                tracing::error!("credential binding cache identity exhausted");
+                break;
+            };
+            binding.cache_generation = generation;
             changes.bindings.remove(&binding.id);
             self.bindings.insert(binding.id.clone(), binding);
         }
@@ -508,6 +513,7 @@ impl RuntimeRegistry {
     }
 
     fn lock_persistence(&self) -> Option<std::sync::MutexGuard<'_, ()>> {
+        // Paths that require both locks acquire the namespace lock first.
         self.persistence.as_ref().map(|_| {
             self.persistence_lock
                 .lock()
@@ -658,10 +664,12 @@ impl PersistenceCoordinator {
     }
 
     fn enqueue(&self, snapshot: RegistrySnapshot) -> Result<(), PersistenceError> {
-        let worker_available = match self.join.lock() {
-            Ok(join) => join.is_some(),
-            Err(error) => error.into_inner().is_some(),
-        };
+        let worker_available = self
+            .join
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished());
         if !worker_available {
             return Err(PersistenceError::Coordination(
                 "registry persistence worker is unavailable".to_owned(),
@@ -1190,6 +1198,111 @@ impl ForwardRegistry for RuntimeRegistry {
     }
 }
 
+/// Selects the existence check for an atomic binding write.
+#[derive(Clone, Copy)]
+pub enum BindingWrite {
+    Create,
+    Update,
+    Upsert,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum BindingWriteError {
+    #[error("credential binding already exists")]
+    AlreadyExists,
+    #[error("credential binding not found")]
+    NotFound,
+    #[error("credential binding owner cannot change")]
+    OwnerChanged,
+    #[error("credential binding revision exhausted")]
+    RevisionExhausted,
+    #[error("credential binding cache identity exhausted")]
+    GenerationExhausted,
+    #[error("registry persistence unavailable")]
+    PersistenceUnavailable,
+}
+
+// A broker can outlive one registry. Keep binding cache identities distinct
+// across registries as well as across updates and re-creations.
+static BINDING_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn next_binding_generation() -> Result<u64, BindingWriteError> {
+    BINDING_GENERATION
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .map_err(|_| BindingWriteError::GenerationExhausted)
+}
+
+impl RuntimeRegistry {
+    /// Checks and writes under the same lock used by forward publication.
+    pub fn save_binding(
+        &self,
+        mut binding: CredentialBinding,
+        write: BindingWrite,
+    ) -> Result<CredentialBinding, BindingWriteError> {
+        let mut changes = self.lock_namespaces();
+        binding.revision = match (write, self.get_binding(&binding.id)) {
+            (BindingWrite::Create, Some(_)) => return Err(BindingWriteError::AlreadyExists),
+            (BindingWrite::Update, None) => return Err(BindingWriteError::NotFound),
+            (BindingWrite::Update, Some(existing)) if existing.forward_id != binding.forward_id => {
+                return Err(BindingWriteError::OwnerChanged);
+            }
+            (_, Some(existing)) => {
+                binding.revision = existing.revision;
+                binding.cache_generation = existing.cache_generation;
+                if binding == existing {
+                    return Ok(existing);
+                }
+                existing
+                    .revision
+                    .checked_add(1)
+                    .or_else(|| matches!(write, BindingWrite::Upsert).then_some(1))
+            }
+            (BindingWrite::Create, None) => Some(1),
+            (BindingWrite::Upsert, None) => Some(binding.revision),
+        }
+        .ok_or(BindingWriteError::RevisionExhausted)?;
+        binding.cache_generation = next_binding_generation()?;
+        let _persistence_guard = self.lock_persistence();
+        self.enqueue_binding_change(&binding.id, Some(&binding))?;
+        changes.bindings.remove(&binding.id);
+        self.bindings.insert(binding.id.clone(), binding.clone());
+        Ok(binding)
+    }
+
+    /// Delete a binding after the persistence coordinator accepts the change.
+    pub fn delete_binding(&self, id: &str) -> Result<bool, BindingWriteError> {
+        let mut changes = self.lock_namespaces();
+        if !self.bindings.contains_key(id) {
+            return Ok(false);
+        }
+        let _persistence_guard = self.lock_persistence();
+        self.enqueue_binding_change(id, None)?;
+        self.bindings.remove(id);
+        changes.bindings.remove(id);
+        Ok(true)
+    }
+
+    // Called with the namespace lock followed by the persistence lock. Queue
+    // the proposed snapshot before publishing the change to registry readers.
+    fn enqueue_binding_change(
+        &self,
+        id: &str,
+        binding: Option<&CredentialBinding>,
+    ) -> Result<(), BindingWriteError> {
+        if let Some(persistence) = &self.persistence {
+            let mut snapshot = self.snapshot();
+            snapshot.bindings.retain(|previous| previous.id != id);
+            snapshot.bindings.extend(binding.cloned());
+            persistence
+                .enqueue(snapshot)
+                .map_err(|_| BindingWriteError::PersistenceUnavailable)?;
+        }
+        Ok(())
+    }
+}
+
 impl BindingRegistry for RuntimeRegistry {
     fn list_bindings(&self) -> Vec<CredentialBinding> {
         self.bindings
@@ -1210,34 +1323,18 @@ impl BindingRegistry for RuntimeRegistry {
         self.bindings.get(id).map(|entry| entry.value().clone())
     }
 
-    fn register_binding(&self, mut binding: CredentialBinding) {
-        let mut changes = self.lock_namespaces();
-        // Keep the revision monotonic per binding id. Any change to the stored
-        // content bumps the revision so cached credentials keyed by the old
-        // revision are never reused. Identical re-registration keeps the
-        // revision unchanged.
-        if let Some(existing) = self.bindings.get(&binding.id) {
-            let mut probe = binding.clone();
-            probe.revision = existing.revision;
-            binding.revision = if probe == *existing.value() {
-                existing.revision
-            } else {
-                existing.revision.saturating_add(1)
-            };
+    fn register_binding(&self, binding: CredentialBinding) {
+        let id = binding.id.clone();
+        if let Err(error) = self.save_binding(binding, BindingWrite::Upsert) {
+            tracing::warn!(binding_id = %id, %error, "credential binding could not be registered");
         }
-        changes.bindings.remove(&binding.id);
-        self.bindings.insert(binding.id.clone(), binding);
-        self.persist();
     }
 
     fn remove_binding(&self, id: &str) -> bool {
-        let mut changes = self.lock_namespaces();
-        let removed = self.bindings.remove(id).is_some();
-        if removed {
-            changes.bindings.remove(id);
-            self.persist();
-        }
-        removed
+        self.delete_binding(id).unwrap_or_else(|error| {
+            tracing::warn!(binding_id = %id, %error, "credential binding could not be deleted");
+            false
+        })
     }
 
     fn binding_count(&self) -> usize {
@@ -1768,6 +1865,7 @@ mod tests {
             restrictions: BindingRestrictions::default(),
             cache: CacheRules::default(),
             revision: 1,
+            cache_generation: 0,
         }
     }
 
@@ -1792,6 +1890,77 @@ mod tests {
         let owned = registry.list_bindings_for_forward("fwd-a");
         assert_eq!(owned.len(), 2);
         assert!(owned.iter().all(|b| b.forward_id == "fwd-a"));
+    }
+
+    #[test]
+    fn concurrent_binding_creates_have_one_winner() -> Result<(), &'static str> {
+        let registry = RuntimeRegistry::new();
+        let start = std::sync::Barrier::new(2);
+        let (first, second) = std::thread::scope(|scope| {
+            let create = || {
+                start.wait();
+                registry.save_binding(sample_binding("b1", "fwd-a"), BindingWrite::Create)
+            };
+            let first = scope.spawn(create);
+            let second = create();
+            first.join().map(|first| (first, second))
+        })
+        .map_err(|_| "binding writer panicked")?;
+        assert!(matches!(
+            (first, second),
+            (Ok(_), Err(BindingWriteError::AlreadyExists))
+                | (Err(BindingWriteError::AlreadyExists), Ok(_))
+        ));
+        assert_eq!(registry.binding_count(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn concurrent_binding_update_does_not_recreate_a_deleted_id() -> Result<(), &'static str> {
+        let registry = RuntimeRegistry::new();
+        registry.register_binding(sample_binding("b1", "fwd-a"));
+        let start = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| -> Result<(), &'static str> {
+            let writer = scope.spawn(|| {
+                let mut changed = sample_binding("b1", "fwd-a");
+                changed.cache.max_ttl_seconds = Some(60);
+                start.wait();
+                registry.save_binding(changed, BindingWrite::Update)
+            });
+            start.wait();
+            assert!(registry.remove_binding("b1"));
+            let update = writer.join().map_err(|_| "binding writer panicked")?;
+            assert!(update.is_ok() || update == Err(BindingWriteError::NotFound));
+            Ok(())
+        })?;
+        assert!(registry.get_binding("b1").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn exhausted_revision_rejects_update_but_allows_startup_overlay_and_recreation()
+    -> Result<(), BindingWriteError> {
+        let registry = RuntimeRegistry::new();
+        let mut exhausted = sample_binding("exhausted", "fwd-a");
+        exhausted.revision = u64::MAX;
+        let stored = registry.save_binding(exhausted.clone(), BindingWrite::Upsert)?;
+        assert_eq!(stored.revision, u64::MAX);
+        exhausted.cache.max_ttl_seconds = Some(60);
+        assert_eq!(
+            registry.save_binding(exhausted.clone(), BindingWrite::Update),
+            Err(BindingWriteError::RevisionExhausted)
+        );
+        assert_eq!(registry.get_binding("exhausted"), Some(stored.clone()));
+
+        let overlaid = registry.save_binding(exhausted.clone(), BindingWrite::Upsert)?;
+        assert_eq!(overlaid.revision, 1);
+        assert_ne!(overlaid.cache_generation, stored.cache_generation);
+
+        assert!(registry.delete_binding(&exhausted.id)?);
+        let recreated = registry.save_binding(exhausted, BindingWrite::Create)?;
+        assert_eq!(recreated.revision, overlaid.revision);
+        assert_ne!(recreated.cache_generation, overlaid.cache_generation);
+        Ok(())
     }
 
     #[test]
@@ -2210,6 +2379,40 @@ mod tests {
             status.last_error.as_deref(),
             Some(REGISTRY_PERSISTENCE_ERROR)
         );
+    }
+
+    #[test]
+    fn unavailable_persistence_worker_leaves_binding_mutations_unapplied()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let registry = RuntimeRegistry::with_persistence(Arc::new(FailingBackend));
+        let stored = registry.save_binding(sample_binding("b1", "fwd-a"), BindingWrite::Create)?;
+        let coordinator = registry
+            .persistence
+            .as_ref()
+            .ok_or("missing persistence coordinator")?;
+        let worker = coordinator
+            .join
+            .lock()
+            .map_err(|_| "persistence join lock poisoned")?
+            .take();
+        assert!(worker.is_some());
+
+        let mut changed = stored.clone();
+        changed.cache.max_ttl_seconds = Some(60);
+        assert_eq!(
+            registry.save_binding(changed, BindingWrite::Update),
+            Err(BindingWriteError::PersistenceUnavailable)
+        );
+        assert_eq!(
+            registry.delete_binding("b1"),
+            Err(BindingWriteError::PersistenceUnavailable)
+        );
+        assert_eq!(
+            registry.save_binding(sample_binding("b2", "fwd-b"), BindingWrite::Create),
+            Err(BindingWriteError::PersistenceUnavailable)
+        );
+        assert_eq!(registry.list_bindings(), vec![stored]);
+        Ok(())
     }
 
     #[test]

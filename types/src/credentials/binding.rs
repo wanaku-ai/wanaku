@@ -175,10 +175,17 @@ pub struct CredentialBinding {
     /// Cache rules for resolved credentials.
     #[serde(default)]
     pub cache: CacheRules,
-    /// Monotonic binding revision. Any change to the binding must bump this so
-    /// cached credentials for the old revision are never reused.
+    /// Revision included in the credential cache key. Startup configuration may
+    /// set the initial revision of a new binding (default: 0). Wanaku increments
+    /// the stored revision when an existing binding changes. If a startup
+    /// change exhausts the counter, Wanaku starts it at 1 with a new cache
+    /// identity. The management API assigns revisions and ignores the revision
+    /// supplied in write requests.
     #[serde(default)]
     pub revision: u64,
+    /// Process-local cache identity assigned by the runtime registry.
+    #[serde(skip)]
+    pub cache_generation: u64,
 }
 
 /// The reasons a binding may reject a resolution request. Distinct variants
@@ -206,6 +213,13 @@ pub enum BindingError {
 }
 
 impl CredentialBinding {
+    /// Normalize the upstream origin and validate the binding definition.
+    pub fn normalize_and_validate(&mut self) -> Result<(), BindingError> {
+        self.origin = NormalizedOrigin::from_address(self.origin.as_str())
+            .map_err(|_| BindingError::OriginMismatch)?;
+        self.validate()
+    }
+
     /// Validate the binding's static structure at configuration-activation time.
     pub fn validate(&self) -> Result<(), BindingError> {
         self.mechanism.validate()?;
@@ -279,6 +293,7 @@ mod tests {
             restrictions: BindingRestrictions::default(),
             cache: CacheRules::default(),
             revision: 1,
+            cache_generation: 0,
         }
     }
 

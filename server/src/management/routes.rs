@@ -181,6 +181,9 @@ pub(super) fn resolve_namespace_route(method: &str, path: &str) -> NamespaceRout
 pub(super) enum BindingRoute {
     List,
     GetById(String),
+    Create,
+    Update(String),
+    Delete(String),
     NotFound,
 }
 
@@ -188,10 +191,19 @@ pub(super) fn resolve_binding_route(method: &str, path: &str) -> BindingRoute {
     let Some(id) = collection_child(path, "/api/v1/bindings") else {
         return BindingRoute::NotFound;
     };
+    let Ok(id) = id
+        .map(|id| percent_encoding::percent_decode_str(id).decode_utf8())
+        .transpose()
+    else {
+        return BindingRoute::NotFound;
+    };
 
     match (method, id) {
         ("GET", None) => BindingRoute::List,
-        ("GET", Some(i)) => BindingRoute::GetById(i.to_owned()),
+        ("GET", Some(id)) => BindingRoute::GetById(id.into_owned()),
+        ("POST", None) => BindingRoute::Create,
+        ("PUT", Some(id)) => BindingRoute::Update(id.into_owned()),
+        ("DELETE", Some(id)) => BindingRoute::Delete(id.into_owned()),
         _ => BindingRoute::NotFound,
     }
 }
@@ -354,18 +366,6 @@ mod tests {
     }
 
     #[test]
-    fn binding_route_rejects_mutations() {
-        assert_eq!(
-            resolve_binding_route("POST", "/api/v1/bindings"),
-            BindingRoute::NotFound
-        );
-        assert_eq!(
-            resolve_binding_route("DELETE", "/api/v1/bindings/my-binding"),
-            BindingRoute::NotFound
-        );
-    }
-
-    #[test]
     fn collection_child_enforces_segment_boundary() {
         let cases = [
             ("/api/v1/tools", Some(None)),
@@ -522,10 +522,29 @@ mod tests {
             ("GET", "/api/v1/bindings", R::List),
             ("GET", "/api/v1/bindings/", R::List),
             ("GET", "/api/v1/bindings/b", R::GetById("b".into())),
+            ("POST", "/api/v1/bindings", R::Create),
+            ("PUT", "/api/v1/bindings/b", R::Update("b".into())),
+            ("DELETE", "/api/v1/bindings/b", R::Delete("b".into())),
             ("GET", "/api/v1/bindings-extra", R::NotFound),
             ("GET", "/api/v1/bindingsx/b", R::NotFound),
         ];
         assert_routes(resolve_binding_route, cases);
+    }
+
+    #[test]
+    fn binding_route_decodes_legacy_ids_once() {
+        use BindingRoute as R;
+        let path = "/api/v1/bindings/a%20b%2F%252F+%C3%A9%3F%23";
+        assert_routes(
+            resolve_binding_route,
+            [
+                ("GET", path, R::GetById("a b/%2F+é?#".into())),
+                ("PUT", path, R::Update("a b/%2F+é?#".into())),
+                ("DELETE", path, R::Delete("a b/%2F+é?#".into())),
+                ("GET", "/api/v1/bindings/b%Q", R::GetById("b%Q".into())),
+                ("DELETE", "/api/v1/bindings/%FF", R::NotFound),
+            ],
+        );
     }
 
     #[test]

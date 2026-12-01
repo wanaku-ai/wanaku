@@ -16,13 +16,13 @@ use tracing::info;
 use wanaku_infra::audit::InMemoryAuditStore;
 use wanaku_infra::credentials::{CredentialAuditSink, CredentialBroker};
 use wanaku_infra::metrics::MetricsStore;
-use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_infra::registry::{BindingWrite, RuntimeRegistry};
 use wanaku_types::audit::{AuditHandle, AuditPersistence};
-use wanaku_types::credentials::{CredentialBinding, NormalizedOrigin};
+use wanaku_types::credentials::CredentialBinding;
 use wanaku_types::feature::Feature;
 use wanaku_types::governance::GovernanceConfig;
 use wanaku_types::persistence::PersistenceBackend;
-use wanaku_types::registry::{BindingRegistry, ForwardEntry, NamespaceEntry};
+use wanaku_types::registry::{ForwardEntry, NamespaceEntry};
 
 use crate::management::WanakuManagementService;
 use crate::pipelines::{PipelineDeps, resolve_pipelines};
@@ -433,7 +433,6 @@ fn load_forward_definitions(
 /// Each entry deserializes into a [`CredentialBinding`] and is validated before
 /// registration. Malformed or invalid bindings are logged and skipped so a
 /// single bad entry does not stop the rest of the configuration from loading.
-#[expect(clippy::too_many_lines, reason = "binding validation is sequential")]
 fn load_bindings(config: &serde_yaml::Value, registry: &RuntimeRegistry) {
     let Some(binding_list) = config.get("bindings").and_then(|b| b.as_sequence()) else {
         return;
@@ -441,39 +440,27 @@ fn load_bindings(config: &serde_yaml::Value, registry: &RuntimeRegistry) {
     for binding_value in binding_list {
         match serde_yaml::from_value::<CredentialBinding>(binding_value.clone()) {
             Ok(mut binding) => {
-                // The configured origin must be the exact normalized origin the
-                // broker compares against. Normalize it here so an operator who
-                // omits the explicit port (for example `https://api.example.com`
-                // instead of `https://api.example.com:443`) does not register a
-                // binding that logs success but silently fails closed on use.
-                match NormalizedOrigin::from_address(binding.origin.as_str()) {
-                    Ok(origin) => binding.origin = origin,
-                    Err(e) => {
-                        tracing::warn!(
-                            binding_id = %binding.id,
-                            error = %e,
-                            "skipping credential binding with an invalid origin"
-                        );
-                        continue;
-                    }
-                }
-                if let Err(e) = binding.validate() {
+                if binding.normalize_and_validate().is_err() {
                     tracing::warn!(
                         binding_id = %binding.id,
-                        error = %e,
                         "skipping invalid credential binding from config"
                     );
                     continue;
                 }
-                info!(
-                    binding_id = %binding.id,
-                    forward_id = %binding.forward_id,
-                    "registered credential binding from config"
-                );
-                registry.register_binding(binding);
+                let id = binding.id.clone();
+                match registry.save_binding(binding, BindingWrite::Upsert) {
+                    Ok(stored) => info!(
+                        binding_id = %stored.id,
+                        forward_id = %stored.forward_id,
+                        "registered credential binding from config"
+                    ),
+                    Err(error) => {
+                        tracing::warn!(binding_id = %id, %error, "could not register binding from config")
+                    }
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to deserialize credential binding from config");
+            Err(_) => {
+                tracing::warn!("failed to deserialize credential binding from config");
             }
         }
     }
@@ -544,6 +531,75 @@ bindings:
         assert_eq!(binding.forward_id, "my-forward");
         assert_eq!(binding.secret_refs[0].scheme(), "env");
         assert_eq!(binding.origin.as_str(), "https://api.example.com:443");
+    }
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "checks configuration precedence across successive restarts"
+    )]
+    fn startup_config_overlays_persisted_binding_updates_and_restores_deleted_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use wanaku_infra::persistence::FilePersistence;
+        use wanaku_infra::registry::BindingWrite;
+
+        let dir = tempfile::tempdir()?;
+        let backend = Arc::new(FilePersistence::new(dir.path().join("registry.json")));
+        let config = serde_yaml::from_str(
+            r"
+bindings:
+  - id: b1
+    forward_id: upstream
+    origin: https://example.com
+    mechanism: { type: bearer }
+    secret_refs: [env:CONFIG_TOKEN]
+    allowed_purposes: [discovery]
+",
+        )?;
+        let registry = super::build_registry(Some(backend.clone()));
+        load_bindings(&config, &registry);
+        let original = registry
+            .get_binding("b1")
+            .ok_or("missing startup binding")?;
+        let mut update = original.clone();
+        update.secret_refs = vec!["env:RUNTIME_TOKEN".to_owned().try_into()?];
+        let updated = registry.save_binding(update, BindingWrite::Update)?;
+        registry.flush_persistence(Duration::from_secs(5))?;
+        drop(registry);
+
+        let registry = super::build_registry(Some(backend.clone()));
+        load_bindings(&serde_yaml::Value::Null, &registry);
+        let restored = registry
+            .get_binding("b1")
+            .ok_or("missing persisted binding")?;
+        assert_eq!(restored.revision, updated.revision);
+        assert_eq!(restored.secret_refs, updated.secret_refs);
+        assert_ne!(restored.cache_generation, updated.cache_generation);
+        load_bindings(&config, &registry);
+        let overlaid = registry
+            .get_binding("b1")
+            .ok_or("missing overlaid binding")?;
+        assert_eq!(overlaid.secret_refs, original.secret_refs);
+        assert!(overlaid.revision > updated.revision);
+        load_bindings(&config, &registry);
+        assert_eq!(registry.get_binding("b1"), Some(overlaid));
+
+        assert!(registry.delete_binding("b1")?);
+        registry.flush_persistence(Duration::from_secs(5))?;
+        drop(registry);
+
+        let registry = super::build_registry(Some(backend));
+        load_bindings(&serde_yaml::Value::Null, &registry);
+        assert!(registry.get_binding("b1").is_none());
+        load_bindings(&config, &registry);
+        let recreated = registry
+            .get_binding("b1")
+            .ok_or("missing recreated binding")?;
+        assert_eq!(recreated.secret_refs, original.secret_refs);
+        Ok(())
     }
 
     #[test]

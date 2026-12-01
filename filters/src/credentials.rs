@@ -322,6 +322,7 @@ mod tests {
             restrictions: BindingRestrictions::default(),
             cache: CacheRules::default(),
             revision: 1,
+            cache_generation: 0,
         }
     }
 

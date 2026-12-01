@@ -6504,6 +6504,7 @@ dependencies = [
  "http",
  "nix 0.32.0",
  "openssl",
+ "percent-encoding",
  "praxis-ai-filters",
  "praxis-proxy-core",
  "praxis-proxy-filter",
@@ -6518,6 +6519,7 @@ dependencies = [
  "tikv-jemallocator",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "utoipa",
  "wanaku-feature-action-policy",
  "wanaku-feature-audit",
@@ -6531,6 +6533,7 @@ dependencies = [
  "wanaku-filters",
  "wanaku-infra",
  "wanaku-types",
+ "wiremock",
  "yaml_serde",
 ]
 
