@@ -5,7 +5,7 @@ description: "Reference for the Wanaku server environment variables: listen addr
 
 # Wanaku environment variables
 
-Environment variables have the highest priority of all configuration sources. The server reads them at startup.
+The server reads environment variables at startup. They configure Wanaku settings and override selected embedded pipeline settings.
 
 ## Core Environment Variables
 
@@ -14,6 +14,7 @@ These control core server behavior:
 | Variable | Default | Purpose |
 |---|---|---|
 | `WANAKU_MGMT_LISTEN` | `0.0.0.0:8080` | Management API listen address (host:port) |
+| `WANAKU_AUTH_BOUNDARY` | Unset | Deployment-wide declaration. Use `trusted_proxy` or `public_unauthenticated_dev`. See [Startup listener checks](configuration.md#startup-listener-checks). |
 | `WANAKU_A2A_LISTEN` | `0.0.0.0:8084` | Registered A2A agents listen address in the embedded pipeline. |
 | `WANAKU_A2A_PUBLIC_URL` | `http://127.0.0.1:8084/` | Public HTTP or HTTPS origin for registered agent proxy URLs and Agent Cards. |
 | `WANAKU_MCP_PUBLIC_URL` | _(unset = admin UI host and port `8081`)_ | Public HTTP or HTTPS base URL of the MCP endpoint. The admin UI uses it to show namespace MCP addresses. The OAuth discovery metadata uses it as the base URL. See [Public MCP URL](#public-mcp-url). |
@@ -21,7 +22,7 @@ These control core server behavior:
 | `WANAKU_PERSIST_BACKEND` | `file` | Persistence backend. `file` writes `registry.json` and `audit-events.json`. `redb` writes the registry and the audit events to the embedded database `wanaku.redb`. `none` disables persistence. Any other value uses file persistence and logs a warning. |
 | `WANAKU_PERSIST_PATH` | `$HOME/.wanaku/server` | Directory where Wanaku reads and writes `registry.json` or `wanaku.redb`, and the other persistence files. The default plugins path is `<WANAKU_PERSIST_PATH>/plugins`. |
 | `WANAKU_UI_PATH` | _(unset = embedded)_ | Filesystem path to admin UI override (use for local dev). No effect in the headless build. |
-| `WANAKU_CORS_ORIGIN` | `*` | Value for `Access-Control-Allow-Origin` on all HTTP responses (management API, MCP endpoint, inference proxy, and CORS preflight) |
+| `WANAKU_CORS_ORIGIN` | `*` | Origin for management and applicable Wanaku-generated responses. Also overrides the origin in the embedded pipeline CORS filters. |
 | `WANAKU_AUTH_ISSUER` | _(unset = disabled)_ | OIDC issuer URL for RFC 9728 metadata endpoint |
 | `WANAKU_AUTH_UPSTREAM_ISSUER` | `WANAKU_AUTH_ISSUER` | Internal OIDC issuer URL for token requests |
 | `WANAKU_FORWARD_HEADERS` | _(unset = none)_ | Comma-separated list of HTTP header names to forward from incoming MCP requests to downstream tool invocations (e.g., `Authorization,DPoP`). Per-tool overrides via the `wanaku.forward_headers` label. |

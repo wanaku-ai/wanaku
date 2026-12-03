@@ -19,6 +19,7 @@ pub mod persistence;
 pub mod registry;
 pub mod revision;
 pub mod semantic_audit;
+pub mod startup;
 pub mod time;
 pub mod wasm;
 
