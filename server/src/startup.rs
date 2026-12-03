@@ -94,6 +94,7 @@ fn filter_allows_any_origin<'a>(
             .get("allow_origins")
             .and_then(serde_yaml::Value::as_sequence)
             .is_some_and(|origins| origins.iter().any(|origin| origin.as_str() == Some("*"))),
+        "static_response" => static_response_allows_any_origin(&filter.config),
         "iterative_request_router" => filter
             .config
             .get("steps")
@@ -115,10 +116,61 @@ fn filter_allows_any_origin<'a>(
     }
 }
 
+fn static_response_allows_any_origin(config: &serde_yaml::Value) -> bool {
+    config
+        .get("headers")
+        .and_then(serde_yaml::Value::as_sequence)
+        .is_some_and(|headers| {
+            headers.iter().any(|header| {
+                header
+                    .get("name")
+                    .and_then(serde_yaml::Value::as_str)
+                    .is_some_and(|name| name.eq_ignore_ascii_case("access-control-allow-origin"))
+                    && header
+                        .get("value")
+                        .and_then(serde_yaml::Value::as_str)
+                        .is_some_and(|value| value.trim_matches([' ', '\t']) == "*")
+            })
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use wanaku_types::startup::{AuthBoundary, StartupCode};
+
+    #[test]
+    fn custom_static_response_warns_only_for_wildcard_cors() {
+        let mut env = WanakuEnv::from_lookup(|_| None);
+        env.auth_boundary = AuthBoundary::TrustedProxy;
+        env.cors_origin = "https://example.com".to_owned();
+        for (value, expected) in [(" * ", true), ("https://example.com", false)] {
+            let config = Config::from_yaml(&format!(
+                r#"
+listeners:
+  - {{name: static, address: "127.0.0.1:9001", filter_chains: [response]}}
+filter_chains:
+  - name: response
+    filters:
+      - filter: static_response
+        status: 200
+        headers:
+          - {{name: X-Example, value: "*"}}
+          - {{name: Access-Control-Allow-Origin, value: "{value}"}}
+"#
+            ))
+            .unwrap();
+            let diagnostics: Vec<_> = expected
+                .then_some(StartupDiagnostic {
+                    code: StartupCode::WildcardCorsWithTrustedProxy,
+                    listener: "static",
+                    address: "127.0.0.1:9001",
+                })
+                .into_iter()
+                .collect();
+            assert_eq!(validate_listeners(&config, &env), diagnostics);
+        }
+    }
 
     #[test]
     fn embedded_binds_are_reported_with_existing_defaults() {

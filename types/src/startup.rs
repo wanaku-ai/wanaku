@@ -89,11 +89,17 @@ fn is_hostname_bind(address: &str) -> bool {
     let Some((host, port)) = address.rsplit_once(':') else {
         return false;
     };
-    // Leave name resolution and platform-specific hostname support to the bind layer.
-    !host.trim_end_matches('.').is_empty()
-        && host
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok()
 }
 
@@ -116,6 +122,7 @@ mod tests {
             ("192.0.2.1:8080", Some(UnacknowledgedNonLoopback)),
             ("[2001:db8::1]:8080", Some(UnacknowledgedNonLoopback)),
             ("localhost:8080", Some(UnacknowledgedHostnameBind)),
+            ("node-1.example.:8080", Some(UnacknowledgedHostnameBind)),
             ("127.0.0.1", Some(InvalidListenerAddress)),
             ("0.0.0.0:65536", Some(InvalidListenerAddress)),
             ("[::1:8080", Some(InvalidListenerAddress)),
@@ -138,6 +145,34 @@ mod tests {
                 })
                 .collect();
             assert_eq!(diagnostics, expected, "{address}");
+        }
+    }
+
+    #[test]
+    fn boundary_declarations_do_not_acknowledge_malformed_hostname_binds() {
+        for boundary in [
+            AuthBoundary::Unspecified,
+            AuthBoundary::TrustedProxy,
+            AuthBoundary::PublicUnauthenticatedDev,
+        ] {
+            for address in ["a..b:8080", "localhost:+8080", "a..:8080", "-node:8080"] {
+                let diagnostics = validate_startup(
+                    [ListenerSettings {
+                        name: "management",
+                        address,
+                        allows_any_cors_origin: false,
+                    }],
+                    boundary,
+                );
+                assert_eq!(
+                    diagnostics,
+                    [StartupDiagnostic {
+                        code: StartupCode::InvalidListenerAddress,
+                        listener: "management",
+                        address,
+                    }]
+                );
+            }
         }
     }
 

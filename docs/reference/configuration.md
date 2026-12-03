@@ -28,7 +28,7 @@ Wanaku checks the management listener and every HTTP listener in the effective p
 Set `WANAKU_AUTH_BOUNDARY` to declare how the deployment protects its listeners.
 
 - Leave the setting unset for loopback development. Wanaku warns for non-loopback IP addresses and hostname binds. It does not resolve hostnames during the check.
-- Use `trusted_proxy` when an external proxy authenticates requests and network controls restrict every non-loopback Wanaku listener to its designated proxy. Wanaku warns if a pipeline CORS filter or an applicable Wanaku-generated response allows every origin. Use an explicit browser origin for an authenticated deployment.
+- Use `trusted_proxy` when an external proxy authenticates requests and network controls restrict every non-loopback Wanaku listener to its designated proxy. Wanaku warns if a pipeline CORS filter, a static response, or an applicable Wanaku-generated response allows every origin. Use an explicit browser origin for an authenticated deployment.
 - Use `public_unauthenticated_dev` to acknowledge non-loopback exposure without an authentication proxy in a development environment.
 
 Wanaku treats unrecognized values as undeclared. Startup diagnostics include a reason code and listener name. An invalid management bind address produces a warning in any mode. Praxis still rejects invalid pipeline bind addresses during configuration loading. The startup checks are advisory.
