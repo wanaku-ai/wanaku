@@ -308,11 +308,20 @@ Your system prompt tells the LLM what to extract from that context. The engine s
 
 ### Evaluator data scope
 
-Catalog reads use the namespace resolved by the MCP pipeline. A filtered tool response includes only enabled tools from that catalog. Name matches are exact within the catalog. A request without a resolved namespace has an empty evaluator catalog.
+Catalog and history reads require a request-local namespace authorization decision. Route resolution alone supplies no evaluator data. Without a decision, catalog and history reads return empty results. A filtered tool response includes only enabled tools from the authorized catalog. Name matches are exact within the catalog.
 
-A virtual route that resolves to a concrete member uses that member's scope. For virtual discovery, the configured group grants access to its member tools through qualified names such as `member/tool`. A WASM processor can read that catalog through `list-tools` or `list-tools-in-namespace("virtual-ns/group")`. The virtual catalog grants neither conversation access nor access to individual member catalogs.
+To authorize evaluator data, configure mTLS on the MCP listener. Add `wanaku_namespace_authorization` immediately after `wanaku_namespace` in the MCP pipeline configuration. Specify the lowercase hexadecimal SHA-256 digest of each verified leaf certificate and its allowed namespaces.
 
-Deployments must authorize access to MCP namespaces before evaluator execution. The route selects the namespace. It does not authenticate the caller.
+```yaml
+- filter: wanaku_namespace
+- filter: wanaku_namespace_authorization
+  grants:
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": [finance]
+```
+
+The authorization filter rejects MCP requests without a matching grant before evaluator execution. The default pipeline omits this filter and supplies no evaluator catalog or history.
+
+A virtual request requires a grant for `virtual-ns/<group>` and the concrete member it selects. Virtual discovery requires grants for the group and all its current members. It exposes member tools through qualified names such as `member/tool`. A WASM processor can read that catalog through `list-tools` or `list-tools-in-namespace("virtual-ns/group")`. The virtual catalog grants neither conversation access nor access to individual member catalogs.
 
 Both LLM context and WASM history imports use the same ownership check. The stored namespace and verified downstream mTLS leaf certificate digest must match the MCP request. The conversation ID selects a conversation within that scope. Request headers and arguments cannot grant ownership. Wanaku has no namespace-to-conversation fallback.
 

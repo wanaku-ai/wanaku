@@ -42,7 +42,15 @@ impl PromptListFilter {
             ));
         };
 
-        let prompts = registry.list_prompts_in_namespace(namespace);
+        let mut prompts = registry.list_prompts_in_namespace(namespace);
+        let authorization = ctx.extensions.get::<crate::NamespaceAuthorization>();
+        prompts.retain(|prompt| {
+            crate::namespace_authorization::catalog_entry_allowed(
+                authorization,
+                namespace,
+                prompt.namespace.as_deref(),
+            )
+        });
         let mcp_prompts: Vec<serde_json::Value> = prompts
             .iter()
             .map(|p| {
