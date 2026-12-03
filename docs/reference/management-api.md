@@ -303,7 +303,7 @@ Wanaku publishes the forward record, tools, resources, and prompts together. A l
 
 The snapshot queued for persistence uses the same publication. The snapshot stores dynamic forward records and disabled overrides. Startup discovery restores the full inventory.
 
-Deletion closes admission for calls that are still preparing their upstream requests. Wanaku checks admission after credential resolution, before it hands the request to the upstream transport. A call admitted before deletion can finish independently.
+For resource reads and prompt retrievals, Wanaku checks admission after credential resolution and before handing the request to the upstream transport. A request admitted before deletion can finish independently.
 
 The request body can also contain `credentialBindings`, a map from purpose (`discovery`, `invocation`) to binding id. Create the definitions through the binding API or declare them in `wanaku.yaml`. See [Credential Brokerage](../govern/credential-brokerage.md#attaching-a-binding-to-a-forward).
 
