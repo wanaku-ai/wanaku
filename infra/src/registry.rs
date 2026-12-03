@@ -258,18 +258,6 @@ impl RuntimeRegistry {
             .map(|(tool, invocation)| (tool, invocation.map(|invocation| invocation.admission)))
     }
 
-    /// Read the current configuration for an open registration.
-    pub fn forward_for_invocation(
-        &self,
-        name: &str,
-        admission: &ForwardAdmission,
-    ) -> Option<ForwardEntry> {
-        self.read_forward_publication(|| {
-            let current = self.forwards.get(name)?;
-            Arc::ptr_eq(&current.admission.0, &admission.0).then(|| current.forward.clone())
-        })
-    }
-
     /// Remove a forward and its discovered capabilities when the predicate
     /// holds for the stored entry.
     ///
@@ -689,6 +677,7 @@ impl RuntimeRegistry {
         }
 
         match self.forwards.entry(forward.name.clone()) {
+            // A discovery publication preserves admission for already pinned requests.
             dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().forward = forward,
             dashmap::mapref::entry::Entry::Vacant(entry) => {
                 entry.insert(ForwardInvocation::new(forward));
@@ -2231,7 +2220,7 @@ mod tests {
             let selection = std::thread::scope(|scope| {
                 let lookup = scope.spawn(|| {
                     start.wait();
-                    registry.select_tool_for_invocation(DEFAULT_NAMESPACE, "echo")
+                    registry.resolve_tool(DEFAULT_NAMESPACE, "echo")
                 });
                 start.wait();
                 assert!(registry.remove_forward("owned"));
@@ -2242,20 +2231,13 @@ mod tests {
             });
 
             // Nothing can be selected after removal and before the new tool is registered.
-            if let Some((tool, admission)) = selection {
-                let admission = admission.expect("forward admission");
-                let forward = registry.forward_for_invocation("owned", &admission);
-                if tool.description == "original" {
-                    assert!(forward.is_none());
-                    assert!(admission.admit().is_err());
-                } else {
-                    assert_eq!(tool.description, "replacement");
-                    assert_eq!(
-                        forward.expect("replacement forward").labels["owner"],
-                        "replacement"
-                    );
-                    assert!(admission.admit().is_ok());
-                }
+            if let Some((tool, invocation)) = selection {
+                let invocation = invocation.expect("forward selection");
+                assert_eq!(invocation.forward.labels["owner"], tool.description);
+                assert_eq!(
+                    invocation.admission.admit().is_ok(),
+                    tool.description == "replacement"
+                );
             }
         }
     }
