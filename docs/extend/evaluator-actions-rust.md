@@ -104,13 +104,9 @@ impl Guest for SafetyReview {
 ```rust
 use bindings::wanaku::evaluator::{registry, response, validation, conversation, log};
 
-// Registry
+// Registry imports use the authorized namespace.
 let tools = registry::list_tools();
-// get_tool and copy_tool_to_namespace use the `default` namespace first.
-// The copy keeps the source tool. It returns false when another owner holds
-// the name in the target namespace.
 let tool = registry::get_tool("restart-database");
-let copied = registry::copy_tool_to_namespace("read-balance", "finance");
 
 // Response (call exactly one)
 response::pass();
@@ -137,6 +133,8 @@ log::info("message");
 log::warn("message");
 log::error("message");
 ```
+
+See [Evaluator data scope](../govern/evaluators.md#evaluator-data-scope) for history ownership and the requirements for registry writes.
 
 An action cannot set a routing key, such as `wanaku.namespace` or `mcp.name`. See [Metadata Propagation](../govern/evaluators.md#metadata-propagation) for the reserved keys.
 

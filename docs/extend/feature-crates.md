@@ -29,7 +29,7 @@ To write your own feature crate, follow [Build a feature crate](build-a-feature.
 
 ### Intercept
 
-The `wanaku_intercept` filter runs only in the inference proxy pipeline on port 8083. It does not record MCP traffic on port 8081. It reads OpenAI-style chat requests that have a `messages` array. It can insert a system message into the request before Wanaku forwards it. `WANAKU_INTERACTION_CAPACITY` sets the number of interactions in the store. The default is `1000`.
+The `wanaku_intercept` filter runs only in the inference proxy pipeline on port 8083. It does not record MCP traffic on port 8081. It reads OpenAI-style chat requests that have a `messages` array. It can insert a system message into the request before Wanaku forwards it. `WANAKU_INTERACTION_CAPACITY` sets the number of interactions in the store. The default is `1000`. See [Evaluator data scope](../govern/evaluators.md#evaluator-data-scope) for the capture namespace and client identity requirements.
 
 ### Authentication
 

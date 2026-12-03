@@ -13,6 +13,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 4_194_304;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct InterceptConfig {
+    /// Concrete namespace assigned to captured conversations by this pipeline.
+    pub conversation_namespace: Option<String>,
     /// Upper bound, in bytes, for a buffered request or response body.
     pub max_body_bytes: usize,
     /// Capture request and response bodies. Enabled by default because intent
@@ -37,6 +39,7 @@ pub struct InterceptConfig {
 impl Default for InterceptConfig {
     fn default() -> Self {
         Self {
+            conversation_namespace: None,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             capture_payloads: true,
             payload_max_bytes: DEFAULT_MAX_BODY_BYTES,
@@ -165,6 +168,14 @@ mod tests {
         assert_eq!(config.sensitive_json_pointers, ["/messages/0/content"]);
         assert_eq!(config.credential_markers, ["credential "]);
         assert_eq!(config.token_prefixes, ["custom_"]);
+    }
+
+    #[test]
+    fn parse_reads_the_pipeline_conversation_namespace() {
+        let node = serde_yaml::from_str("conversation_namespace: finance").unwrap();
+        let config = InterceptConfig::parse(&node);
+        assert_eq!(config.conversation_namespace.as_deref(), Some("finance"));
+        assert!(InterceptConfig::default().conversation_namespace.is_none());
     }
 
     #[test]
