@@ -92,3 +92,38 @@ Wanaku can also store semantic audit records from Camel runtimes, such as the Wa
 - [Redaction boundary](redaction.md): read what Wanaku removes before it stores an event.
 - [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md): send external records to the audit store.
 - [Management API](../reference/management-api.md): read the audit routes.
+
+## MCP request timeline
+
+Open a request event on the admin UI Audit page to see its timeline. The
+timeline shows the most recent 100 matching retained events in sequence order.
+
+Use `GET /api/v1/audit/events?correlation_id=<id>` to query the same evidence.
+The API returns the newest event first. Sort the events by `sequence` in
+ascending order to reconstruct the retained timeline. Use `offset` and `limit`
+to page through the results. Use the correlation ID reported by Wanaku.
+Use a distinct request ID for each request if you supply the ID yourself.
+
+Each event identifies the request with `request_id` and `correlation_id`.
+`namespace`, `operation`, and `target` identify the action when those values
+are available. For a resolved resource, `target` is the registered resource name.
+Read `decision` and `reason_code` together with these
+stage-specific attributes.
+
+| Stage | Evidence |
+| --- | --- |
+| Action policy | `policy_decision` distinguishes `no_match`, `explicit_allow`, and `explicit_deny`. `enforcement_action` shows the action taken. `matched_rules` lists the rule ID and reason code for each match when there are matches. |
+| Evaluator | `evaluator` identifies the selected evaluator when a trigger matches. `evaluation_status` distinguishes `not_evaluated`, `no_match`, `evaluated`, and `error`. `schema_retries` counts schema correction attempts. `processor_outcome` contains the processor action, `error`, or null if the processor did not run. `effective_action` shows the action after enforcement posture applies. |
+| Content integrity | `action` records the effect, such as `redact` or `block`. `findings` lists the rule and check that led to the action. |
+| Routing | Events have category `routing`. `destination_kind` is `mcp_forward`, `wasm`, or `local_prompt`. `upstream_id` contains the registered forward ID for remote dispatch. `duration_ms` measures routing and dispatch time. `dispatch_succeeded` indicates a result. `upstream_failure` or `local_dispatch_failure` includes `error_category`. The category is a host error kind or `application_error` for MCP tool results with `isError: true`. `routing_rejected` identifies failures during dispatch preparation. Its error categories are `forward_unavailable`, `invoker_unavailable`, `forward_preflight_failed`, and `invalid_arguments`. |
+
+Routing events record dispatch before response integrity checks.
+A request can stop before routing. Review earlier decision events for that
+request. Retention and audit configuration control which events are available.
+
+Routing evidence contains no request or response payload, header values,
+upstream addresses, or raw error messages. The audit store redacts resource
+targets that contain URI parameters, fragments, or user information. It applies its
+configured redaction rules to evidence strings and attributes. Optional
+decision payload capture uses the audit store's separate capture and redaction
+settings.

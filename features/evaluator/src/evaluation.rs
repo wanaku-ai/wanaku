@@ -51,6 +51,7 @@ pub struct EvaluationContext<'a, 'm> {
     pub namespace: &'a str,
     /// MCP arguments with their original JSON types.
     pub arguments: &'a serde_json::Value,
+    pub schema_retry: Option<&'a std::sync::atomic::AtomicBool>,
     pub compiled_schema: Option<&'a CompiledSchema>,
     pub metrics: Option<&'a MetricsStore>,
 }
@@ -197,6 +198,9 @@ async fn retry_invalid_result(
         .as_ref()
         .ok_or(EvaluationError::Schema)?;
     let schema = context.compiled_schema.ok_or(EvaluationError::Schema)?;
+    if let Some(retried) = context.schema_retry {
+        retried.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let retry = crate::engines::llm::retry_with_schema_correction(
         llm,
         context.mcp,
@@ -245,6 +249,7 @@ mod tests {
                 mcp: &context,
                 namespace: "default",
                 arguments: &serde_json::json!({ "city": "Berlin" }),
+                schema_retry: None,
                 compiled_schema: None,
                 metrics: None,
             },
@@ -282,7 +287,7 @@ mod tests {
     )]
     async fn execute_llm_with_schema(
         responses: Vec<wiremock::ResponseTemplate>,
-    ) -> (Result<String, EvaluationError>, MetricsStore) {
+    ) -> (Result<String, EvaluationError>, MetricsStore, bool) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer};
 
@@ -320,6 +325,7 @@ mod tests {
         let arguments = HashMap::new();
         let mcp = McpContext::new("tools/call", Some("test"), &arguments, &[], &[]);
         let metrics = MetricsStore::new();
+        let schema_retry = std::sync::atomic::AtomicBool::default();
         let result = execute_llm(
             "test",
             &definition,
@@ -328,13 +334,14 @@ mod tests {
                 mcp: &mcp,
                 namespace: "default",
                 arguments: &serde_json::json!({}),
+                schema_retry: Some(&schema_retry),
                 compiled_schema: Some(&schema),
                 metrics: Some(&metrics),
             },
         )
         .await;
         server.verify().await;
-        (result, metrics)
+        (result, metrics, schema_retry.into_inner())
     }
 
     fn content(value: &str) -> wiremock::ResponseTemplate {
@@ -365,20 +372,22 @@ mod tests {
             (content(" "), EvaluationError::Llm),
         ] {
             // One mounted response: a correction request would fail verification.
-            let (result, metrics) = execute_llm_with_schema(vec![response]).await;
+            let (result, metrics, retried) = execute_llm_with_schema(vec![response]).await;
             assert_eq!(result, Err(expected));
+            assert!(!retried);
             let snapshot = metrics.snapshot();
             let schema = &snapshot.evaluators["test"].schema;
             assert_eq!(schema.validations_pass + schema.validations_fail, 0);
             assert_eq!(schema.retries_success + schema.retries_failure, 0);
         }
 
-        let (result, metrics) = execute_llm_with_schema(vec![
+        let (result, metrics, retried) = execute_llm_with_schema(vec![
             content(r#"{"allowed":"invalid"}"#),
             content(r#"{"allowed":true}"#),
         ])
         .await;
         assert_eq!(result.as_deref(), Ok(r#"{"allowed":true}"#));
+        assert!(retried);
         assert_eq!(
             metrics.snapshot().evaluators["test"].schema.retries_success,
             1
@@ -387,12 +396,13 @@ mod tests {
 
     #[tokio::test]
     async fn failed_correction_call_keeps_its_failure_category() {
-        let (result, _) = execute_llm_with_schema(vec![
+        let (result, _, retried) = execute_llm_with_schema(vec![
             content(r#"{"allowed":"invalid"}"#),
             wiremock::ResponseTemplate::new(403),
         ])
         .await;
         assert_eq!(result, Err(EvaluationError::RemoteAuth));
+        assert!(retried);
     }
 
     #[tokio::test]
@@ -445,6 +455,7 @@ mod tests {
                 mcp: &mcp,
                 namespace: "default",
                 arguments: &serde_json::json!({}),
+                schema_retry: None,
                 compiled_schema: Some(&schema),
                 metrics: None,
             },

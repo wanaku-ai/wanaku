@@ -20,6 +20,7 @@ pub const DEFAULT_AUDIT_CAPACITY: usize = 10_000;
 #[serde(rename_all = "snake_case")]
 pub enum AuditCategory {
     Decision,
+    Routing,
     Administrative,
     Semantic,
 }

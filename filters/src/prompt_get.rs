@@ -8,6 +8,8 @@ use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::wasm::HostErrorKind;
 
+use crate::routing_audit::RoutingAudit;
+
 crate::body_filter_boilerplate!(PromptGetFilter, "wanaku_prompt_get");
 
 struct ParsedBody {
@@ -86,6 +88,13 @@ impl PromptGetFilter {
         };
 
         if prompt.messages.is_empty() && prompt.forward_id.is_some() {
+            let audit = RoutingAudit::start(
+                ctx,
+                crate::PROMPTS_GET,
+                prompt_name,
+                prompt.forward_id.as_deref(),
+                "mcp_forward",
+            );
             let invocation = match crate::credentials::require_available_forward(
                 invocation.as_ref(),
                 "prompt",
@@ -93,13 +102,17 @@ impl PromptGetFilter {
                 &parsed.id,
             ) {
                 Ok(invocation) => invocation,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(audit, action, "forward_unavailable"));
+                }
             };
             let forward = &invocation.forward;
             let address = forward.address.clone();
             let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
                 Ok(invoker) => invoker,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(audit, action, "invoker_unavailable"));
+                }
             };
 
             let forward_headers = HashMap::new();
@@ -126,11 +139,17 @@ impl PromptGetFilter {
             .await
             {
                 Ok(exchange) => exchange,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(
+                        audit,
+                        action,
+                        "forward_preflight_failed",
+                    ));
+                }
             };
 
             let response = self
-                .handle_forwarded_get(&address, prompt_name, &parsed, exchange)
+                .handle_forwarded_get((&address, audit), prompt_name, &parsed, exchange)
                 .await?;
             return Ok(crate::integrity::inspect_response(
                 ctx,
@@ -140,6 +159,7 @@ impl PromptGetFilter {
             .await);
         }
 
+        let audit = RoutingAudit::start(ctx, crate::PROMPTS_GET, prompt_name, None, "local_prompt");
         let messages: Vec<serde_json::Value> = prompt
             .messages
             .iter()
@@ -178,6 +198,7 @@ impl PromptGetFilter {
         });
 
         let response_body = Bytes::from(response.to_string());
+        RoutingAudit::finish(audit, None, false);
         let action = FilterAction::Reject(crate::response::json_response(response_body));
         Ok(crate::integrity::inspect_response(
             ctx,
@@ -193,7 +214,7 @@ impl PromptGetFilter {
     )]
     async fn handle_forwarded_get(
         &self,
-        forward_address: &str,
+        (forward_address, audit): (&str, Option<RoutingAudit>),
         prompt_name: &str,
         parsed: &ParsedBody,
         exchange: crate::credentials::ForwardExchange,
@@ -211,10 +232,18 @@ impl PromptGetFilter {
             Some(parsed.arguments.clone())
         };
 
-        match invoker
+        let result = invoker
             .get_prompt(forward_address, prompt_name, arguments, forward_headers)
-            .await
-        {
+            .await;
+        RoutingAudit::finish(
+            audit,
+            result
+                .as_ref()
+                .err()
+                .map(wanaku_infra::mcp_client::McpClientError::host_kind),
+            false,
+        );
+        match result {
             Ok(result) => {
                 let mut response = build_get_response(&parsed.id, &result, &redactor);
                 if let Some(namespace) = &parsed.virtual_owner {

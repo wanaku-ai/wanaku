@@ -256,8 +256,10 @@ The filter captures the snapshot once at the start of evaluation. The decision a
 
 A rejected activation and a revision conflict do not change the snapshot.
 
-## Deferred work
+## Audit evidence
 
-Governance audit events and external decision evidence belong to [#1869](https://github.com/wanaku-ai/wanaku/issues/1869). Action-policy decisions already retain rule IDs and reason codes for that integration. Wanaku does not copy structured request values into management responses.
+Action-policy events include the decision, matched rule IDs, and reason codes. Open the [request timeline](./audit-trail.md#mcp-request-timeline) to see these events alongside evaluator and routing evidence.
+
+## Deferred work
 
 Agent-to-agent action adapters belong to [#383](https://github.com/wanaku-ai/wanaku/issues/383). The engine and action context are transport-neutral so that work can reuse the current rule semantics.

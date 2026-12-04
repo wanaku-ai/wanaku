@@ -10,6 +10,7 @@ export type AuditCategory = (typeof AuditCategory)[keyof typeof AuditCategory];
 
 export const AuditCategory = {
   decision: "decision",
+  routing: "routing",
   administrative: "administrative",
   semantic: "semantic",
 } as const;

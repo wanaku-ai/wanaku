@@ -716,7 +716,26 @@ fn redact_principal_strings(redactor: &AuditRedactor, event: &mut AuditEvent) {
     );
 }
 
+fn sensitive_resource_target(event: &AuditEvent) -> bool {
+    // Resource identifiers are request URIs. Avoid retaining parameters, fragments
+    // or user information even when the values have no known credential shape.
+    event.protocol == "mcp"
+        && event.operation == wanaku_types::RESOURCES_READ
+        && event.target.as_deref().is_some_and(|target| {
+            target.contains(['?', '#'])
+                || target.split_once("://").is_some_and(|(_, rest)| {
+                    rest.split('/')
+                        .next()
+                        .is_some_and(|authority| authority.contains('@'))
+                })
+        })
+}
+
 fn redact_outcome_strings(redactor: &AuditRedactor, event: &mut AuditEvent) {
+    if sensitive_resource_target(event) {
+        event.target = Some("[REDACTED]".to_owned());
+        event.redaction.redacted_fields.push("/target".to_owned());
+    }
     redact_optional_string(redactor, "/target", &mut event.target, &mut event.redaction);
     redact_required_string(
         redactor,
