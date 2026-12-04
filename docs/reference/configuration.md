@@ -33,7 +33,7 @@ Set `WANAKU_AUTH_BOUNDARY` to declare how the deployment protects its listeners.
 
 Wanaku treats unrecognized values as undeclared. Startup diagnostics include a reason code and listener name. An invalid management bind address produces a warning in any mode. Praxis still rejects invalid pipeline bind addresses during configuration loading. The startup checks are advisory.
 
-The proxy declaration records the operator's intent. It does not verify proxy reachability, authenticate a request, or grant trust to caller-supplied identity headers. Configure the authentication proxy and network controls separately. See [Authentication](../operate/authentication.md) and [deployment hardening issue #1965](https://github.com/wanaku-ai/wanaku/issues/1965).
+The proxy declaration records the operator's intent. It does not verify proxy reachability, authenticate a request, or grant trust to caller-supplied identity headers. Configure the authentication proxy and network controls separately. See [Authentication](../operate/authentication.md).
 
 ## Development (Local Machine)
 
