@@ -18,6 +18,7 @@ on:
       - .github/workflows/early-access.yml
       - .github/workflows/lychee-links.yml
       - .github/workflows/pr-labeler.yml
+      - .github/workflows/pr-labeler-trigger.yml
       - .github/workflows/release.yml
       - .github/workflows/ui-e2e-tests.yml
       - .oss-ai-helper-rules/**

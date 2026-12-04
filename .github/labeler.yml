@@ -15,14 +15,8 @@
 # limitations under the License.
 #
 
-# actions/labeler v7 uses regular expressions for branch matching.
-wanaku-main:
-  - base-branch:
-      - '^main$'
-
-wanaku-stable:
-  - base-branch:
-      - '^[0-9]+\.[0-9]+\.([0-9]+|x)$'
+# The base branch labels (wanaku-main, wanaku-stable) are set by .github/workflows/pr-labeler.yml.
+# actions/labeler cannot match base-branch rules when it runs from workflow_run.
 
 ci:
   - changed-files:

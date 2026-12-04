@@ -15,12 +15,16 @@
 # limitations under the License.
 # ---------------------------------------------------------------------------
 
+
 name: Label pull request
 
 on:
-  # Label fork PRs using the base repository configuration.
-  pull_request_target:
-    types: [opened, reopened, synchronize, edited, ready_for_review]
+  # GitHub blocks pull_request_target in public repositories. "Label pull request trigger" runs on
+  # pull_request and this workflow runs after it, with the base repository token and configuration.
+  # The pull request code is never checked out or run here.
+  workflow_run:
+    workflows: [Label pull request trigger]
+    types: [completed]
 
 permissions:
   contents: read
@@ -28,15 +32,63 @@ permissions:
   # Allow the action to create labels from the configuration.
   issues: write
 
-concurrency:
-  group: pr-labeler-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   label:
     runs-on: ubuntu-slim
+    if: github.event.workflow_run.event == 'pull_request'
+    concurrency:
+      group: pr-labeler-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
+      cancel-in-progress: false
     steps:
+      - name: Find pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # workflow_run does not list pull requests from forks, so find the open pull request by its head.
+          PR_JSON=$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
+            --jq "[.[] | select(.head.sha == \"${HEAD_SHA}\")] | first // empty")
+          if [[ -z "$PR_JSON" ]]; then
+            echo "No open pull request has head ${HEAD_SHA}; a newer push has its own run"
+            exit 0
+          fi
+          echo "number=$(echo "$PR_JSON" | jq -r '.number')" >> "$GITHUB_OUTPUT"
+          echo "base_ref=$(echo "$PR_JSON" | jq -r '.base.ref')" >> "$GITHUB_OUTPUT"
+
       - name: Apply pull request labels
+        if: steps.pr.outputs.number != ''
         uses: actions/labeler@bf12e9b00b37c5c0ca2b87b79b2daf7891dbda13 # v7.0.0
         with:
+          pr-number: ${{ steps.pr.outputs.number }}
           sync-labels: true
+
+      # actions/labeler reads base-branch rules from a pull_request payload, which workflow_run does not have.
+      - name: Apply base branch label
+        if: steps.pr.outputs.number != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          BASE_REF: ${{ steps.pr.outputs.base_ref }}
+        run: |
+          if [[ "$BASE_REF" == "main" ]]; then
+            WANTED=wanaku-main
+          elif [[ "$BASE_REF" =~ ^[0-9]+\.[0-9]+\.([0-9]+|x)$ ]]; then
+            WANTED=wanaku-stable
+          else
+            WANTED=""
+          fi
+          # Read the labels after the labeler step, then remove a base branch label that no longer applies.
+          CURRENT=$(gh api "repos/${REPO}/issues/${PR_NUMBER}/labels" --jq '.[].name')
+          for LABEL in wanaku-main wanaku-stable; do
+            if [[ "$LABEL" != "$WANTED" ]] && grep -qxF "$LABEL" <<< "$CURRENT"; then
+              gh api -X DELETE "repos/${REPO}/issues/${PR_NUMBER}/labels/${LABEL}" --silent
+            fi
+          done
+          if [[ -n "$WANTED" ]] && ! grep -qxF "$WANTED" <<< "$CURRENT"; then
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/labels" -f "labels[]=${WANTED}" --silent
+          fi
