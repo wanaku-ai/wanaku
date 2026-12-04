@@ -269,6 +269,25 @@ pub fn add_mcp_request_context(event: &mut AuditEvent, body: Option<&[u8]>) {
     event.payload = Some(payload);
 }
 
+/// Server-owned identity of a single MCP pipeline execution.
+pub struct McpExecutionId(pub String);
+
+impl McpExecutionId {
+    pub fn attach(&self, event: &mut AuditEvent, inbound_request_id: Option<&str>) {
+        event.correlation_id.clone_from(&self.0);
+        event.stream_id.clone_from(&self.0);
+        event
+            .attributes
+            .insert("execution_correlated".to_owned(), Value::Bool(true));
+        event.request_id = Some(
+            inbound_request_id
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&self.0)
+                .to_owned(),
+        );
+    }
+}
+
 /// Add MCP body context and prefer a trusted HTTP request ID for correlation.
 ///
 /// The body-derived conversation ID remains unchanged when the HTTP request ID

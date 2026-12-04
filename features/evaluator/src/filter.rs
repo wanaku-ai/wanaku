@@ -423,6 +423,9 @@ fn outcome_event(
         body.map(bytes::Bytes::as_ref),
         ctx.request_id(),
     );
+    if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
+        execution.attach(&mut event, ctx.request_id());
+    }
     event
 }
 

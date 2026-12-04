@@ -59,6 +59,7 @@ impl PromptGetFilter {
             .map(|_| namespace.to_owned());
 
         let Some(prompt_name) = parsed.name.as_deref() else {
+            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "missing_target");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -70,6 +71,7 @@ impl PromptGetFilter {
 
         let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
             tracing::error!("RuntimeRegistry not found in request extensions");
+            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "registry_unavailable");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INTERNAL_ERROR,
@@ -79,6 +81,7 @@ impl PromptGetFilter {
 
         let Some((prompt, invocation)) = registry.resolve_prompt(namespace, prompt_name) else {
             warn!(prompt = %prompt_name, "prompt not found in registry");
+            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "target_not_found");
             return Ok(crate::response::json_rpc_host_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -91,7 +94,7 @@ impl PromptGetFilter {
             let audit = RoutingAudit::start(
                 ctx,
                 crate::PROMPTS_GET,
-                prompt_name,
+                Some(prompt_name),
                 prompt.forward_id.as_deref(),
                 "mcp_forward",
             );
@@ -159,7 +162,13 @@ impl PromptGetFilter {
             .await);
         }
 
-        let audit = RoutingAudit::start(ctx, crate::PROMPTS_GET, prompt_name, None, "local_prompt");
+        let audit = RoutingAudit::start(
+            ctx,
+            crate::PROMPTS_GET,
+            Some(prompt_name),
+            None,
+            "local_prompt",
+        );
         let messages: Vec<serde_json::Value> = prompt
             .messages
             .iter()

@@ -31,7 +31,7 @@ impl RoutingAudit {
     pub(crate) fn start(
         ctx: &HttpFilterContext<'_>,
         operation: &'static str,
-        target: &str,
+        target: Option<&str>,
         upstream_id: Option<&str>,
         destination_kind: &'static str,
     ) -> Option<Self> {
@@ -48,18 +48,38 @@ impl RoutingAudit {
                 .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE)
                 .to_owned(),
         );
-        event.target = Some(target.to_owned());
+        event.target = target.map(str::to_owned);
         event.upstream_id = upstream_id.map(str::to_owned);
         event.attributes.insert(
             "destination_kind".to_owned(),
             serde_json::json!(destination_kind),
         );
         add_mcp_request_context_with_id(&mut event, None, ctx.request_id());
+        if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
+            execution.attach(&mut event, ctx.request_id());
+        }
         Some(Self {
             store,
             event,
             start: Instant::now(),
         })
+    }
+
+    pub(crate) fn record_terminal(
+        ctx: &HttpFilterContext<'_>,
+        operation: &'static str,
+        category: &'static str,
+    ) {
+        let audit = Self::start(
+            ctx,
+            operation,
+            audit_target(ctx, operation),
+            None,
+            "unresolved",
+        );
+        if let Some(audit) = audit {
+            audit.record(Some(("routing_rejected", serde_json::json!(category))));
+        }
     }
 
     pub(crate) fn finish(

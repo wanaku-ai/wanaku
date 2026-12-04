@@ -34,8 +34,13 @@ pub(crate) async fn call_handler(
     tool: &ToolEntry,
     arguments: &HashMap<String, Value>,
 ) -> Result<FilterAction, FilterError> {
-    let audit =
-        crate::routing_audit::RoutingAudit::start(ctx, crate::TOOLS_CALL, &tool.name, None, "wasm");
+    let audit = crate::routing_audit::RoutingAudit::start(
+        ctx,
+        crate::TOOLS_CALL,
+        Some(&tool.name),
+        None,
+        "wasm",
+    );
     if let Err(message) = validate_arguments(tool, arguments) {
         let action =
             crate::response::json_rpc_error(id, crate::response::JSONRPC_INVALID_PARAMS, &message);

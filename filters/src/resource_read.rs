@@ -181,6 +181,7 @@ impl ResourceReadFilter {
         let mut parsed = parse_body(body, json_rpc_id);
 
         let Some(resource_uri) = parsed.uri.as_deref() else {
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "missing_target");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -200,6 +201,7 @@ impl ResourceReadFilter {
 
         let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
             tracing::error!("RuntimeRegistry not found in request extensions");
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "registry_unavailable");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INTERNAL_ERROR,
@@ -213,6 +215,7 @@ impl ResourceReadFilter {
         };
         let Some((resource, invocation)) = selection else {
             warn!(uri = %resource_uri, namespace = %namespace, "resource not found in registry");
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "target_not_found");
             return Ok(crate::response::json_rpc_host_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -224,6 +227,11 @@ impl ResourceReadFilter {
         if resource.is_mcp_forward() {
             if resource.forward_id.is_none() {
                 warn!(uri = %resource_uri, "forwarded resource missing forwardId provenance");
+                RoutingAudit::record_terminal(
+                    ctx,
+                    crate::RESOURCES_READ,
+                    "missing_forward_provenance",
+                );
                 return Ok(crate::response::json_rpc_host_error(
                     &parsed.id,
                     crate::response::JSONRPC_INTERNAL_ERROR,
@@ -234,7 +242,7 @@ impl ResourceReadFilter {
             let audit = RoutingAudit::start(
                 ctx,
                 crate::RESOURCES_READ,
-                &resource.name,
+                Some(&resource.name),
                 resource.forward_id.as_deref(),
                 "mcp_forward",
             );
@@ -303,6 +311,7 @@ impl ResourceReadFilter {
         }
 
         warn!(uri = %resource_uri, resource_type = %resource.type_, "unsupported resource type — only MCP-forwarded resources are supported");
+        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "unsupported_target_type");
         Ok(crate::response::json_rpc_error(
             &parsed.id,
             crate::response::JSONRPC_INTERNAL_ERROR,

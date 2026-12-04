@@ -123,6 +123,7 @@ impl ToolCallFilter {
         let json_rpc_id =
             crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
         if !arguments_are_object(body) {
+            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "invalid_arguments");
             return Ok(crate::response::json_rpc_error(
                 &json_rpc_id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -134,6 +135,7 @@ impl ToolCallFilter {
         let tool_name = match ctx.get_metadata(crate::MCP_NAME_KEY) {
             Some(n) => n.to_owned(),
             None => {
+                RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_target");
                 return Ok(crate::response::json_rpc_error(
                     &parsed.id,
                     crate::response::JSONRPC_INVALID_PARAMS,
@@ -194,6 +196,7 @@ impl ToolCallFilter {
 
         let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
             tracing::error!("RuntimeRegistry not found in request extensions");
+            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "registry_unavailable");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INTERNAL_ERROR,
@@ -204,7 +207,10 @@ impl ToolCallFilter {
         let (tool, admission) = match resolve_tool(ctx, registry, namespace, &tool_name, &parsed.id)
         {
             Ok(tool) => tool,
-            Err(action) => return Ok(action),
+            Err(action) => {
+                RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "target_not_found");
+                return Ok(action);
+            }
         };
 
         if tool.type_ == "wasm" {
@@ -230,6 +236,7 @@ impl ToolCallFilter {
         }
 
         warn!(tool = %tool_name, tool_type = %tool.type_, "unsupported tool type — only MCP-forwarded tools are supported");
+        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "unsupported_target_type");
         Ok(crate::response::json_rpc_error(
             &parsed.id,
             crate::response::JSONRPC_INTERNAL_ERROR,
@@ -254,6 +261,7 @@ impl ToolCallFilter {
             .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
         if tool.forward_id.is_none() {
             warn!(tool = %tool_name, "forwarded tool missing forwardId provenance");
+            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_forward_provenance");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INTERNAL_ERROR,
@@ -263,7 +271,7 @@ impl ToolCallFilter {
         let audit = RoutingAudit::start(
             ctx,
             crate::TOOLS_CALL,
-            tool_name,
+            Some(tool_name),
             tool.forward_id.as_deref(),
             "mcp_forward",
         );
@@ -1553,7 +1561,6 @@ rules:
         reason = "whole-filter fixture and routing evidence matrix"
     )]
     async fn audit_records_dispatch_outcomes_without_request_or_upstream_details() {
-        use praxis_filter::HttpFilter as _;
         use wanaku_infra::audit::InMemoryAuditStore;
         use wanaku_types::audit::{
             AuditCategory, AuditDecision, AuditHandle, AuditQuery, AuditStore,
@@ -1586,14 +1593,9 @@ rules:
                 forward.available = false;
                 registry.register_forward(forward);
             }
-            let req = request(&[("x-client-token", "client-value")]);
+            let mut req = request(&[("x-client-token", "client-value")]);
+            req.uri = "/default/mcp".parse().unwrap();
             let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
-            ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
-            praxis_filter::builtins::TraceContextFilter
-                .on_request(&mut ctx)
-                .await
-                .unwrap();
-            let request_id = ctx.request_id().unwrap().to_owned();
             let store = Arc::new(InMemoryAuditStore::configured(
                 10,
                 None,
@@ -1605,6 +1607,13 @@ rules:
             let mut body = Some(bytes::Bytes::from_static(
                 br#"{"jsonrpc":"2.0","id":7,"params":{"arguments":{"message":"private argument"}}}"#,
             ));
+            pin_tool(&mut ctx, &mut body).await;
+            let request_id = ctx
+                .extensions
+                .get::<wanaku_types::audit::McpExecutionId>()
+                .unwrap()
+                .0
+                .clone();
             let filter = ToolCallFilter {
                 max_body_bytes: 1024,
             };

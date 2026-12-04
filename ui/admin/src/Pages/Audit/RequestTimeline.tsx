@@ -65,7 +65,7 @@ export const RequestTimeline = ({ correlationId }: { correlationId: string }) =>
   }, [correlationId, listEvents]);
 
   const events = timeline?.events
-    .filter((event) => !event.source && event.category !== 'administrative')
+    .filter((event) => !event.source && event.attributes.execution_correlated === true)
     .sort((left, right) => left.sequence - right.sequence);
 
   return (

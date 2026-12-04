@@ -191,6 +191,7 @@ struct RequestEvaluation<'a> {
 struct DecisionAuditContext<'a> {
     store: &'a dyn AuditStore,
     request_id: Option<&'a str>,
+    execution: Option<&'a wanaku_types::audit::McpExecutionId>,
     operation: Option<&'a str>,
     namespace: Option<&'a str>,
     target: Option<&'a str>,
@@ -212,6 +213,7 @@ impl<'a> DecisionAuditContext<'a> {
         Some(Self {
             store: ctx.extensions.get::<AuditHandle>()?,
             request_id: ctx.request_id(),
+            execution: ctx.extensions.get::<wanaku_types::audit::McpExecutionId>(),
             operation,
             namespace: ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
             a2a_version: ctx.get_metadata("wanaku.a2a.version"),
@@ -543,6 +545,9 @@ fn record_event(
         body.map(bytes::Bytes::as_ref),
         audit.request_id,
     );
+    if let Some(execution) = audit.execution {
+        execution.attach(&mut event, audit.request_id);
+    }
     if crate::a2a::is_supported_method(&event.operation) {
         event.protocol = "a2a".to_owned();
         if let Some(version) = audit.a2a_version {
@@ -1071,6 +1076,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("request-allow"),
+            execution: None,
             target: Some("safe"),
             policy_revision: Some("revision-1".to_owned()),
             virtual_namespace: None,
@@ -1118,6 +1124,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("request-deny"),
+            execution: None,
             target: Some("unsafe"),
             policy_revision: Some("revision-1".to_owned()),
             virtual_namespace: None,
@@ -1369,6 +1376,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("audit-mode-request"),
+            execution: None,
             target: Some("unsafe"),
             policy_revision: None,
             virtual_namespace: None,
@@ -1464,6 +1472,7 @@ mod tests {
             a2a_version: Some("1.0"),
             store: &store,
             request_id: Some("http-request"),
+            execution: None,
             target: Some("worker"),
             policy_revision: None,
             virtual_namespace: None,

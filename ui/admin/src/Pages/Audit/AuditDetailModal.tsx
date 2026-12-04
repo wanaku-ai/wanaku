@@ -107,7 +107,7 @@ export const AuditDetailModal = ({ event, onRequestClose }: AuditDetailModalProp
         </dl>
       </section>
       {!event.source &&
-        event.request_id &&
+        event.attributes.execution_correlated === true &&
         event.protocol === 'mcp' &&
         !event.redaction.redacted_fields.includes('/correlation_id') && (
           <RequestTimeline correlationId={event.correlation_id} key={event.correlation_id} />
