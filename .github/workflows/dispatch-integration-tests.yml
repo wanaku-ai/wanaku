@@ -3,49 +3,57 @@ name: Dispatch Integration Tests
 on:
   issue_comment:
     types: [created]
-  # pull_request_target gives access to secrets for fork PRs. The PR code is never checked out
-  # or run here: this workflow only dispatches to wanaku-tests.
-  pull_request_target:
-    branches:
-      - main
-      - '[0-9]+.[0-9]+.x'
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths-ignore:
-      - '**.md'
-      - .claude/**
-      - .github/dependabot.yml
-      - .github/labeler.yml
-      - .github/workflows/early-access.yml
-      - .github/workflows/lychee-links.yml
-      - .github/workflows/pr-labeler.yml
-      - .github/workflows/pr-labeler-trigger.yml
-      - .github/workflows/release.yml
-      - .github/workflows/ui-e2e-tests.yml
-      - .oss-ai-helper-rules/**
-      - docs/**
-      - LICENSE
-      - xtask/**
-      - deploy/**
-      - artwork/**
-      - examples/**
-      - jreleaser/**
-      - tests/**
-      - ui/**
+  # GitHub blocks pull_request_target in public repositories. "Integration tests trigger" runs on
+  # pull_request (with its branch and path filters), and this workflow runs after it with access to the
+  # secrets. The pull request code is never checked out or run here: this workflow only dispatches to
+  # wanaku-tests.
+  workflow_run:
+    workflows: [Integration tests trigger]
+    types: [completed]
 
 permissions:
   contents: read
 
-concurrency:
-  # Comments that do not request the tests get a unique group, so they cannot cancel a pending run.
-  group: >-
-    ${{ (github.event_name == 'pull_request_target' || contains(github.event.comment.body, '/wanaku-integration-tests'))
-      && format('integration-tests-pr-{0}', github.event.issue.number || github.event.pull_request.number)
-      || format('integration-tests-ignored-{0}', github.run_id) }}
-  cancel-in-progress: true
-
 jobs:
+  resolve-pr:
+    name: Resolve pull request
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    if: >-
+      github.repository == 'wanaku-ai/wanaku'
+      && github.event_name == 'workflow_run'
+      && github.event.workflow_run.event == 'pull_request'
+      && github.event.workflow_run.conclusion == 'success'
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+    steps:
+      - name: Find pull request
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          # workflow_run does not list pull requests from forks, so find the open pull request by its head.
+          PR_JSON=$(gh api -X GET "repos/${REPO}/pulls" -f state=open -f head="${HEAD_OWNER}:${HEAD_BRANCH}" \
+            --jq "[.[] | select(.head.sha == \"${HEAD_SHA}\")] | first // empty")
+          if [[ -z "$PR_JSON" ]]; then
+            echo "No open pull request has head ${HEAD_SHA}; a newer push has its own run"
+            exit 0
+          fi
+          if [[ "$(echo "$PR_JSON" | jq -r '.draft')" == "true" ]]; then
+            echo "Pull request is a draft, nothing to dispatch"
+            exit 0
+          fi
+          echo "number=$(echo "$PR_JSON" | jq -r '.number')" >> "$GITHUB_OUTPUT"
+
   dispatch:
     name: Dispatch Integration Tests
+    needs: resolve-pr
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -53,17 +61,21 @@ jobs:
       pull-requests: write
       issues: write
     if: >-
-      github.repository == 'wanaku-ai/wanaku'
+      !cancelled()
+      && github.repository == 'wanaku-ai/wanaku'
       && (
         (github.event_name == 'issue_comment'
           && github.event.issue.pull_request
           && contains(github.event.comment.body, '/wanaku-integration-tests'))
-        || (github.event_name == 'pull_request_target'
-          && !github.event.pull_request.draft)
+        || (github.event_name == 'workflow_run'
+          && needs.resolve-pr.outputs.number != '')
       )
+    concurrency:
+      group: integration-tests-pr-${{ github.event.issue.number || needs.resolve-pr.outputs.number }}
+      cancel-in-progress: true
     # Automatic runs (any PR author, including forks) wait for a maintainer to approve the
     # "integration-tests" environment. Comment-triggered runs are gated by the permission check.
-    environment: ${{ github.event_name == 'pull_request_target' && 'integration-tests' || '' }}
+    environment: ${{ github.event_name == 'workflow_run' && 'integration-tests' || '' }}
     steps:
       - name: Check commenter permission
         if: github.event_name == 'issue_comment'
@@ -91,8 +103,8 @@ jobs:
         id: pr
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
-          APPROVED_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.issue.number || needs.resolve-pr.outputs.number }}
+          APPROVED_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           PR_JSON=$(gh pr view "${PR_NUMBER}" \
             --repo "${{ github.repository }}" \
@@ -130,7 +142,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           HEAD_REPO: ${{ steps.pr.outputs.head_repo }}
           HEAD_REF: ${{ steps.pr.outputs.head_ref }}
-          PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          PR_NUMBER: ${{ github.event.issue.number || needs.resolve-pr.outputs.number }}
           SOURCE_REPO: ${{ github.repository }}
         run: |
           gh workflow run full-integration-test.yml \
