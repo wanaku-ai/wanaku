@@ -141,6 +141,7 @@ fn parse_category(value: &str) -> Option<wanaku_types::audit::AuditCategory> {
     match value {
         "semantic" => Some(wanaku_types::audit::AuditCategory::Semantic),
         "decision" => Some(wanaku_types::audit::AuditCategory::Decision),
+        "routing" => Some(wanaku_types::audit::AuditCategory::Routing),
         "administrative" => Some(wanaku_types::audit::AuditCategory::Administrative),
         _ => None,
     }
@@ -424,5 +425,79 @@ mod tests {
 
         let response = handle(&store, AuditRoute::Get(event_id), None);
         assert_eq!(response.status(), StatusCode::OK);
+    }
+}
+
+#[cfg(test)]
+mod timeline_tests {
+    use super::*;
+    use wanaku_types::TOOLS_CALL;
+    use wanaku_types::audit::{AuditCategory, AuditEvent};
+
+    #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "seed related and unrelated events and verify the API timeline"
+    )]
+    fn correlated_timeline_is_ordered_and_resource_credentials_are_redacted() {
+        let store = InMemoryAuditStore::new(10);
+        for (category, decision, reason_code) in [
+            (
+                AuditCategory::Decision,
+                AuditDecision::Allow,
+                "action_policy_allowed",
+            ),
+            (
+                AuditCategory::Routing,
+                AuditDecision::Error,
+                "upstream_failure",
+            ),
+        ] {
+            let mut event = AuditEvent::new(
+                category,
+                decision,
+                wanaku_types::RESOURCES_READ,
+                reason_code,
+                "Test evidence",
+            );
+            event.target =
+                Some("https://person:unstructured-secret@example.com/path?key=private".to_owned());
+            wanaku_types::audit::add_mcp_request_context_with_id(
+                &mut event,
+                None,
+                Some("request-7"),
+            );
+            store.record(event);
+        }
+        store.record(AuditEvent::new(
+            AuditCategory::Decision,
+            AuditDecision::Allow,
+            TOOLS_CALL,
+            "unrelated",
+            "Test evidence",
+        ));
+        let response = handle(&store, AuditRoute::List, Some("correlation_id=request-7"));
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = serde_json::from_slice::<serde_json::Value>(response.body()).unwrap();
+        let events = body["data"]["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["category"], "routing");
+        assert_eq!(events[0]["reason_code"], "upstream_failure");
+        assert!(events[0]["sequence"].as_u64() > events[1]["sequence"].as_u64());
+        for event in events {
+            assert_eq!(event["correlation_id"], "request-7");
+            assert_eq!(event["target"], "[REDACTED]");
+            assert_eq!(
+                event["redaction"]["redacted_fields"],
+                serde_json::json!(["/target"])
+            );
+        }
+        let response = handle(
+            &store,
+            AuditRoute::List,
+            Some("correlation_id=request-7&category=routing"),
+        );
+        let body = serde_json::from_slice::<serde_json::Value>(response.body()).unwrap();
+        assert_eq!(body["data"]["total"], 1);
     }
 }

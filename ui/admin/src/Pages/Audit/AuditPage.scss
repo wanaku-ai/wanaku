@@ -59,6 +59,13 @@
 .audit-detail__section h3,
 .audit-detail__json h3 { margin-bottom: $spacing-05; }
 
+.audit-detail__timeline {
+  padding-inline-start: $spacing-06;
+  list-style: decimal;
+
+  li + li { margin-top: $spacing-05; }
+}
+
 .audit-detail__grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));

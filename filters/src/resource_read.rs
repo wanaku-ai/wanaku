@@ -8,6 +8,8 @@ use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::wasm::HostErrorKind;
 
+use crate::routing_audit::RoutingAudit;
+
 crate::body_filter_boilerplate!(ResourceReadFilter, "wanaku_resource_read");
 
 #[expect(
@@ -67,6 +69,15 @@ pub struct ResourceResolution {
 }
 
 impl ResourceResolution {
+    /// Registered resource name for audit evidence. The requested URI can
+    /// contain sensitive values substituted into its template.
+    #[must_use]
+    pub(crate) fn audit_target(&self) -> Option<&str> {
+        self.selection
+            .as_ref()
+            .map(|(entry, _)| entry.name.as_str())
+    }
+
     /// The same resource entry that the terminal filter will use for this URI.
     #[must_use]
     pub fn entry(
@@ -170,6 +181,7 @@ impl ResourceReadFilter {
         let mut parsed = parse_body(body, json_rpc_id);
 
         let Some(resource_uri) = parsed.uri.as_deref() else {
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "missing_target");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -189,6 +201,7 @@ impl ResourceReadFilter {
 
         let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
             tracing::error!("RuntimeRegistry not found in request extensions");
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "registry_unavailable");
             return Ok(crate::response::json_rpc_error(
                 &parsed.id,
                 crate::response::JSONRPC_INTERNAL_ERROR,
@@ -202,6 +215,7 @@ impl ResourceReadFilter {
         };
         let Some((resource, invocation)) = selection else {
             warn!(uri = %resource_uri, namespace = %namespace, "resource not found in registry");
+            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "target_not_found");
             return Ok(crate::response::json_rpc_host_error(
                 &parsed.id,
                 crate::response::JSONRPC_INVALID_PARAMS,
@@ -213,6 +227,11 @@ impl ResourceReadFilter {
         if resource.is_mcp_forward() {
             if resource.forward_id.is_none() {
                 warn!(uri = %resource_uri, "forwarded resource missing forwardId provenance");
+                RoutingAudit::record_terminal(
+                    ctx,
+                    crate::RESOURCES_READ,
+                    "missing_forward_provenance",
+                );
                 return Ok(crate::response::json_rpc_host_error(
                     &parsed.id,
                     crate::response::JSONRPC_INTERNAL_ERROR,
@@ -220,6 +239,13 @@ impl ResourceReadFilter {
                     "forwarded resource has no forwardId provenance",
                 ));
             }
+            let audit = RoutingAudit::start(
+                ctx,
+                crate::RESOURCES_READ,
+                Some(&resource.name),
+                resource.forward_id.as_deref(),
+                "mcp_forward",
+            );
             let invocation = match crate::credentials::require_available_forward(
                 invocation.as_ref(),
                 "resource",
@@ -227,13 +253,17 @@ impl ResourceReadFilter {
                 &parsed.id,
             ) {
                 Ok(invocation) => invocation,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(audit, action, "forward_unavailable"));
+                }
             };
             let forward = &invocation.forward;
             let address = forward.address.clone();
             let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
                 Ok(invoker) => invoker,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(audit, action, "invoker_unavailable"));
+                }
             };
 
             let forward_headers = HashMap::new();
@@ -260,11 +290,17 @@ impl ResourceReadFilter {
             .await
             {
                 Ok(exchange) => exchange,
-                Err(action) => return Ok(action),
+                Err(action) => {
+                    return Ok(RoutingAudit::reject(
+                        audit,
+                        action,
+                        "forward_preflight_failed",
+                    ));
+                }
             };
 
             let response = self
-                .handle_forwarded_read(&address, resource_uri, &parsed, exchange)
+                .handle_forwarded_read((&address, audit), resource_uri, &parsed, exchange)
                 .await?;
             return Ok(crate::integrity::inspect_response(
                 ctx,
@@ -275,6 +311,7 @@ impl ResourceReadFilter {
         }
 
         warn!(uri = %resource_uri, resource_type = %resource.type_, "unsupported resource type — only MCP-forwarded resources are supported");
+        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "unsupported_target_type");
         Ok(crate::response::json_rpc_error(
             &parsed.id,
             crate::response::JSONRPC_INTERNAL_ERROR,
@@ -287,7 +324,7 @@ impl ResourceReadFilter {
 
     async fn handle_forwarded_read(
         &self,
-        forward_address: &str,
+        (forward_address, audit): (&str, Option<RoutingAudit>),
         resource_uri: &str,
         parsed: &ParsedBody,
         exchange: crate::credentials::ForwardExchange,
@@ -299,10 +336,18 @@ impl ResourceReadFilter {
         } = exchange;
         trace!(uri = %resource_uri, forward = %forward_address, "forwarding resources/read to remote MCP server");
 
-        match invoker
+        let result = invoker
             .read_resource(forward_address, resource_uri, forward_headers)
-            .await
-        {
+            .await;
+        RoutingAudit::finish(
+            audit,
+            result
+                .as_ref()
+                .err()
+                .map(wanaku_infra::mcp_client::McpClientError::host_kind),
+            false,
+        );
+        match result {
             Ok(result) => {
                 let mut response = build_read_response(&parsed.id, &result, &redactor);
                 if let Some(namespace) = &parsed.virtual_owner {

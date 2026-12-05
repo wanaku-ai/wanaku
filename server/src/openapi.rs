@@ -487,7 +487,7 @@ const fn ingest_semantic_audit() {}
         ("target" = Option<String>, Query),
         ("decision" = Option<AuditDecision>, Query),
         ("reason_code" = Option<String>, Query),
-        ("correlation_id" = Option<String>, Query),
+        ("correlation_id" = Option<String>, Query, description = "Request correlation ID for a retained timeline. Results are ordered by sequence, newest first."),
         ("offset" = Option<usize>, Query),
         ("limit" = Option<usize>, Query),
     ),
@@ -973,6 +973,17 @@ mod tests {
         assert_eq!(
             document["components"]["schemas"]["SemanticAuditEnvelope"]["additionalProperties"],
             false
+        );
+    }
+
+    #[test]
+    fn audit_schema_exposes_routing_evidence() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
+        let categories = &document["components"]["schemas"]["AuditCategory"]["enum"];
+        assert!(
+            categories
+                .as_array()
+                .is_some_and(|values| values.contains(&serde_json::json!("routing")))
         );
     }
 

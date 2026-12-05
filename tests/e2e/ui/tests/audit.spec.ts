@@ -6,13 +6,14 @@ const routerUrl = process.env.WANAKU_ROUTER_URL ?? "http://localhost:8080";
 const auditEvent = {
   actor: null,
   attributes: {
+    execution_correlated: true,
     enforcement_action: "reject",
     matched_rule_ids: ["protect-production"],
   },
   audience: null,
   category: "decision",
   conversation_id: "conversation-17",
-  correlation_id: "request-42",
+  correlation_id: "execution-42",
   coverage_complete: true,
   decision: "block",
   dropped_events: 0,
@@ -36,7 +37,7 @@ const auditEvent = {
   response_status: null,
   schema_version: "1.0",
   sequence: 3,
-  stream_id: "request-42",
+  stream_id: "execution-42",
   target: "restart-service",
   target_type: "tool",
   timestamp: "2026-09-14T12:00:00Z",
@@ -70,9 +71,24 @@ test.describe("Audit", () => {
 
   test("lists events and opens complete event details", async ({ page }) => {
     await routeSupportingRequests(page);
-    await page.route("**/api/v1/audit/events?*", (route) => route.fulfill({
-      json: { data: { events: [auditEvent], limit: 50, offset: 0, total: 1 } },
-    }));
+    const routeEvent = {
+      ...auditEvent,
+      event_id: "event-route",
+      category: "routing",
+      decision: "error",
+      sequence: 4,
+      upstream_id: "production-forward",
+      reason_code: "upstream_failure",
+      attributes: { execution_correlated: true, destination_kind: "mcp_forward", error_category: "timeout" },
+    };
+    const legacyEvent = { ...auditEvent, event_id: "legacy", sequence: 2, attributes: {} };
+    await page.route("**/api/v1/audit/events?*", (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      const events = query.get("correlation_id") === "execution-42"
+        ? [routeEvent, legacyEvent, { ...auditEvent, attributes: { ...auditEvent.attributes, enforcement_action: "continue" } }]
+        : [auditEvent];
+      return route.fulfill({ json: { data: { events, limit: 50, offset: 0, total: events.length } } });
+    });
     await page.route("**/api/v1/audit/events/event-1", (route) => route.fulfill({
       json: { data: auditEvent },
     }));
@@ -92,6 +108,13 @@ test.describe("Audit", () => {
     await expect(audit.eventDetail()).toContainText("request-42");
     await expect(audit.eventDetail()).toContainText("protect-production");
     await expect(audit.eventDetail()).toContainText("Payload captured");
+    const timeline = audit.eventDetail().getByRole("region", { name: "Request timeline" });
+    const steps = timeline.getByRole("listitem");
+    await expect(steps).toHaveCount(2);
+    await expect(steps.nth(0)).toContainText("production_restart_denied");
+    await expect(steps.nth(1)).toContainText("upstream_failure");
+    await expect(steps.nth(1)).toContainText("production-forward");
+    await expect(steps.nth(1)).toContainText("timeout");
   });
 
   test("renders semantic observations without enforcement meaning", async ({ page }) => {

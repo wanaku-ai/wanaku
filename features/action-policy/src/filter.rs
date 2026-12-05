@@ -191,6 +191,7 @@ struct RequestEvaluation<'a> {
 struct DecisionAuditContext<'a> {
     store: &'a dyn AuditStore,
     request_id: Option<&'a str>,
+    execution: Option<&'a wanaku_types::audit::McpExecutionId>,
     operation: Option<&'a str>,
     namespace: Option<&'a str>,
     target: Option<&'a str>,
@@ -208,15 +209,17 @@ impl<'a> DecisionAuditContext<'a> {
         ctx: &'a HttpFilterContext<'_>,
         policy_revision: Option<RevisionId>,
     ) -> Option<Self> {
+        let operation = governed_method(ctx);
         Some(Self {
             store: ctx.extensions.get::<AuditHandle>()?,
             request_id: ctx.request_id(),
-            operation: governed_method(ctx),
+            execution: ctx.extensions.get::<wanaku_types::audit::McpExecutionId>(),
+            operation,
             namespace: ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
             a2a_version: ctx.get_metadata("wanaku.a2a.version"),
             target: ctx
                 .get_metadata("wanaku.a2a.agent")
-                .or_else(|| ctx.get_metadata(wanaku_filters::MCP_NAME_KEY)),
+                .or_else(|| wanaku_filters::audit_target(ctx, operation.unwrap_or_default())),
             policy_revision: policy_revision.map(|revision| revision.to_string()),
             virtual_namespace: ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
             concrete_namespace: ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
@@ -389,6 +392,22 @@ fn record_policy_decision(
     );
     if let Some(details) = decision.details() {
         event.attributes.insert(
+            "matched_rules".to_owned(),
+            serde_json::json!(
+                details
+                    .matched_rules()
+                    .iter()
+                    .map(|rule| serde_json::json!({
+                        "rule_id": rule.rule_id(),
+                        "reason_code": rule.reason_code().unwrap_or(match rule.effect() {
+                            crate::Effect::Allow => ACTION_POLICY_ALLOWED_REASON_CODE,
+                            crate::Effect::Deny => crate::DEFAULT_DENY_REASON_CODE,
+                        }),
+                    }))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        event.attributes.insert(
             "matched_rule_ids".to_owned(),
             serde_json::json!(
                 details
@@ -526,6 +545,9 @@ fn record_event(
         body.map(bytes::Bytes::as_ref),
         audit.request_id,
     );
+    if let Some(execution) = audit.execution {
+        execution.attach(&mut event, audit.request_id);
+    }
     if crate::a2a::is_supported_method(&event.operation) {
         event.protocol = "a2a".to_owned();
         if let Some(version) = audit.a2a_version {
@@ -1054,6 +1076,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("request-allow"),
+            execution: None,
             target: Some("safe"),
             policy_revision: Some("revision-1".to_owned()),
             virtual_namespace: None,
@@ -1101,6 +1124,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("request-deny"),
+            execution: None,
             target: Some("unsafe"),
             policy_revision: Some("revision-1".to_owned()),
             virtual_namespace: None,
@@ -1141,6 +1165,13 @@ mod tests {
             denied.attributes["deny_reason_codes"],
             serde_json::json!([DEFAULT_DENY_REASON_CODE, "explicit_denial"])
         );
+        let matched = denied.attributes["matched_rules"].as_array().unwrap();
+        assert!(matched.contains(&serde_json::json!({
+            "rule_id": "deny-explicit", "reason_code": "explicit_denial",
+        })));
+        assert!(matched.contains(&serde_json::json!({
+            "rule_id": "deny-default", "reason_code": DEFAULT_DENY_REASON_CODE,
+        })));
         assert_eq!(denied.attributes["policy_decision"], "explicit_deny");
         assert_eq!(denied.attributes["enforcement_action"], "reject");
         let allowed = &events[1];
@@ -1153,6 +1184,10 @@ mod tests {
         assert_eq!(
             allowed.conversation_id.as_deref(),
             Some("conversation-allow")
+        );
+        assert_eq!(
+            allowed.attributes["matched_rules"],
+            serde_json::json!([{"rule_id": "allow-safe", "reason_code": ACTION_POLICY_ALLOWED_REASON_CODE}]),
         );
         assert_eq!(allowed.attributes["policy_decision"], "explicit_allow");
         assert_eq!(allowed.attributes["enforcement_action"], "continue");
@@ -1341,6 +1376,7 @@ mod tests {
             a2a_version: None,
             store: &store,
             request_id: Some("audit-mode-request"),
+            execution: None,
             target: Some("unsafe"),
             policy_revision: None,
             virtual_namespace: None,
@@ -1436,6 +1472,7 @@ mod tests {
             a2a_version: Some("1.0"),
             store: &store,
             request_id: Some("http-request"),
+            execution: None,
             target: Some("worker"),
             policy_revision: None,
             virtual_namespace: None,

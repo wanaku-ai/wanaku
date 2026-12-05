@@ -82,6 +82,7 @@ impl EvaluatorFilter {
             engine: None,
             revision: None,
             start: std::time::Instant::now(),
+            schema_retry: Default::default(),
         };
         if posture.mode == EnforcementMode::Disabled {
             tracing::warn!(namespace = %namespace, reason = ?posture.disabled_reason, "evaluator governance disabled");
@@ -190,6 +191,7 @@ impl EvaluatorFilter {
                 mcp: &mcp,
                 namespace: &namespace,
                 arguments: &raw_arguments,
+                schema_retry: Some(&audit.schema_retry),
                 compiled_schema: schema.as_deref(),
                 metrics: metrics.as_ref(),
             },
@@ -276,6 +278,7 @@ struct RequestAudit<'a> {
     engine: Option<&'a EvaluationEngine>,
     revision: Option<u64>,
     start: std::time::Instant,
+    schema_retry: std::sync::atomic::AtomicBool,
 }
 
 fn finish(
@@ -411,9 +414,7 @@ fn outcome_event(
     event.evaluator = audit.evaluator.map(str::to_owned);
     event.filter = Some("wanaku_evaluator".to_owned());
     event.policy_revision = audit.revision.map(|revision| revision.to_string());
-    event.target = ctx
-        .get_metadata(wanaku_filters::MCP_NAME_KEY)
-        .map(str::to_owned);
+    event.target = wanaku_filters::audit_target(ctx, audit.method).map(str::to_owned);
     event.target_type = target_type(audit.method).map(str::to_owned);
     event.duration_ms = u64::try_from(audit.start.elapsed().as_millis()).ok();
     add_outcome_attributes(&mut event, audit, outcome);
@@ -422,6 +423,9 @@ fn outcome_event(
         body.map(bytes::Bytes::as_ref),
         ctx.request_id(),
     );
+    if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
+        execution.attach(&mut event, ctx.request_id());
+    }
     event
 }
 
@@ -451,6 +455,16 @@ fn suppressed_effects(outcome: &Outcome, posture: &GovernancePosture) -> Option<
     }
 }
 
+fn processor_outcome(outcome: &Outcome, posture: &GovernancePosture) -> Option<&'static str> {
+    match outcome {
+        Outcome::Evaluated { .. } => outcome.proposed_action(posture),
+        Outcome::Failure(
+            EvaluatorFailure::Processor(_) | EvaluatorFailure::ProcessorOverloaded,
+        ) => Some("error"),
+        _ => None,
+    }
+}
+
 fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outcome: &Outcome) {
     let evaluation_status = match outcome {
         Outcome::Skipped(_) => "not_evaluated",
@@ -468,6 +482,8 @@ fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outc
         "side_effects_suppressed": suppressed_effects(outcome, audit.posture),
         "no_match": matches!(outcome, Outcome::NoMatch),
         "evaluation_status": evaluation_status,
+        "schema_retries": u8::from(audit.schema_retry.load(std::sync::atomic::Ordering::Relaxed)),
+        "processor_outcome": processor_outcome(outcome, audit.posture),
     }) {
         event.attributes.extend(attributes);
     }
@@ -708,6 +724,7 @@ mod tests {
             engine: None,
             revision: Some(42),
             start: std::time::Instant::now(),
+            schema_retry: Default::default(),
         }
     }
 
@@ -952,6 +969,11 @@ mod tests {
                 serde_json::json!(suppressed)
             );
             assert_eq!(event.attributes["evaluation_status"], "evaluated");
+            assert_eq!(event.attributes["schema_retries"], 0);
+            assert_eq!(
+                event.attributes["processor_outcome"],
+                event.attributes["would_be_action"],
+            );
             assert_eq!(event.policy_revision.as_deref(), Some("42"));
             assert!(!serde_json::to_string(&event).unwrap().contains("secret"));
             assert!(matches!(
@@ -1383,6 +1405,9 @@ mod tests {
             let (result, event) = Box::pin(fuel_failure_result(&state, posture)).await;
             assert_eq!(matches!(result, FilterAction::Continue), allowed);
             assert_eq!(event.reason_code, "evaluator_processor_execution_failed");
+            assert_eq!(event.attributes["evaluation_status"], "error");
+            assert_eq!(event.attributes["processor_outcome"], "error");
+            assert_eq!(event.attributes["schema_retries"], 0);
             assert_eq!(
                 event.attributes["effective_action"],
                 if allowed { "pass" } else { "block" }
