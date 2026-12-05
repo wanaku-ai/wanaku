@@ -410,7 +410,7 @@ Replace the example host with your upstream host in both requests. See [Credenti
 | `GET` | `/api/v1/audit/health` | Get audit-store health and the dropped-event count. |
 | `POST` | `/api/v1/audit/semantic` | Accept one semantic audit event from an external producer, such as WSR. |
 
-`GET /api/v1/audit/events` returns `400` when `category`, `decision`, `offset`, or `limit` has an invalid value.
+`GET /api/v1/audit/events` returns `400` when `category`, `decision`, `offset`, or `limit` has an invalid value. Use `correlation_id` to retrieve the retained events for an [MCP request timeline](../govern/audit-trail.md#mcp-request-timeline).
 
 `POST /api/v1/audit/semantic` returns `404` unless `WANAKU_AUDIT_INGESTION_ENABLED=true`. See [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md).
 

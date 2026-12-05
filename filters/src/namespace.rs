@@ -67,6 +67,16 @@ impl NamespaceFilter {
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
+        if ctx.get_metadata(crate::MCP_METHOD_KEY).is_some()
+            && ctx
+                .extensions
+                .get::<wanaku_types::audit::McpExecutionId>()
+                .is_none()
+        {
+            let id = ctx.id_generator.generate(ctx.time_source);
+            ctx.extensions
+                .insert(wanaku_types::audit::McpExecutionId(id));
+        }
         let Some(namespace) = extract_namespace(ctx.request.uri.path()).map(str::to_owned) else {
             return Ok(invalid_namespace_path(ctx));
         };

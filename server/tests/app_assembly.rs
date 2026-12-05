@@ -43,11 +43,19 @@ fn build_with_pipeline(
     pipeline: &praxis_core::config::Config,
     wanaku_config: Option<&serde_yaml::Value>,
 ) -> Result<App, String> {
+    build_with_governance(pipeline, wanaku_config, GovernanceConfig::default())
+}
+
+fn build_with_governance(
+    pipeline: &praxis_core::config::Config,
+    wanaku_config: Option<&serde_yaml::Value>,
+    governance: GovernanceConfig,
+) -> Result<App, String> {
     App::build(
         &AppSettings {
             pipeline,
             wanaku_config,
-            governance: GovernanceConfig::default(),
+            governance,
             plugins_dir: None,
         },
         AppResources {
@@ -205,7 +213,10 @@ fn register_tool(app: &App, name: &str) {
 
 async fn manage(app: &App, method: &str, path: &str, body: Option<&str>) -> (u16, Value) {
     let headers = http::HeaderMap::new();
-    let ctx = HttpContext::new(method, path, None, body, &headers);
+    let (path, query) = path
+        .split_once('?')
+        .map_or((path, None), |(path, query)| (path, Some(query)));
+    let ctx = HttpContext::new(method, path, query, body, &headers);
     let response = app.management.dispatch(&ctx).await;
     let body = serde_json::from_slice(response.body()).expect("management JSON body");
     (response.status().as_u16(), body)
@@ -232,6 +243,16 @@ async fn protocol_request(
     path: &str,
     request: &Value,
 ) -> Option<Value> {
+    protocol_request_with_id(app, listener, method, (path, None), request).await
+}
+
+async fn protocol_request_with_id(
+    app: &App,
+    listener: &str,
+    method: http::Method,
+    (path, request_id): (&str, Option<&str>),
+    request: &Value,
+) -> Option<Value> {
     let swap = app.pipelines.get(listener).expect("listener pipeline");
     let mut protocol = PingoraRequestCtx::default();
     let pipeline = protocol.pin_pipeline(swap);
@@ -240,6 +261,9 @@ async fn protocol_request(
         http::header::CONTENT_TYPE,
         "application/json".parse().unwrap(),
     );
+    if let Some(id) = request_id {
+        headers.insert("x-request-id", id.parse().unwrap());
+    }
     let http_request = praxis_filter::Request {
         method,
         uri: path.parse().expect("MCP path"),
@@ -690,4 +714,117 @@ fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data()
     };
     assert_eq!(names("forwards"), [json!("from-api")]);
     assert_eq!(names("tools"), [json!("kept-off")]);
+}
+
+fn build_permissive_app() -> App {
+    let pipeline = wanaku_server::load_config(None).unwrap();
+    let mut governance = GovernanceConfig::default();
+    governance.default.no_match = wanaku_types::governance::NoMatchBehavior::Allow;
+    build_with_governance(&pipeline, None, governance).unwrap()
+}
+
+#[tokio::test]
+async fn assembled_mcp_audits_each_execution_with_a_server_owned_key() {
+    let app = build_permissive_app();
+    put_policy(&app, "allow-call", "allow").await;
+    let mut correlations = std::collections::HashSet::new();
+    for inbound in [None, Some("repeat-me"), Some("repeat-me")] {
+        let response = protocol_request_with_id(
+            &app,
+            "mcp",
+            http::Method::POST,
+            ("/default/mcp", inbound),
+            &json!({
+                "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+                "params": {"name": "missing", "arguments": {"x-request-id": "shared-conversation"}}
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["error"]["data"]["kind"], "not_found");
+        let events = audit_events(&app).await;
+        let route = &events[0];
+        assert_eq!(route["reason_code"], "routing_rejected");
+        assert_eq!(route["attributes"]["error_category"], "target_not_found");
+        assert_eq!(route["target"], "missing");
+        let correlation = route["correlation_id"].as_str().unwrap();
+        assert!(correlations.insert(correlation.to_owned()));
+        assert_eq!(route["request_id"], inbound.unwrap_or(correlation));
+        let (status, timeline) = manage(
+            &app,
+            "GET",
+            &format!("/api/v1/audit/events?correlation_id={correlation}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let steps = timeline["data"]["events"].as_array().unwrap();
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        assert_eq!(steps[1]["filter"], "wanaku_evaluator");
+        assert_eq!(steps[1]["attributes"]["effective_action"], "pass");
+        assert_eq!(steps[2]["attributes"]["policy_decision"], "explicit_allow");
+        assert_eq!(steps[2]["conversation_id"], "shared-conversation");
+        for step in steps {
+            assert_eq!(step["stream_id"], correlation);
+            assert_eq!(step["attributes"]["execution_correlated"], true);
+            assert_eq!(step["request_id"], inbound.unwrap_or(correlation));
+        }
+    }
+}
+
+#[tokio::test]
+async fn assembled_mcp_audits_terminal_rejections_without_request_values() {
+    let app = build_permissive_app();
+    for (name, kind, expected) in [
+        ("unsupported", "native", "unsupported_target_type"),
+        ("unowned", "mcp-forward", "missing_forward_provenance"),
+    ] {
+        app.registry.register_tool(serde_json::from_value(json!({
+            "name":name,"description":"test","uri":name,"type":kind,"inputSchema":{"type":"object"}
+        })).unwrap());
+        let location = format!("test://resources/{name}");
+        app.registry.register_resource(
+            serde_json::from_value(json!({
+                "name":name,"location":location,"type":kind,
+            }))
+            .unwrap(),
+        );
+        for (method, params) in [
+            ("tools/call", json!({"name":name,"arguments":{}})),
+            ("resources/read", json!({"uri":location})),
+        ] {
+            let response = mcp(
+                &app,
+                &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
+            )
+            .await
+            .unwrap();
+            assert!(response.get("error").is_some());
+            let events = audit_events(&app).await;
+            assert_eq!(events[0]["attributes"]["error_category"], expected);
+            assert_eq!(events[0]["target"], name);
+        }
+    }
+    for (method, params) in [
+        ("prompts/get", json!({"name":"unknown-prompt"})),
+        (
+            "resources/read",
+            json!({"uri":"test://resources/private-request-value"}),
+        ),
+    ] {
+        let response = mcp(
+            &app,
+            &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response["error"]["data"]["kind"], "not_found");
+        let events = audit_events(&app).await;
+        assert_eq!(
+            events[0]["attributes"]["error_category"],
+            "target_not_found"
+        );
+        assert_eq!(events[0]["operation"], method);
+        assert!(!events[0].to_string().contains("private-request-value"));
+    }
 }

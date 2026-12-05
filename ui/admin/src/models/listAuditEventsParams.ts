@@ -26,6 +26,9 @@ export type ListAuditEventsParams = {
   target?: string;
   decision?: AuditDecision;
   reason_code?: string;
+  /**
+   * Request correlation ID for a retained timeline. Results are ordered by sequence, newest first.
+   */
   correlation_id?: string;
   /**
    * @minimum 0

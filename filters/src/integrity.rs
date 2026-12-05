@@ -635,7 +635,9 @@ fn record(
     event.filter = Some(FILTER.to_owned());
     event.namespace = Some(namespace.to_owned());
     event.request_id = ctx.request_id().map(str::to_owned);
-    if let Some(id) = &event.request_id {
+    if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
+        execution.attach(&mut event, ctx.request_id());
+    } else if let Some(id) = &event.request_id {
         event.correlation_id.clone_from(id);
     }
     event.attributes.insert("content_kind".into(), json!(kind));
