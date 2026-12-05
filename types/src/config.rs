@@ -10,6 +10,8 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use crate::startup::AuthBoundary;
+
 /// Management API listen address (default `0.0.0.0:8080`).
 const WANAKU_MGMT_LISTEN: &str = "WANAKU_MGMT_LISTEN";
 
@@ -76,11 +78,15 @@ pub struct PersistEnv {
     pub backend: PersistBackend,
 }
 
+const WANAKU_AUTH_BOUNDARY: &str = "WANAKU_AUTH_BOUNDARY";
+
 /// Typed snapshot of all `WANAKU_*` environment variables.
 #[derive(Debug, Clone)]
 pub struct WanakuEnv {
     /// Management API listen address.
     pub mgmt_listen: String,
+    /// Operator declaration for the deployment authentication boundary.
+    pub auth_boundary: AuthBoundary,
     /// A2A listener address.
     pub a2a_listen: String,
     /// Public origin used for managed A2A URLs.
@@ -109,26 +115,36 @@ pub struct WanakuEnv {
 }
 
 /// Global configuration, initialized lazily on first access.
-pub static ENV: LazyLock<WanakuEnv> = LazyLock::new(WanakuEnv::from_env);
+pub static ENV: LazyLock<WanakuEnv> = LazyLock::new(|| {
+    WanakuEnv::from_lookup(|key| {
+        let value = std::env::var(key).ok()?;
+        if key == WANAKU_PERSIST_BACKEND && !matches!(value.as_str(), "none" | "redb" | "file") {
+            tracing::warn!(
+                value,
+                "unknown WANAKU_PERSIST_BACKEND value; using file persistence"
+            );
+        }
+        Some(value)
+    })
+});
 
 impl WanakuEnv {
-    #[expect(clippy::too_many_lines, reason = "sequential env var parsing")]
-    fn from_env() -> Self {
-        let backend = std::env::var(WANAKU_PERSIST_BACKEND).unwrap_or_else(|_| "file".to_owned());
+    /// Parse a startup snapshot from an explicit lookup. Missing values use existing defaults.
+    #[must_use]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "sequential environment settings parsing"
+    )]
+    pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
+        let backend = lookup(WANAKU_PERSIST_BACKEND).unwrap_or_else(|| "file".to_owned());
         let persist = (backend != "none").then(|| {
-            let backend = match backend.as_str() {
-                "redb" => PersistBackend::Redb,
-                "file" => PersistBackend::File,
-                other => {
-                    tracing::warn!(
-                        value = other,
-                        "unknown WANAKU_PERSIST_BACKEND value; using file persistence"
-                    );
-                    PersistBackend::File
-                }
+            let backend = if backend == "redb" {
+                PersistBackend::Redb
+            } else {
+                PersistBackend::File
             };
-            let dir = std::env::var(WANAKU_PERSIST_PATH).unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_owned());
+            let dir = lookup(WANAKU_PERSIST_PATH).unwrap_or_else(|| {
+                let home = lookup("HOME").unwrap_or_else(|| ".".to_owned());
                 format!("{home}/.wanaku/server")
             });
             PersistEnv {
@@ -138,36 +154,34 @@ impl WanakuEnv {
         });
 
         let parsed = parse_upstream(
-            &std::env::var(WANAKU_INFERENCE_UPSTREAM)
-                .unwrap_or_else(|_| "127.0.0.1:11434".to_owned()),
+            &lookup(WANAKU_INFERENCE_UPSTREAM).unwrap_or_else(|| "127.0.0.1:11434".to_owned()),
         );
 
         Self {
-            a2a_listen: std::env::var("WANAKU_A2A_LISTEN")
-                .unwrap_or_else(|_| "0.0.0.0:8084".to_owned()),
-            a2a_public_url: std::env::var("WANAKU_A2A_PUBLIC_URL")
-                .unwrap_or_else(|_| "http://127.0.0.1:8084/".to_owned()),
-            mcp_public_url: parse_mcp_public_url(
-                std::env::var(WANAKU_MCP_PUBLIC_URL).ok().as_deref(),
-            ),
-            mgmt_listen: std::env::var(WANAKU_MGMT_LISTEN)
-                .unwrap_or_else(|_| "0.0.0.0:8080".to_owned()),
+            auth_boundary: match lookup(WANAKU_AUTH_BOUNDARY).as_deref() {
+                Some("trusted_proxy") => AuthBoundary::TrustedProxy,
+                Some("public_unauthenticated_dev") => AuthBoundary::PublicUnauthenticatedDev,
+                _ => AuthBoundary::Unspecified,
+            },
+            a2a_listen: lookup("WANAKU_A2A_LISTEN").unwrap_or_else(|| "0.0.0.0:8084".to_owned()),
+            a2a_public_url: lookup("WANAKU_A2A_PUBLIC_URL")
+                .unwrap_or_else(|| "http://127.0.0.1:8084/".to_owned()),
+            mcp_public_url: parse_mcp_public_url(lookup(WANAKU_MCP_PUBLIC_URL).as_deref()),
+            mgmt_listen: lookup(WANAKU_MGMT_LISTEN).unwrap_or_else(|| "0.0.0.0:8080".to_owned()),
             inference_upstream: parsed.host_port,
             inference_path_prefix: parsed.path_prefix,
             inference_tls_sni: parsed.tls_sni,
             persist,
-            ui_path: std::env::var(WANAKU_UI_PATH).ok().map(PathBuf::from),
-            cors_origin: std::env::var(WANAKU_CORS_ORIGIN).unwrap_or_else(|_| "*".to_owned()),
-            forward_headers: std::env::var(WANAKU_FORWARD_HEADERS)
+            ui_path: lookup(WANAKU_UI_PATH).map(PathBuf::from),
+            cors_origin: lookup(WANAKU_CORS_ORIGIN).unwrap_or_else(|| "*".to_owned()),
+            forward_headers: lookup(WANAKU_FORWARD_HEADERS)
                 .unwrap_or_default()
                 .split(',')
                 .map(|s| s.trim().to_lowercase())
                 .filter(|s| !s.is_empty())
                 .collect(),
             forward_healthcheck_interval: parse_healthcheck_interval(
-                std::env::var(WANAKU_FORWARD_HEALTHCHECK_INTERVAL)
-                    .ok()
-                    .as_deref(),
+                lookup(WANAKU_FORWARD_HEALTHCHECK_INTERVAL).as_deref(),
             ),
         }
     }
@@ -263,6 +277,67 @@ fn split_authority(authority: &str) -> (&str, Option<&str>) {
     match authority.rsplit_once(':') {
         Some((host, port)) => (host, Some(port)),
         None => (authority, None),
+    }
+}
+
+#[cfg(test)]
+mod snapshot_tests {
+    use super::{AuthBoundary, PersistBackend, WanakuEnv};
+
+    #[test]
+    fn snapshot_uses_defaults_without_process_environment() {
+        let config = WanakuEnv::from_lookup(|_| None);
+        assert_eq!(config.mgmt_listen, "0.0.0.0:8080");
+        assert_eq!(config.a2a_listen, "0.0.0.0:8084");
+        assert_eq!(config.inference_upstream, "127.0.0.1:11434");
+        assert_eq!(config.cors_origin, "*");
+        assert_eq!(config.auth_boundary, AuthBoundary::Unspecified);
+        let persist = config.persist.map(|persist| (persist.backend, persist.dir));
+        assert_eq!(
+            persist,
+            Some((PersistBackend::File, "./.wanaku/server".into()))
+        );
+    }
+
+    #[test]
+    fn snapshot_parses_explicit_values() {
+        let values = std::collections::HashMap::from([
+            ("WANAKU_MGMT_LISTEN", "[::1]:8080"),
+            ("WANAKU_AUTH_BOUNDARY", "trusted_proxy"),
+            ("WANAKU_PERSIST_BACKEND", "redb"),
+            ("HOME", "/example"),
+            ("WANAKU_INFERENCE_UPSTREAM", "https://example.com/api/"),
+            ("WANAKU_FORWARD_HEADERS", "Authorization, , DPoP"),
+            ("WANAKU_FORWARD_HEALTHCHECK_INTERVAL", ""),
+        ]);
+        let config = WanakuEnv::from_lookup(|key| values.get(key).copied().map(str::to_owned));
+        assert_eq!(config.mgmt_listen, "[::1]:8080");
+        assert_eq!(config.auth_boundary, AuthBoundary::TrustedProxy);
+        assert_eq!(config.inference_path_prefix, "/api");
+        assert_eq!(config.inference_tls_sni.as_deref(), Some("example.com"));
+        assert_eq!(config.forward_headers, ["authorization", "dpop"]);
+        assert_eq!(config.forward_healthcheck_interval, None);
+        let persist = config.persist.map(|persist| (persist.backend, persist.dir));
+        assert_eq!(
+            persist,
+            Some((PersistBackend::Redb, "/example/.wanaku/server".into()))
+        );
+    }
+
+    #[test]
+    fn development_boundary_requires_the_exact_value() {
+        for (value, expected) in [
+            (
+                "public_unauthenticated_dev",
+                AuthBoundary::PublicUnauthenticatedDev,
+            ),
+            ("true", AuthBoundary::Unspecified),
+        ] {
+            let config = WanakuEnv::from_lookup(|key| {
+                (key == "WANAKU_AUTH_BOUNDARY").then(|| value.to_owned())
+            });
+            assert_eq!(config.auth_boundary, expected);
+        }
     }
 }
 
