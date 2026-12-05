@@ -16,6 +16,7 @@ pub mod revision_persistence;
 mod routes;
 pub mod runner;
 pub mod schema;
+pub mod scope;
 pub mod simulation;
 pub mod state;
 

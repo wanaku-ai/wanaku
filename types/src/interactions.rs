@@ -25,10 +25,31 @@ pub struct Interaction {
     pub duration_ms: u64,
 }
 
+/// Owner of retained conversation data, established by the request pipeline.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InteractionOwner {
+    namespace: String,
+    principal: Vec<u8>,
+}
+
+impl InteractionOwner {
+    /// The principal must come from verified transport identity.
+    #[must_use]
+    pub fn new(namespace: &str, principal: &[u8]) -> Option<Self> {
+        crate::registry::validate_namespace_name(namespace).ok()?;
+        if principal.is_empty() {
+            return None;
+        }
+        Some(Self {
+            namespace: namespace.to_owned(),
+            principal: principal.to_vec(),
+        })
+    }
+}
+
 pub trait InteractionStore: Send + Sync {
     fn record(&self, interaction: Interaction);
     fn list(&self) -> Vec<Interaction>;
-    fn get_by_conversation_id(&self, conversation_id: &str) -> Vec<Interaction>;
     fn len(&self) -> usize;
     fn is_empty(&self) -> bool;
     fn clear(&self);
@@ -36,8 +57,13 @@ pub trait InteractionStore: Send + Sync {
 
 #[derive(Clone)]
 pub struct InMemoryInteractionStore {
-    interactions: Arc<RwLock<VecDeque<Interaction>>>,
+    interactions: Arc<RwLock<VecDeque<StoredInteraction>>>,
     capacity: usize,
+}
+
+struct StoredInteraction {
+    interaction: Interaction,
+    owner: Option<InteractionOwner>,
 }
 
 impl InMemoryInteractionStore {
@@ -48,16 +74,14 @@ impl InMemoryInteractionStore {
             capacity,
         }
     }
-}
 
-impl InteractionStore for InMemoryInteractionStore {
-    fn record(&self, interaction: Interaction) {
+    pub fn record_scoped(&self, interaction: Interaction, owner: Option<InteractionOwner>) {
         match self.interactions.write() {
             Ok(mut store) => {
                 if store.len() >= self.capacity {
                     store.pop_front();
                 }
-                store.push_back(interaction);
+                store.push_back(StoredInteraction { interaction, owner });
             }
             Err(e) => {
                 tracing::warn!("interaction store write lock poisoned, dropping record: {e}");
@@ -65,22 +89,39 @@ impl InteractionStore for InMemoryInteractionStore {
         }
     }
 
-    fn list(&self) -> Vec<Interaction> {
+    #[must_use]
+    pub fn get_by_conversation_id(
+        &self,
+        owner: &InteractionOwner,
+        conversation_id: &str,
+    ) -> Vec<Interaction> {
         match self.interactions.read() {
-            Ok(store) => store.iter().cloned().collect(),
+            Ok(store) => store
+                .iter()
+                .filter(|entry| {
+                    entry.owner.as_ref() == Some(owner)
+                        && entry.interaction.conversation_id.as_deref() == Some(conversation_id)
+                })
+                .map(|entry| entry.interaction.clone())
+                .collect(),
             Err(e) => {
                 tracing::warn!("interaction store read lock poisoned: {e}");
                 Vec::new()
             }
         }
     }
+}
 
-    fn get_by_conversation_id(&self, conversation_id: &str) -> Vec<Interaction> {
+impl InteractionStore for InMemoryInteractionStore {
+    fn record(&self, interaction: Interaction) {
+        self.record_scoped(interaction, None);
+    }
+
+    fn list(&self) -> Vec<Interaction> {
         match self.interactions.read() {
             Ok(store) => store
                 .iter()
-                .filter(|i| i.conversation_id.as_deref() == Some(conversation_id))
-                .cloned()
+                .map(|entry| entry.interaction.clone())
                 .collect(),
             Err(e) => {
                 tracing::warn!("interaction store read lock poisoned: {e}");
@@ -117,10 +158,8 @@ impl InteractionStore for InMemoryInteractionStore {
 mod tests {
     use super::*;
 
-    #[test]
-    fn store_and_retrieve() {
-        let store = InMemoryInteractionStore::new(10);
-        store.record(Interaction {
+    fn sample_interaction() -> Interaction {
+        Interaction {
             epoch_ms: 1000,
             path: "/test".to_owned(),
             request_body: serde_json::json!({"prompt": "hello"}),
@@ -130,7 +169,13 @@ mod tests {
             conversation_id: Some("wk-test1234".to_owned()),
             completion_id: Some("chatcmpl-1".to_owned()),
             model: Some("llama3.2".to_owned()),
-        });
+        }
+    }
+
+    #[test]
+    fn store_and_retrieve() {
+        let store = InMemoryInteractionStore::new(10);
+        store.record(sample_interaction());
 
         assert_eq!(store.len(), 1);
         let items = store.list();
@@ -165,44 +210,34 @@ mod tests {
     #[test]
     fn get_by_conversation_id_filters() {
         let store = InMemoryInteractionStore::new(10);
-        let base = Interaction {
-            epoch_ms: 0,
-            path: "/test".to_owned(),
-            request_body: serde_json::Value::Null,
-            response_body: serde_json::Value::Null,
-            status_code: 200,
-            duration_ms: 0,
-            conversation_id: None,
-            completion_id: None,
-            model: None,
-        };
+        let owner = InteractionOwner::new("tenant-a", b"alice").unwrap();
+        let other_actor = InteractionOwner::new("tenant-a", b"bob").unwrap();
+        let other_namespace = InteractionOwner::new("tenant-b", b"alice").unwrap();
+        for (record_owner, id, epoch_ms) in [
+            (Some(&owner), "wk-abc", 1),
+            (Some(&owner), "wk-xyz", 2),
+            (Some(&owner), "wk-abc", 3),
+            (None, "wk-abc", 4),
+            (Some(&other_actor), "wk-abc", 5),
+            (Some(&other_namespace), "wk-abc", 6),
+        ] {
+            store.record_scoped(
+                Interaction {
+                    conversation_id: Some(id.to_owned()),
+                    epoch_ms,
+                    ..sample_interaction()
+                },
+                record_owner.cloned(),
+            );
+        }
 
-        store.record(Interaction {
-            conversation_id: Some("wk-abc".to_owned()),
-            epoch_ms: 1,
-            ..base.clone()
-        });
-        store.record(Interaction {
-            conversation_id: Some("wk-xyz".to_owned()),
-            epoch_ms: 2,
-            ..base.clone()
-        });
-        store.record(Interaction {
-            conversation_id: Some("wk-abc".to_owned()),
-            epoch_ms: 3,
-            ..base
-        });
-
-        let abc = store.get_by_conversation_id("wk-abc");
+        let abc = store.get_by_conversation_id(&owner, "wk-abc");
         assert_eq!(abc.len(), 2);
         assert_eq!(abc[0].epoch_ms, 1);
         assert_eq!(abc[1].epoch_ms, 3);
 
-        let xyz = store.get_by_conversation_id("wk-xyz");
-        assert_eq!(xyz.len(), 1);
-
-        let none = store.get_by_conversation_id("wk-none");
-        assert!(none.is_empty());
+        assert_eq!(store.get_by_conversation_id(&owner, "wk-xyz").len(), 1);
+        assert!(store.get_by_conversation_id(&owner, "wk-none").is_empty());
     }
 
     #[test]

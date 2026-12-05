@@ -44,7 +44,15 @@ impl ResourceListFilter {
             ));
         };
 
-        let all_resources = registry.list_resources_in_namespace(namespace);
+        let mut all_resources = registry.list_resources_in_namespace(namespace);
+        let authorization = ctx.extensions.get::<crate::NamespaceAuthorization>();
+        all_resources.retain(|resource| {
+            crate::namespace_authorization::catalog_entry_allowed(
+                authorization,
+                namespace,
+                resource.namespace.as_deref(),
+            )
+        });
 
         let response = if is_template_list {
             let templates: Vec<serde_json::Value> = all_resources

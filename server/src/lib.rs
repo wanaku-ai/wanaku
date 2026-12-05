@@ -271,6 +271,10 @@ fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
     );
     praxis_filter::register_filters!(
         @register registry,
+        http "wanaku_namespace_authorization" => wanaku_filters::NamespaceAuthorizationFilter::from_config
+    );
+    praxis_filter::register_filters!(
+        @register registry,
         http "wanaku_mcp_integrity" => wanaku_filters::integrity::IntegrityFilter::from_config
     );
     praxis_filter::register_filters!(

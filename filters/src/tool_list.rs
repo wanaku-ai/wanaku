@@ -41,7 +41,15 @@ impl ToolListFilter {
             ));
         };
 
-        let tools = registry.list_tools_in_namespace(namespace);
+        let mut tools = registry.list_tools_in_namespace(namespace);
+        let authorization = ctx.extensions.get::<crate::NamespaceAuthorization>();
+        tools.retain(|tool| {
+            crate::namespace_authorization::catalog_entry_allowed(
+                authorization,
+                namespace,
+                tool.namespace.as_deref(),
+            )
+        });
 
         tracing::debug!(namespace = %namespace, tool_count = tools.len(), "tools found in namespace");
         let mcp_tools: Vec<serde_json::Value> = tools

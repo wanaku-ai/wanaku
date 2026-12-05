@@ -1,0 +1,362 @@
+use super::{Bytes, EvaluatorFilter, EvaluatorState, make_filter_context, request};
+use praxis_filter::{FilterAction, FilterEntry, FilterPipeline, HttpFilterContext};
+use serde_json::{Value, json};
+use std::sync::Arc;
+use wanaku_feature_intercept::filter::InterceptFilter;
+use wanaku_filters::{McpIdFilter, NamespaceAuthorizationFilter, NamespaceFilter};
+use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_types::correlation::REQUEST_ID_ARG;
+use wanaku_types::feature::{Feature, HttpContext};
+use wanaku_types::interactions::{
+    InMemoryInteractionStore, Interaction, InteractionOwner, InteractionStore,
+};
+use wanaku_types::registry::ToolRegistry;
+use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+
+fn catalog() -> RuntimeRegistry {
+    let registry = RuntimeRegistry::new();
+    for (namespace, name, description) in [
+        ("tenant-a", "shared-name", "authorized tool description"),
+        ("tenant-b", "shared-name", "foreign duplicate description"),
+        ("tenant-b", "foreign-tool", "foreign tool description"),
+    ] {
+        registry.register_tool(
+            serde_json::from_value(json!({
+                "namespace": namespace, "name": name, "description": description,
+                "uri": "test", "type": "mcp-forward", "inputSchema": {}
+            }))
+            .unwrap(),
+        );
+    }
+    registry
+}
+
+#[tokio::test]
+async fn virtual_catalog_resolves_only_qualified_members() {
+    use crate::scope::AuthorizedScope;
+
+    let registry = catalog();
+    for entry in [
+        json!({"name": "tenant-a"}),
+        json!({"name": "tenant-b"}),
+        json!({"name": "allowed", "members": ["tenant-a"]}),
+    ] {
+        registry
+            .try_register_namespace(serde_json::from_value(entry).unwrap())
+            .unwrap();
+    }
+    let pipeline = mcp_pipeline(Some("grants: {'01': ['virtual-ns/allowed', tenant-a]}"));
+    let request = mcp_request("/virtual-ns/allowed/mcp");
+    let mut ctx = make_filter_context(&request);
+    set_peer(&mut ctx, 1);
+    ctx.extensions.insert(registry.clone());
+    assert_route_continues(&pipeline, &mut ctx, None).await;
+    let scope = AuthorizedScope::from_request(&ctx);
+    let tools = scope.tools(&registry);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "tenant-a/shared-name");
+    let tool = scope.tool(&registry, "tenant-a/shared-name").unwrap();
+    assert_eq!(tool.name, "tenant-a/shared-name");
+    assert_eq!(tool.description, "authorized tool description");
+    assert!(scope.tool(&registry, "shared-name").is_none());
+    assert!(scope.tool(&registry, "tenant-b/shared-name").is_none());
+    assert!(scope.history(&conversations(), "own").is_empty());
+
+    // A registry update after authorization cannot expose an ungranted member.
+    registry
+        .try_register_namespace(
+            serde_json::from_value(json!({"name": "allowed", "members": ["tenant-a", "tenant-b"]}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert!(scope.tool(&registry, "tenant-b/shared-name").is_none());
+    assert_eq!(scope.tools(&registry).len(), 1);
+    let list = wanaku_filters::ToolListFilter::from_config(&serde_yaml::Value::Null).unwrap();
+    let FilterAction::Reject(response) = list
+        .on_request_body(&mut ctx, &mut None, true)
+        .await
+        .unwrap()
+    else {
+        unreachable!("expected the ordinary tools/list response");
+    };
+    let response: Value = serde_json::from_slice(&response.body.unwrap()).unwrap();
+    let tools = response["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "tenant-a/shared-name");
+}
+
+fn conversations() -> InMemoryInteractionStore {
+    let interactions = InMemoryInteractionStore::new(10);
+    for (namespace, principal, id, content) in [
+        ("tenant-a", &[1][..], "own", "authorized conversation text"),
+        ("tenant-a", &[2][..], "own", "foreign principal text"),
+        ("tenant-b", &[1][..], "own", "foreign namespace text"),
+        ("tenant-b", &[2][..], "foreign", "foreign conversation text"),
+        ("tenant-a", &[][..], "own", "legacy conversation text"),
+    ] {
+        interactions.record_scoped(
+            Interaction {
+                conversation_id: Some(id.to_owned()),
+                epoch_ms: 0,
+                path: "/v1/chat/completions".to_owned(),
+                completion_id: None,
+                model: None,
+                request_body: json!({"messages": [{"role": "user", "content": content}]}),
+                response_body: Value::Null,
+                status_code: 200,
+                duration_ms: 0,
+            },
+            InteractionOwner::new(namespace, principal),
+        );
+    }
+    interactions
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Sets up the LLM evaluator and attempts the obsolete namespace binding"
+)]
+async fn llm_evaluator() -> (MockServer, EvaluatorState) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"content": "[]"}}]
+        })))
+        .mount(&server)
+        .await;
+    let feature = crate::EvaluatorFeature::new();
+    let headers = http::HeaderMap::new();
+    let obsolete_binding = HttpContext::new(
+        "PUT",
+        "/api/v1/evaluators/namespaces/tenant-a",
+        None,
+        Some(r#"{"conversation_id":"foreign"}"#),
+        &headers,
+    );
+    assert!(feature.handle_route(&obsolete_binding).await.is_none());
+    let state = feature.state();
+    state
+        .load_llm_connections(vec![crate::config::LlmConnection {
+            name: "remote".into(),
+            url: server.uri(),
+            model: "test".into(),
+            api_key: "test".into(),
+        }])
+        .unwrap();
+    let processor =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
+    state.load_evaluators(vec![
+        serde_json::from_value(json!({
+            "name": "catalog",
+            "trigger": {"method": "tools/list"},
+            "engine": {"type": "llm", "connection": "remote", "operation": "filter", "prompt": "Filter the catalog."},
+            "processor": {"path": processor}
+        }))
+        .unwrap(),
+    ]);
+    (server, state)
+}
+
+praxis_filter::register_filters!(
+    http "mcp" => praxis_ai_filters::McpFilter::from_config,
+    http "wanaku_mcp_id" => McpIdFilter::from_config,
+    http "wanaku_namespace" => NamespaceFilter::from_config,
+    http "wanaku_namespace_authorization" => NamespaceAuthorizationFilter::from_config,
+    http "wanaku_evaluator" => EvaluatorFilter::from_config,
+    http "wanaku_intercept" => InterceptFilter::from_config
+);
+
+fn build_pipeline(filters: &str) -> FilterPipeline {
+    let registry = custom_registry();
+    let mut entries: Vec<FilterEntry> = serde_yaml::from_str(filters).unwrap();
+    FilterPipeline::build(&mut entries, &registry).unwrap()
+}
+
+fn mcp_pipeline(grants: Option<&str>) -> FilterPipeline {
+    let auth = grants.map_or_else(String::new, |grants| {
+        format!("- filter: wanaku_namespace_authorization\n  {grants}\n")
+    });
+    build_pipeline(&format!(
+        "- filter: mcp\n- filter: wanaku_mcp_id\n- filter: wanaku_namespace\n{auth}- filter: wanaku_evaluator"
+    ))
+}
+
+fn mcp_request(path: &str) -> praxis_filter::Request {
+    let mut request = request();
+    request.uri = path.parse().unwrap();
+    request.headers.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    request
+}
+
+fn set_peer(ctx: &mut HttpFilterContext<'_>, digest: u8) {
+    ctx.downstream_tls = true;
+    ctx.peer_identity = Some(Arc::new(praxis_filter::TlsPeerIdentity {
+        cert_digest: vec![digest],
+        organization: None,
+        serial_number: None,
+    }));
+}
+
+async fn list_tools(
+    pipeline: &FilterPipeline,
+    ctx: &mut HttpFilterContext<'_>,
+    id: Option<&str>,
+) -> FilterAction {
+    let arguments = id.map_or_else(|| json!({}), |id| json!({(REQUEST_ID_ARG): id}));
+    let mut body = Some(Bytes::from(
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": {"arguments": arguments}
+        })
+        .to_string(),
+    ));
+    Box::pin(pipeline.execute_http_request_body(ctx, &mut body, true))
+        .await
+        .unwrap()
+}
+
+async fn assert_route_continues(
+    pipeline: &FilterPipeline,
+    ctx: &mut HttpFilterContext<'_>,
+    id: Option<&str>,
+) {
+    let action = list_tools(pipeline, ctx, id).await;
+    assert!(!matches!(action, FilterAction::Reject(_)));
+}
+
+async fn capture(store: &InMemoryInteractionStore, namespace: &str, text: &str) -> String {
+    let pipeline = build_pipeline(&format!(
+        "- filter: wanaku_intercept\n  conversation_namespace: {namespace}"
+    ));
+    let request = mcp_request("/v1/chat/completions");
+    let mut ctx = make_filter_context(&request);
+    set_peer(&mut ctx, 1);
+    ctx.extensions.insert(store.clone());
+    let mut body = Some(Bytes::from(
+        json!({"messages": [{"role": "user", "content": text}]}).to_string(),
+    ));
+    let request_action = Box::pin(pipeline.execute_http_request_body(&mut ctx, &mut body, true))
+        .await
+        .unwrap();
+    assert!(matches!(request_action, FilterAction::Continue));
+    let mut response = Some(Bytes::from_static(
+        br#"{"id":"model-response","choices":[]}"#,
+    ));
+    let response_action = pipeline
+        .execute_http_response_body(&mut ctx, &mut response, true)
+        .unwrap();
+    assert!(matches!(response_action, FilterAction::Continue));
+    store
+        .list()
+        .last()
+        .unwrap()
+        .conversation_id
+        .clone()
+        .unwrap()
+}
+
+fn assert_prompt(request: &wiremock::Request, has_catalog: bool, has_history: bool) {
+    let payload: Value = serde_json::from_slice(&request.body).unwrap();
+    let prompt = payload["messages"][1]["content"].as_str().unwrap();
+    assert_eq!(
+        prompt.contains("shared-name: authorized tool description"),
+        has_catalog
+    );
+    assert_eq!(prompt.contains("authorized conversation text"), has_history);
+    assert_eq!(prompt.contains("## Conversation Context"), has_history);
+    for marker in [
+        "foreign duplicate description",
+        "foreign tool description",
+        "foreign namespace text",
+    ] {
+        assert!(!prompt.contains(marker), "LLM prompt exposed {marker}");
+    }
+}
+
+#[tokio::test]
+async fn namespace_authorization_stops_a_foreign_route_before_evaluation() {
+    let (server, state) = llm_evaluator().await;
+    let pipeline = mcp_pipeline(Some("grants: {'01': [tenant-a]}"));
+    let request = mcp_request("/tenant-b/mcp");
+    let mut ctx = make_filter_context(&request);
+    set_peer(&mut ctx, 1);
+    ctx.extensions.insert(catalog());
+    ctx.extensions.insert(state);
+    ctx.extensions.insert(InMemoryInteractionStore::new(10));
+
+    let FilterAction::Reject(response) = list_tools(&pipeline, &mut ctx, None).await else {
+        unreachable!("principal without a grant reached the routed namespace");
+    };
+    let response: Value = serde_json::from_slice(&response.body.unwrap()).unwrap();
+    assert_eq!(response["error"]["code"], -32001);
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn evaluator_only_receives_history_captured_for_its_scope() {
+    let (server, state) = llm_evaluator().await;
+    let registry = catalog();
+    let store = InMemoryInteractionStore::new(10);
+    let owned = capture(&store, "tenant-a", "authorized conversation text").await;
+    let foreign = capture(&store, "tenant-b", "foreign namespace text").await;
+    let authorized = mcp_pipeline(Some("grants: {'01': [tenant-a], '02': [tenant-a]}"));
+    let unresolved = mcp_pipeline(None);
+    let request = mcp_request("/tenant-a/mcp");
+    let cases = [
+        (&authorized, 1, &owned, true, true),
+        (&authorized, 2, &owned, true, false),
+        (&authorized, 1, &foreign, true, false),
+        (&unresolved, 1, &owned, false, false),
+    ];
+
+    for (pipeline, digest, id, _, _) in cases {
+        let mut ctx = make_filter_context(&request);
+        set_peer(&mut ctx, digest);
+        ctx.extensions.insert(registry.clone());
+        ctx.extensions.insert(state.clone());
+        ctx.extensions.insert(store.clone());
+        assert_route_continues(pipeline, &mut ctx, Some(id)).await;
+    }
+
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), cases.len());
+    for (request, (_, _, _, has_catalog, has_history)) in requests.iter().zip(cases) {
+        assert_prompt(request, has_catalog, has_history);
+    }
+}
+
+#[test]
+fn wasm_processor_reads_only_authorized_context() {
+    use crate::engine::{CompiledEvaluator, ExecutionContext, ExecutionMode};
+    use crate::scope::AuthorizedScope;
+
+    let fixture =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/scoped-reads.wat");
+    let processor = CompiledEvaluator::from_file("scoped-reads", &fixture).unwrap();
+    let result = processor
+        .evaluate(
+            ExecutionContext {
+                scope: AuthorizedScope::new(Some("tenant-a"), Some(&[1])),
+                copy_grant: None,
+                registry: catalog(),
+                interactions: conversations(),
+                compiled_schema: None,
+                allow_side_effects: false,
+                mode: ExecutionMode::Production,
+                limits: None,
+            },
+            crate::wit_types::EvaluationContext {
+                method: "tools/list".to_owned(),
+                namespace: "tenant-a".to_owned(),
+                tool_name: None,
+                arguments: vec![],
+                llm_result: String::new(),
+                conversation_id: None,
+            },
+        )
+        .unwrap();
+    assert!(matches!(result.action, crate::action::ActionResult::Pass));
+}
