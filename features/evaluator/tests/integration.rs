@@ -839,6 +839,7 @@ mod action_result {
 mod host {
     use super::*;
     use wanaku_feature_evaluator::engine::{CompiledEvaluator, ExecutionContext, ExecutionMode};
+    use wanaku_feature_evaluator::scope::{AuthorizedScope, ToolCopyGrant};
     use wanaku_infra::registry::RuntimeRegistry;
     use wanaku_types::interactions::InMemoryInteractionStore;
     use wanaku_types::registry::ToolRegistry;
@@ -874,6 +875,13 @@ mod host {
         let result = processor
             .evaluate(
                 ExecutionContext {
+                    scope: AuthorizedScope::new(Some("default"), None),
+                    copy_grant: Some(ToolCopyGrant {
+                        evaluator: "side-effects".to_owned(),
+                        source_namespace: "default".to_owned(),
+                        tool_name: "tool".to_owned(),
+                        target_namespace: "prod".to_owned(),
+                    }),
                     registry: registry.clone(),
                     interactions: InMemoryInteractionStore::new(10),
                     compiled_schema: None,
@@ -889,7 +897,7 @@ mod host {
     }
 
     #[test]
-    fn host_applies_registry_write_when_side_effects_allowed() {
+    fn host_applies_granted_registry_write_when_side_effects_allowed() {
         let registry = registry_with_tool();
         assert!(!run_side_effects(&registry, true));
         assert!(

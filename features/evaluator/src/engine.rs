@@ -7,6 +7,7 @@ use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::{WasiCtxBuilder, WasiCtxView, WasiView};
 
 use crate::schema::CompiledSchema;
+use crate::scope::{AuthorizedScope, ToolCopyGrant};
 
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::interactions::InMemoryInteractionStore;
@@ -28,6 +29,8 @@ pub enum ExecutionMode {
 
 /// Capabilities and stores available during one processor invocation.
 pub struct ExecutionContext {
+    pub scope: AuthorizedScope,
+    pub copy_grant: Option<ToolCopyGrant>,
     pub registry: RuntimeRegistry,
     pub interactions: InMemoryInteractionStore,
     pub compiled_schema: Option<Arc<CompiledSchema>>,
@@ -47,6 +50,8 @@ impl ExecutionContext {
         let wasi_ctx = WasiCtxBuilder::new().build();
 
         HostState {
+            scope: self.scope,
+            copy_grant: self.copy_grant,
             registry: self.registry,
             interactions: self.interactions,
             allow_side_effects: self.allow_side_effects,
@@ -274,6 +279,8 @@ mod tests {
     fn infinite_loop_returns_execution_error() {
         let processor = looping_processor();
         let execution = ExecutionContext {
+            scope: Default::default(),
+            copy_grant: None,
             registry: RuntimeRegistry::new(),
             interactions: InMemoryInteractionStore::new(10),
             compiled_schema: None,
@@ -291,6 +298,8 @@ mod tests {
     fn infinite_loop_traps_specifically_on_fuel_exhaustion() {
         let processor = looping_processor();
         let state = ExecutionContext {
+            scope: Default::default(),
+            copy_grant: None,
             registry: RuntimeRegistry::new(),
             interactions: InMemoryInteractionStore::new(10),
             allow_side_effects: false,
@@ -323,6 +332,8 @@ mod tests {
         let result = processor
             .evaluate(
                 ExecutionContext {
+                    scope: Default::default(),
+                    copy_grant: None,
                     registry: RuntimeRegistry::new(),
                     interactions: InMemoryInteractionStore::new(1),
                     compiled_schema: None,

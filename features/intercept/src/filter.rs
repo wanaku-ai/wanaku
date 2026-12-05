@@ -8,7 +8,7 @@ use praxis_filter::{
 };
 use wanaku_types::audit_redaction::AuditRedactor;
 use wanaku_types::correlation::{self, REQUEST_ID_ARG};
-use wanaku_types::interactions::{InMemoryInteractionStore, Interaction, InteractionStore};
+use wanaku_types::interactions::{InMemoryInteractionStore, Interaction, InteractionOwner};
 
 use crate::config::InterceptConfig;
 
@@ -16,11 +16,13 @@ struct InterceptState {
     path: String,
     body: Bytes,
     conversation_id: String,
+    owner: Option<InteractionOwner>,
     start: Instant,
     status: AtomicU16,
 }
 
 pub struct InterceptFilter {
+    conversation_namespace: Option<String>,
     max_body_bytes: usize,
     capture_payloads: bool,
     redactor: AuditRedactor,
@@ -46,6 +48,7 @@ impl InterceptFilter {
             "intercept filter initialized"
         );
         Self {
+            conversation_namespace: cfg.conversation_namespace.clone(),
             max_body_bytes,
             capture_payloads,
             redactor: cfg.into_redactor(),
@@ -199,10 +202,16 @@ impl HttpFilter for InterceptFilter {
             "intercepted request"
         );
 
+        let owner = self
+            .conversation_namespace
+            .as_deref()
+            .zip(ctx.peer_identity.as_deref());
         ctx.insert_filter_state(InterceptState {
             path,
             body: body_bytes,
             conversation_id,
+            owner: owner
+                .and_then(|(namespace, peer)| InteractionOwner::new(namespace, &peer.cert_digest)),
             start: Instant::now(),
             status: AtomicU16::new(0),
         });
@@ -303,7 +312,7 @@ impl HttpFilter for InterceptFilter {
         );
 
         if let Some(store) = ctx.extensions.get::<InMemoryInteractionStore>() {
-            store.record(interaction);
+            store.record_scoped(interaction, state.owner.clone());
         }
 
         Ok(FilterAction::Continue)
