@@ -7,6 +7,7 @@ pub mod http_response;
 pub mod management;
 pub mod openapi;
 pub mod pipelines;
+pub mod startup;
 
 use serde_yaml::Value;
 
@@ -214,9 +215,23 @@ fn apply_a2a_config(yaml: &mut Value, env: &wanaku_types::config::WanakuEnv) {
 pub fn load_config(
     explicit_path: Option<&str>,
 ) -> Result<praxis_core::config::Config, praxis_core::errors::ProxyError> {
-    let env = &wanaku_types::config::ENV;
+    load_config_with_env(explicit_path, &wanaku_types::config::ENV)
+}
 
-    let config = match serde_yaml::from_str::<Value>(DEFAULT_CONFIG) {
+/// Load the effective Praxis config with an explicit startup snapshot.
+///
+/// # Errors
+///
+/// Returns an error if the config cannot be loaded or is invalid.
+pub fn load_config_with_env(
+    explicit_path: Option<&str>,
+    env: &wanaku_types::config::WanakuEnv,
+) -> Result<praxis_core::config::Config, praxis_core::errors::ProxyError> {
+    praxis_core::config::Config::load(explicit_path, &embedded_config(env))
+}
+
+fn embedded_config(env: &wanaku_types::config::WanakuEnv) -> String {
+    match serde_yaml::from_str::<Value>(DEFAULT_CONFIG) {
         Ok(mut yaml) => {
             apply_a2a_config(&mut yaml, env);
             apply_inference_config(&mut yaml, env);
@@ -235,9 +250,7 @@ pub fn load_config(
             tracing::error!(error = %e, "failed to parse embedded config — using raw defaults");
             DEFAULT_CONFIG.to_string()
         }
-    };
-
-    praxis_core::config::Config::load(explicit_path, &config)
+    }
 }
 
 /// Build a filter registry with builtins, MCP, and wanaku filters.
@@ -318,6 +331,7 @@ mod tests {
 
     fn env_with_path(upstream: &str, tls_sni: Option<&str>, path_prefix: &str) -> WanakuEnv {
         WanakuEnv {
+            auth_boundary: Default::default(),
             a2a_listen: "0.0.0.0:8084".to_owned(),
             a2a_public_url: "http://127.0.0.1:8084/".to_owned(),
             mcp_public_url: None,

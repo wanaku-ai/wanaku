@@ -27,10 +27,19 @@ use wanaku_types::persistence::PersistenceBackend;
 #[expect(clippy::too_many_lines, reason = "server bootstrap")]
 fn main() {
     let args = ServerArgs::parse();
-    let config =
-        wanaku_server::load_config(args.pipeline_config.as_deref()).unwrap_or_else(|e| fatal(&e));
+    let env = &wanaku_types::config::ENV;
+    let config = wanaku_server::load_config_with_env(args.pipeline_config.as_deref(), env)
+        .unwrap_or_else(|e| fatal(&e));
 
     let _tracing_guard = praxis_core::logging::init_tracing(&config).unwrap_or_else(|e| fatal(&e));
+    for diagnostic in wanaku_server::startup::validate_listeners(&config, env) {
+        tracing::warn!(
+            code = diagnostic.code.as_str(),
+            listener = diagnostic.listener,
+            address = diagnostic.address,
+            "startup listener configuration warning"
+        );
+    }
 
     // Praxis enables no built-in rustls provider. Install its OpenSSL-backed
     // provider before anything builds a TLS configuration.
@@ -76,7 +85,7 @@ fn main() {
     info!("initializing server");
     let mut server = PingoraServerRuntime::new(&config);
 
-    setup_management_service(&config, app, &mut server);
+    setup_management_service(&config, &env.mgmt_listen, app, &mut server);
 
     info!("starting wanaku server");
     server.run()
@@ -108,6 +117,7 @@ fn load_governance_config(root: Option<&serde_yaml::Value>) -> Result<Governance
 #[expect(clippy::too_many_lines, reason = "service registration is sequential")]
 fn setup_management_service(
     config: &praxis_core::config::Config,
+    mgmt_addr: &str,
     app: App,
     server: &mut PingoraServerRuntime,
 ) {
@@ -121,7 +131,6 @@ fn setup_management_service(
             .unwrap_or_else(|e| fatal(&e));
     }
 
-    let mgmt_addr = &wanaku_types::config::ENV.mgmt_listen;
     let mut mgmt_service = pingora_core::services::listening::Service::new(
         "wanaku-management".to_owned(),
         app.management,
