@@ -164,7 +164,6 @@ fn selector_and_predicate_mismatches_produce_no_match() -> Result<(), Box<dyn st
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "rule order and evidence matrix")]
 fn deny_overrides_allow_and_is_independent_of_declaration_order()
 -> Result<(), Box<dyn std::error::Error>> {
     let allow = rule("a-allow", Effect::Allow);
@@ -189,9 +188,11 @@ fn deny_overrides_allow_and_is_independent_of_declaration_order()
     assert_eq!(forward_decision, reverse_decision);
     assert_eq!(forward_decision.deny_reason_code(), Some("primary_deny"));
     assert_eq!(forward_decision.deny_message(), Some("Primary deny"));
-    let details = forward_decision
-        .details()
-        .ok_or("missing decision details")?;
+    assert_deny_rule_evidence(&forward_decision)
+}
+
+fn assert_deny_rule_evidence(decision: &PolicyDecision) -> Result<(), Box<dyn std::error::Error>> {
+    let details = decision.details().ok_or("missing decision details")?;
     let matched: Vec<&str> = details
         .matched_rules()
         .iter()
