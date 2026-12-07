@@ -261,11 +261,13 @@ pub fn build_full_registry() -> praxis_filter::FilterRegistry {
     registry
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "filter registration is sequential and repetitive"
-)]
 fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
+    register_protocol_filters(registry);
+    register_method_filters(registry);
+}
+
+/// Protocol parsing, identity, namespace, integrity, and initialization filters.
+fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
     praxis_filter::register_filters!(
         @register registry,
         http "mcp" => praxis_ai_filters::McpFilter::from_config
@@ -294,6 +296,10 @@ fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
         @register registry,
         http "wanaku_mcp_init" => wanaku_filters::McpInitFilter::from_config
     );
+}
+
+/// Filters for the MCP list, call, read, and get methods.
+fn register_method_filters(registry: &mut praxis_filter::FilterRegistry) {
     praxis_filter::register_filters!(
         @register registry,
         http "wanaku_tool_list" => wanaku_filters::ToolListFilter::from_config

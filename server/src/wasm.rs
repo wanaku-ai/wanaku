@@ -44,12 +44,7 @@ impl McpHostFactory for HostFactory {
         Ok(Arc::new(ScopedClient {
             pipeline: self.pipeline.clone(),
             registry: self.registry.clone(),
-            concrete: ctx
-                .get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
-                .ok_or_else(|| {
-                    HostError::new(HostErrorKind::Denied, "request namespace unavailable")
-                })?
-                .to_owned(),
+            concrete: request_namespace(ctx)?,
             virtual_namespace: ctx
                 .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
                 .map(str::to_owned),
@@ -74,6 +69,12 @@ impl McpHostFactory for HostFactory {
                 .cloned(),
         }))
     }
+}
+
+fn request_namespace(ctx: &HttpFilterContext<'_>) -> Result<String, HostError> {
+    ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
+        .map(str::to_owned)
+        .ok_or_else(|| HostError::new(HostErrorKind::Denied, "request namespace unavailable"))
 }
 
 fn inherited_metadata(ctx: &HttpFilterContext<'_>) -> HashMap<String, String> {

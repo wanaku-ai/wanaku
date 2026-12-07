@@ -86,21 +86,12 @@ pub(super) fn delete(
 mod tests {
     use super::*;
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "CRUD status and immutable identity fixtures"
-    )]
-    fn crud_preserves_identity_and_rejects_invalid_replacements() {
-        let registry = RuntimeRegistry::new();
-        let initial = r#"{"name":"worker","address":"http://first.example/rpc"}"#;
-        assert_eq!(save(&registry, initial, None).status(), 200);
-        assert_eq!(save(&registry, initial, None).status(), 409);
-        assert_eq!(get(&registry, "default", "worker").status(), 200);
-        assert_eq!(get(&registry, "blue", "worker").status(), 404);
+    /// An invalid address, a renamed agent, and a different namespace are
+    /// all rejected, and the stored agent does not change.
+    fn assert_rejected_replacements(registry: &RuntimeRegistry, initial: &str) {
         let invalid = r#"{"name":"worker","address":"file:///tmp/file"}"#;
         assert_eq!(
-            save(&registry, invalid, Some(("default", "worker"))).status(),
+            save(registry, invalid, Some(("default", "worker"))).status(),
             400
         );
         assert_eq!(
@@ -112,13 +103,24 @@ mod tests {
         );
         let moved = r#"{"name":"other","address":"https://second.example/rpc"}"#;
         assert_eq!(
-            save(&registry, moved, Some(("default", "worker"))).status(),
+            save(registry, moved, Some(("default", "worker"))).status(),
             400
         );
         assert_eq!(
-            save(&registry, initial, Some(("blue", "worker"))).status(),
+            save(registry, initial, Some(("blue", "worker"))).status(),
             400
         );
+    }
+
+    #[test]
+    fn crud_preserves_identity_and_rejects_invalid_replacements() {
+        let registry = RuntimeRegistry::new();
+        let initial = r#"{"name":"worker","address":"http://first.example/rpc"}"#;
+        assert_eq!(save(&registry, initial, None).status(), 200);
+        assert_eq!(save(&registry, initial, None).status(), 409);
+        assert_eq!(get(&registry, "default", "worker").status(), 200);
+        assert_eq!(get(&registry, "blue", "worker").status(), 404);
+        assert_rejected_replacements(&registry, initial);
         let updated =
             r#"{"name":"worker","description":"updated","address":"https://second.example/rpc"}"#;
         assert_eq!(

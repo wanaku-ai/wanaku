@@ -24,7 +24,6 @@ use wanaku_types::credentials::{EnvResolver, ResolverRegistry};
 use wanaku_types::governance::GovernanceConfig;
 use wanaku_types::persistence::PersistenceBackend;
 
-#[expect(clippy::too_many_lines, reason = "server bootstrap")]
 fn main() {
     let args = ServerArgs::parse();
     let env = &wanaku_types::config::ENV;
@@ -32,47 +31,13 @@ fn main() {
         .unwrap_or_else(|e| fatal(&e));
 
     let _tracing_guard = praxis_core::logging::init_tracing(&config).unwrap_or_else(|e| fatal(&e));
-    for diagnostic in wanaku_server::startup::validate_listeners(&config, env) {
-        tracing::warn!(
-            code = diagnostic.code.as_str(),
-            listener = diagnostic.listener,
-            address = diagnostic.address,
-            "startup listener configuration warning"
-        );
-    }
-
-    // Praxis enables no built-in rustls provider. Install its OpenSSL-backed
-    // provider before anything builds a TLS configuration.
-    praxis_tls::provider::install();
-    if !praxis_tls::provider::installed() {
-        fatal(&format!(
-            "failed to install the {} crypto provider",
-            praxis_tls::provider::name()
-        ));
-    }
+    warn_listener_diagnostics(&config, env);
+    install_tls_provider();
 
     let wanaku_config = load_wanaku_yaml(&args.wanaku_config).unwrap_or_else(|error| fatal(&error));
     let governance = load_governance_config(wanaku_config.as_ref()).unwrap_or_else(|e| fatal(&e));
 
-    // The credential broker holds a shared, single-flight resolution cache. It
-    // is built once and shared across startup discovery, every request pipeline,
-    // and the management and reconnect services.
-    // The registry and the audit trail share one redb file and its lock.
-    let redb = RedbStore::from_config()
-        .map_err(|error| format!("failed to open the redb persistence database: {error}"))
-        .unwrap_or_else(|e| fatal(&e));
-    let resources = AppResources {
-        persistence: AppPersistence {
-            tool_handlers: wanaku_types::config::ENV.persist.as_ref().map(|persist| persist.dir.join("tool-handlers.json")),
-            registry: registry_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
-            audit: audit_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
-            action_policy:
-                wanaku_feature_action_policy::revision_persistence::FileRevisionPersistence::from_config(),
-            evaluator:
-                wanaku_feature_evaluator::revision_persistence::FileRevisionPersistence::from_config(),
-        },
-        broker: Arc::new(build_credential_broker()),
-    };
+    let resources = app_resources();
     // Feature status and pipeline filters use the same immutable startup posture.
     let settings = AppSettings {
         pipeline: &config,
@@ -89,6 +54,54 @@ fn main() {
 
     info!("starting wanaku server");
     server.run()
+}
+
+fn warn_listener_diagnostics(
+    config: &praxis_core::config::Config,
+    env: &wanaku_types::config::WanakuEnv,
+) {
+    for diagnostic in wanaku_server::startup::validate_listeners(config, env) {
+        tracing::warn!(
+            code = diagnostic.code.as_str(),
+            listener = diagnostic.listener,
+            address = diagnostic.address,
+            "startup listener configuration warning"
+        );
+    }
+}
+
+/// Praxis enables no built-in rustls provider. Install its OpenSSL-backed
+/// provider before anything builds a TLS configuration.
+fn install_tls_provider() {
+    praxis_tls::provider::install();
+    if !praxis_tls::provider::installed() {
+        fatal(&format!(
+            "failed to install the {} crypto provider",
+            praxis_tls::provider::name()
+        ));
+    }
+}
+
+fn app_resources() -> AppResources {
+    // The credential broker holds a shared, single-flight resolution cache. It
+    // is built once and shared across startup discovery, every request pipeline,
+    // and the management and reconnect services.
+    // The registry and the audit trail share one redb file and its lock.
+    let redb = RedbStore::from_config()
+        .map_err(|error| format!("failed to open the redb persistence database: {error}"))
+        .unwrap_or_else(|e| fatal(&e));
+    AppResources {
+        persistence: AppPersistence {
+            tool_handlers: wanaku_types::config::ENV.persist.as_ref().map(|persist| persist.dir.join("tool-handlers.json")),
+            registry: registry_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
+            audit: audit_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
+            action_policy:
+                wanaku_feature_action_policy::revision_persistence::FileRevisionPersistence::from_config(),
+            evaluator:
+                wanaku_feature_evaluator::revision_persistence::FileRevisionPersistence::from_config(),
+        },
+        broker: Arc::new(build_credential_broker()),
+    }
 }
 
 /// Build the shared credential broker.
@@ -114,7 +127,6 @@ fn load_governance_config(root: Option<&serde_yaml::Value>) -> Result<Governance
     Ok(config)
 }
 
-#[expect(clippy::too_many_lines, reason = "service registration is sequential")]
 fn setup_management_service(
     config: &praxis_core::config::Config,
     mgmt_addr: &str,

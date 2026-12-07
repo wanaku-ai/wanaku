@@ -197,12 +197,8 @@ filter_chains:
         );
     }
 
-    #[test]
-    fn custom_file_uses_attached_cors_and_wanaku_response_origins() {
-        let file = tempfile::NamedTempFile::new().unwrap();
-        std::fs::write(
-            file.path(),
-            r#"
+    /// Two listeners whose chains attach CORS: one directly, one inside a router step.
+    const CUSTOM_CORS_PIPELINE: &str = r#"
 listeners:
   - name: custom-mcp
     address: "[::]:9001"
@@ -225,17 +221,18 @@ filter_chains:
             filters:
               - filter: cors
                 allow_origins: ["*"]
-"#,
-        )
-        .unwrap();
-        let mut env = WanakuEnv::from_lookup(|key| match key {
+"#;
+
+    fn trusted_proxy_env() -> WanakuEnv {
+        WanakuEnv::from_lookup(|key| match key {
             "WANAKU_AUTH_BOUNDARY" => Some("trusted_proxy".to_owned()),
             "WANAKU_MGMT_LISTEN" => Some("[::1]:9000".to_owned()),
             _ => None,
-        });
-        let config =
-            crate::load_config_with_env(Some(file.path().to_str().unwrap()), &env).unwrap();
-        let diagnostics = validate_listeners(&config, &env);
+        })
+    }
+
+    /// With the default `*` response origin, every listener reports wildcard CORS.
+    fn assert_wildcard_cors_on_every_listener(diagnostics: &[StartupDiagnostic<'_>]) {
         let listeners: Vec<_> = diagnostics.iter().map(|d| d.listener).collect();
         assert_eq!(
             listeners,
@@ -246,6 +243,16 @@ filter_chains:
                 .iter()
                 .all(|d| d.code == StartupCode::WildcardCorsWithTrustedProxy)
         );
+    }
+
+    #[test]
+    fn custom_file_uses_attached_cors_and_wanaku_response_origins() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), CUSTOM_CORS_PIPELINE).unwrap();
+        let mut env = trusted_proxy_env();
+        let config =
+            crate::load_config_with_env(Some(file.path().to_str().unwrap()), &env).unwrap();
+        assert_wildcard_cors_on_every_listener(&validate_listeners(&config, &env));
 
         env.cors_origin = "https://example.com".to_owned();
         assert_eq!(

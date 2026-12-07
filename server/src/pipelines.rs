@@ -105,10 +105,6 @@ impl PipelineExtension for RegistryExtension {
 /// # Errors
 ///
 /// Returns an error if pipeline construction fails.
-#[expect(
-    clippy::too_many_lines,
-    reason = "pipeline construction requires all dependencies"
-)]
 pub fn resolve_pipelines(
     config: &Config,
     deps: &PipelineDeps<'_>,
@@ -122,60 +118,7 @@ pub fn resolve_pipelines(
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
 
     for listener in &config.listeners {
-        let mut entries = Vec::new();
-        for chain_name in &listener.filter_chains {
-            let chain_filters = chains.get(chain_name.as_str()).ok_or_else(|| {
-                format!(
-                    "unknown chain '{}' for listener '{}'",
-                    chain_name, listener.name
-                )
-            })?;
-            entries.extend_from_slice(chain_filters);
-        }
-
-        let mut pipeline = FilterPipeline::build_with_chains(
-            &mut entries,
-            deps.filter_registry,
-            &chains,
-            &config.insecure_options,
-            &config.clusters,
-        )?;
-
-        pipeline.apply_body_limits(
-            config.body_limits.max_request_bytes,
-            config.body_limits.max_response_bytes,
-            config.insecure_options.allow_unbounded_body,
-        )?;
-
-        if !deps.health_registry.is_empty() {
-            pipeline.set_health_registry(Arc::clone(deps.health_registry));
-        }
-
-        if !deps.kv_stores.is_empty() {
-            pipeline.set_kv_stores(deps.kv_stores.clone());
-        }
-
-        pipeline.add_pipeline_extension(Box::new(RegistryExtension {
-            registry: deps.wanaku_registry.clone(),
-        }));
-        pipeline.add_pipeline_extension(Box::new(GovernanceExtension {
-            config: deps.governance.clone(),
-        }));
-        pipeline.add_pipeline_extension(Box::new(BrokerExtension {
-            broker: deps.broker.clone(),
-        }));
-        pipeline.add_pipeline_extension(Box::new(InvokerExtension {
-            invoker: Arc::new(RmcpInvoker),
-        }));
-
-        for feature in deps.features {
-            for ext in feature.pipeline_extensions() {
-                pipeline.add_pipeline_extension(ext);
-            }
-        }
-
-        pipeline.apply_insecure_options(&config.insecure_options);
-        pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
+        let mut pipeline = build_listener_pipeline(config, listener, &chains, deps)?;
 
         info!(listener = %listener.name, "built wanaku pipeline");
         let registry = deps.wanaku_registry.clone();
@@ -190,6 +133,86 @@ pub fn resolve_pipelines(
     }
 
     Ok(ListenerPipelines::new(pipelines))
+}
+
+/// Build the pipeline of one listener with the body limits, the insecure
+/// options, and the wanaku extensions.
+fn build_listener_pipeline(
+    config: &Config,
+    listener: &praxis_core::config::Listener,
+    chains: &HashMap<&str, &[praxis_filter::FilterEntry]>,
+    deps: &PipelineDeps<'_>,
+) -> Result<FilterPipeline, Box<dyn std::error::Error + Send + Sync>> {
+    let mut entries = listener_entries(listener, chains)?;
+
+    let mut pipeline = FilterPipeline::build_with_chains(
+        &mut entries,
+        deps.filter_registry,
+        chains,
+        &config.insecure_options,
+        &config.clusters,
+    )?;
+
+    pipeline.apply_body_limits(
+        config.body_limits.max_request_bytes,
+        config.body_limits.max_response_bytes,
+        config.insecure_options.allow_unbounded_body,
+    )?;
+
+    add_wanaku_extensions(&mut pipeline, deps);
+
+    pipeline.apply_insecure_options(&config.insecure_options);
+    pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
+    Ok(pipeline)
+}
+
+/// The filter entries of every chain that the listener names, in order.
+fn listener_entries(
+    listener: &praxis_core::config::Listener,
+    chains: &HashMap<&str, &[praxis_filter::FilterEntry]>,
+) -> Result<Vec<praxis_filter::FilterEntry>, String> {
+    let mut entries = Vec::new();
+    for chain_name in &listener.filter_chains {
+        let chain_filters = chains.get(chain_name.as_str()).ok_or_else(|| {
+            format!(
+                "unknown chain '{}' for listener '{}'",
+                chain_name, listener.name
+            )
+        })?;
+        entries.extend_from_slice(chain_filters);
+    }
+    Ok(entries)
+}
+
+/// Add the shared health, KV, registry, governance, broker, invoker, and
+/// feature extensions.
+fn add_wanaku_extensions(pipeline: &mut FilterPipeline, deps: &PipelineDeps<'_>) {
+    if !deps.health_registry.is_empty() {
+        pipeline.set_health_registry(Arc::clone(deps.health_registry));
+    }
+
+    if !deps.kv_stores.is_empty() {
+        pipeline.set_kv_stores(deps.kv_stores.clone());
+    }
+
+    pipeline.add_pipeline_extension(Box::new(RegistryExtension {
+        registry: deps.wanaku_registry.clone(),
+    }));
+    pipeline.add_pipeline_extension(Box::new(GovernanceExtension {
+        config: deps.governance.clone(),
+    }));
+    pipeline.add_pipeline_extension(Box::new(BrokerExtension {
+        broker: deps.broker.clone(),
+    }));
+    pipeline.add_pipeline_extension(Box::new(InvokerExtension {
+        invoker: Arc::new(RmcpInvoker),
+    }));
+
+    for feature in deps.features {
+        for ext in feature.pipeline_extensions() {
+            pipeline.add_pipeline_extension(ext);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -207,6 +230,16 @@ mod tests {
         assert!(extensions.get::<Arc<dyn McpInvoker>>().is_some());
     }
 
+    /// An `a2a` and an `mcp` listener with the private upstream option.
+    fn private_upstream_config(allow_private_upstreams: bool) -> Config {
+        serde_yaml::from_str(
+            &format!(
+                "insecure_options:\n  allow_private_upstreams: {allow_private_upstreams}\nlisteners:\n  - name: a2a\n    address: '127.0.0.1:8084'\n  - name: mcp\n    address: '127.0.0.1:8081'\n"
+            ),
+        )
+        .expect("valid pipeline configuration")
+    }
+
     #[test]
     fn resolved_pipelines_apply_private_upstream_option() {
         let filter_registry = FilterRegistry::with_builtins();
@@ -217,12 +250,7 @@ mod tests {
         let broker = Arc::new(CredentialBroker::new(ResolverRegistry::new()));
 
         for allow_private_upstreams in [false, true] {
-            let config: Config = serde_yaml::from_str(
-                &format!(
-                    "insecure_options:\n  allow_private_upstreams: {allow_private_upstreams}\nlisteners:\n  - name: a2a\n    address: '127.0.0.1:8084'\n  - name: mcp\n    address: '127.0.0.1:8081'\n"
-                ),
-            )
-            .expect("valid pipeline configuration");
+            let config = private_upstream_config(allow_private_upstreams);
             let deps = PipelineDeps::new(
                 &filter_registry,
                 &health_registry,
