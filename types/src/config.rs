@@ -131,27 +131,8 @@ pub static ENV: LazyLock<WanakuEnv> = LazyLock::new(|| {
 impl WanakuEnv {
     /// Parse a startup snapshot from an explicit lookup. Missing values use existing defaults.
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential environment settings parsing"
-    )]
     pub fn from_lookup(mut lookup: impl FnMut(&str) -> Option<String>) -> Self {
-        let backend = lookup(WANAKU_PERSIST_BACKEND).unwrap_or_else(|| "file".to_owned());
-        let persist = (backend != "none").then(|| {
-            let backend = if backend == "redb" {
-                PersistBackend::Redb
-            } else {
-                PersistBackend::File
-            };
-            let dir = lookup(WANAKU_PERSIST_PATH).unwrap_or_else(|| {
-                let home = lookup("HOME").unwrap_or_else(|| ".".to_owned());
-                format!("{home}/.wanaku/server")
-            });
-            PersistEnv {
-                dir: PathBuf::from(dir),
-                backend,
-            }
-        });
+        let persist = parse_persist_env(&mut lookup);
 
         let parsed = parse_upstream(
             &lookup(WANAKU_INFERENCE_UPSTREAM).unwrap_or_else(|| "127.0.0.1:11434".to_owned()),
@@ -174,17 +155,40 @@ impl WanakuEnv {
             persist,
             ui_path: lookup(WANAKU_UI_PATH).map(PathBuf::from),
             cors_origin: lookup(WANAKU_CORS_ORIGIN).unwrap_or_else(|| "*".to_owned()),
-            forward_headers: lookup(WANAKU_FORWARD_HEADERS)
-                .unwrap_or_default()
-                .split(',')
-                .map(|s| s.trim().to_lowercase())
-                .filter(|s| !s.is_empty())
-                .collect(),
+            forward_headers: parse_forward_headers(lookup(WANAKU_FORWARD_HEADERS).as_deref()),
             forward_healthcheck_interval: parse_healthcheck_interval(
                 lookup(WANAKU_FORWARD_HEALTHCHECK_INTERVAL).as_deref(),
             ),
         }
     }
+}
+
+fn parse_persist_env(lookup: &mut impl FnMut(&str) -> Option<String>) -> Option<PersistEnv> {
+    let backend = lookup(WANAKU_PERSIST_BACKEND).unwrap_or_else(|| "file".to_owned());
+    (backend != "none").then(|| {
+        let backend = if backend == "redb" {
+            PersistBackend::Redb
+        } else {
+            PersistBackend::File
+        };
+        let dir = lookup(WANAKU_PERSIST_PATH).unwrap_or_else(|| {
+            let home = lookup("HOME").unwrap_or_else(|| ".".to_owned());
+            format!("{home}/.wanaku/server")
+        });
+        PersistEnv {
+            dir: PathBuf::from(dir),
+            backend,
+        }
+    })
+}
+
+fn parse_forward_headers(value: Option<&str>) -> Vec<String> {
+    value
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// Parses the public MCP base URL from its raw env value.
