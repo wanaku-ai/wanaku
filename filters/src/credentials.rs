@@ -19,7 +19,8 @@ use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, HttpFilterContext};
 use tracing::{trace, warn};
 use wanaku_infra::credentials::{
-    CredentialAuditRecord, CredentialAuditSink, CredentialBroker, ResolutionOutcome, record_audit,
+    BrokerError, BrokeredCredential, CredentialAuditRecord, CredentialAuditSink, CredentialBroker,
+    ResolutionOutcome, record_audit,
 };
 use wanaku_infra::mcp_client::McpInvoker;
 use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
@@ -29,7 +30,7 @@ use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
 // `crate::credentials::CredentialRedactor`.
 pub use wanaku_infra::credentials::CredentialRedactor;
 use wanaku_types::credentials::CredentialPurpose;
-use wanaku_types::credentials::binding::UseScope;
+use wanaku_types::credentials::binding::{CredentialBinding, UseScope};
 use wanaku_types::credentials::injection::detect_collisions;
 use wanaku_types::registry::{BindingRegistry, ForwardEntry};
 
@@ -150,10 +151,6 @@ pub async fn inject_forward_credentials(
 /// `broker` and `registry` are the dependencies resolved from the request
 /// extensions. Both must be present once a binding is configured; a missing
 /// dependency fails closed.
-#[expect(
-    clippy::too_many_lines,
-    reason = "fail-closed credential brokerage with distinct error paths"
-)]
 async fn inject_forward_credentials_inner(
     broker: Option<&Arc<CredentialBroker>>,
     registry: Option<&RuntimeRegistry>,
@@ -162,95 +159,19 @@ async fn inject_forward_credentials_inner(
     forward_headers: &mut HashMap<HeaderName, HeaderValue>,
 ) -> Result<CredentialRedactor, FilterAction> {
     let forward = request.forward;
-    let json_rpc_id = request.json_rpc_id;
-
     let Some(binding_id) = forward.binding_for(request.purpose) else {
         // No credential binding configured for this purpose: forward unchanged
         // and nothing to redact.
         return Ok(CredentialRedactor::default());
     };
-
-    // Once a binding is configured the request must fail closed if any part of
-    // the brokerage path is unavailable.
-    let Some(broker) = broker else {
-        record_audit(
-            audit_sink,
-            &CredentialAuditRecord::denial(
-                binding_id,
-                forward.forward_id(),
-                request.purpose,
-                CredentialAuditRecord::REASON_BROKER_UNAVAILABLE,
-            ),
-        );
-        warn!(
-            forward_id = %forward.forward_id(),
-            binding_id = %binding_id,
-            "credential broker unavailable; denying credentialed request"
-        );
-        return Err(internal_error(json_rpc_id, "credential broker unavailable"));
+    let denial = Denial {
+        audit_sink,
+        binding_id,
+        request,
     };
 
-    let Some(registry) = registry else {
-        record_audit(
-            audit_sink,
-            &CredentialAuditRecord::denial(
-                binding_id,
-                forward.forward_id(),
-                request.purpose,
-                CredentialAuditRecord::REASON_REGISTRY_UNAVAILABLE,
-            ),
-        );
-        warn!("registry unavailable while resolving credential binding");
-        return Err(internal_error(
-            json_rpc_id,
-            "internal error: registry unavailable",
-        ));
-    };
-
-    let Some(binding) = registry.get_binding(binding_id) else {
-        record_audit(
-            audit_sink,
-            &CredentialAuditRecord::denial(
-                binding_id,
-                forward.forward_id(),
-                request.purpose,
-                CredentialAuditRecord::REASON_BINDING_NOT_FOUND,
-            ),
-        );
-        warn!(
-            forward_id = %forward.forward_id(),
-            binding_id = %binding_id,
-            "credential binding referenced by forward not found"
-        );
-        return Err(internal_error(json_rpc_id, "credential binding not found"));
-    };
-
-    // A client-forwarded header must never collide with a broker-managed header,
-    // or the caller could observe or influence a managed credential.
-    let client_names: Vec<String> = forward_headers
-        .keys()
-        .map(|name| name.as_str().to_owned())
-        .collect();
-    if let Err(e) = detect_collisions(&binding.mechanism, client_names.iter().map(String::as_str)) {
-        record_audit(
-            audit_sink,
-            &CredentialAuditRecord::denial(
-                binding_id,
-                forward.forward_id(),
-                request.purpose,
-                CredentialAuditRecord::REASON_HEADER_COLLISION,
-            ),
-        );
-        warn!(
-            forward_id = %forward.forward_id(),
-            error = %e,
-            "client header collides with a managed credential header; denying request"
-        );
-        return Err(internal_error(
-            json_rpc_id,
-            "client header collides with a managed credential header",
-        ));
-    }
+    let (broker, binding) = brokerage_dependencies(broker, registry, &denial)?;
+    reject_header_collisions(&binding, &denial, forward_headers)?;
 
     match broker
         .broker_with_admission(
@@ -261,72 +182,190 @@ async fn inject_forward_credentials_inner(
         )
         .await
     {
-        Ok(brokered) => {
-            // Stage the headers in a local buffer and commit them to
-            // `forward_headers` only after the whole loop succeeds. A multi-header
-            // mechanism with an invalid later value must leave no earlier header
-            // injected when the request is denied, or the fail-closed contract
-            // breaks.
-            let mut staged = Vec::with_capacity(brokered.headers.len());
-            for header in &brokered.headers {
-                // Never log the value. Build a sensitive HeaderValue so header
-                // debuggers redact the secret at the transport boundary.
-                let Ok(mut value) = HeaderValue::from_bytes(header.expose_value().expose_bytes())
-                else {
-                    // The brokerage succeeded but the resolved value is not a valid
-                    // header value. Record the failure so a denied request is never
-                    // audited as allowed, then fail closed.
-                    let mut audit = brokered.audit.clone();
-                    audit.outcome = ResolutionOutcome::Failed;
-                    audit.failure_reason =
-                        Some(CredentialAuditRecord::REASON_INVALID_HEADER_VALUE.to_owned());
-                    record_audit(audit_sink, &audit);
-                    warn!(
-                        header = %header.name(),
-                        "brokered credential produced an invalid header value; denying request"
-                    );
-                    return Err(internal_error(
-                        json_rpc_id,
-                        "invalid brokered credential header value",
-                    ));
-                };
-                value.set_sensitive(true);
-                staged.push((header.header_name().clone(), value));
-            }
-            // Every header is valid, so commit the batch.
-            for (name, value) in staged {
-                forward_headers.insert(name, value);
-            }
-            // The headers are built, so record the brokerage outcome now. Recording
-            // after the header loop keeps a header-rejection denial from being
-            // audited as an allowed brokerage.
-            record_audit(audit_sink, &brokered.audit);
-            trace!(
-                forward_id = %forward.forward_id(),
-                binding_id = %brokered.audit.binding_id,
-                revision = brokered.audit.binding_revision,
-                outcome = %brokered.audit.outcome.as_str(),
-                mechanism = %brokered.audit.mechanism,
-                "injected brokered credential headers"
-            );
-            // Carry a redactor for both the raw secret material and the full
-            // injected header value so an upstream that echoes either form is
-            // stripped before it reaches the agent or the logs.
-            Ok(CredentialRedactor::from_brokered(&brokered))
-        }
-        Err(e) => {
-            // Fail closed. The audit record is redacted (no secret material).
-            record_audit(audit_sink, &e.audit);
-            warn!(
-                forward_id = %forward.forward_id(),
-                binding_id = %e.audit.binding_id,
-                outcome = %e.audit.outcome.as_str(),
-                reason = ?e.audit.failure_reason,
-                "credential brokerage failed; denying request"
-            );
-            Err(internal_error(json_rpc_id, "credential brokerage failed"))
-        }
+        Ok(brokered) => commit_brokered_headers(&brokered, audit_sink, request, forward_headers),
+        Err(e) => Err(brokerage_failed(&e, audit_sink, request)),
     }
+}
+
+/// Fail closed on a brokerage error. The audit record is redacted (no secret
+/// material).
+fn brokerage_failed(
+    e: &BrokerError,
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    request: &ForwardCredentialRequest<'_>,
+) -> FilterAction {
+    record_audit(audit_sink, &e.audit);
+    warn!(
+        forward_id = %request.forward.forward_id(),
+        binding_id = %e.audit.binding_id,
+        outcome = %e.audit.outcome.as_str(),
+        reason = ?e.audit.failure_reason,
+        "credential brokerage failed; denying request"
+    );
+    internal_error(request.json_rpc_id, "credential brokerage failed")
+}
+
+/// Return the broker and the binding a credentialed request needs.
+///
+/// Once a binding is configured the request must fail closed if any part of
+/// the brokerage path is unavailable.
+fn brokerage_dependencies<'b>(
+    broker: Option<&'b Arc<CredentialBroker>>,
+    registry: Option<&RuntimeRegistry>,
+    denial: &Denial<'_>,
+) -> Result<(&'b Arc<CredentialBroker>, CredentialBinding), FilterAction> {
+    let forward_id = denial.request.forward.forward_id();
+    let binding_id = denial.binding_id;
+    let json_rpc_id = denial.request.json_rpc_id;
+    let Some(broker) = broker else {
+        denial.record(CredentialAuditRecord::REASON_BROKER_UNAVAILABLE);
+        warn!(
+            forward_id = %forward_id,
+            binding_id = %binding_id,
+            "credential broker unavailable; denying credentialed request"
+        );
+        return Err(internal_error(json_rpc_id, "credential broker unavailable"));
+    };
+
+    let Some(registry) = registry else {
+        denial.record(CredentialAuditRecord::REASON_REGISTRY_UNAVAILABLE);
+        warn!("registry unavailable while resolving credential binding");
+        return Err(internal_error(
+            json_rpc_id,
+            "internal error: registry unavailable",
+        ));
+    };
+
+    let Some(binding) = registry.get_binding(binding_id) else {
+        denial.record(CredentialAuditRecord::REASON_BINDING_NOT_FOUND);
+        warn!(
+            forward_id = %forward_id,
+            binding_id = %binding_id,
+            "credential binding referenced by forward not found"
+        );
+        return Err(internal_error(json_rpc_id, "credential binding not found"));
+    };
+    Ok((broker, binding))
+}
+
+/// Records the audit of a credentialed request that the brokerage path denies.
+struct Denial<'a> {
+    audit_sink: Option<&'a dyn CredentialAuditSink>,
+    binding_id: &'a str,
+    request: &'a ForwardCredentialRequest<'a>,
+}
+
+impl Denial<'_> {
+    fn record(&self, reason: &str) {
+        record_audit(
+            self.audit_sink,
+            &CredentialAuditRecord::denial(
+                self.binding_id,
+                self.request.forward.forward_id(),
+                self.request.purpose,
+                reason,
+            ),
+        );
+    }
+}
+
+/// Deny the request when a client-forwarded header collides with a
+/// broker-managed header.
+fn reject_header_collisions(
+    binding: &CredentialBinding,
+    denial: &Denial<'_>,
+    forward_headers: &HashMap<HeaderName, HeaderValue>,
+) -> Result<(), FilterAction> {
+    // A client-forwarded header must never collide with a broker-managed header,
+    // or the caller could observe or influence a managed credential.
+    let client_names: Vec<String> = forward_headers
+        .keys()
+        .map(|name| name.as_str().to_owned())
+        .collect();
+    let Err(e) = detect_collisions(&binding.mechanism, client_names.iter().map(String::as_str))
+    else {
+        return Ok(());
+    };
+    denial.record(CredentialAuditRecord::REASON_HEADER_COLLISION);
+    warn!(
+        forward_id = %denial.request.forward.forward_id(),
+        error = %e,
+        "client header collides with a managed credential header; denying request"
+    );
+    Err(internal_error(
+        denial.request.json_rpc_id,
+        "client header collides with a managed credential header",
+    ))
+}
+
+/// Add the brokered credential headers to `forward_headers` and record the
+/// brokerage outcome. Returns the redactor for the injected material.
+fn commit_brokered_headers(
+    brokered: &BrokeredCredential,
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    request: &ForwardCredentialRequest<'_>,
+    forward_headers: &mut HashMap<HeaderName, HeaderValue>,
+) -> Result<CredentialRedactor, FilterAction> {
+    let staged = stage_brokered_headers(brokered, audit_sink, request.json_rpc_id)?;
+    // Every header is valid, so commit the batch.
+    for (name, value) in staged {
+        forward_headers.insert(name, value);
+    }
+    // The headers are built, so record the brokerage outcome now. Recording
+    // after the header loop keeps a header-rejection denial from being
+    // audited as an allowed brokerage.
+    record_audit(audit_sink, &brokered.audit);
+    trace!(
+        forward_id = %request.forward.forward_id(),
+        binding_id = %brokered.audit.binding_id,
+        revision = brokered.audit.binding_revision,
+        outcome = %brokered.audit.outcome.as_str(),
+        mechanism = %brokered.audit.mechanism,
+        "injected brokered credential headers"
+    );
+    // Carry a redactor for both the raw secret material and the full
+    // injected header value so an upstream that echoes either form is
+    // stripped before it reaches the agent or the logs.
+    Ok(CredentialRedactor::from_brokered(brokered))
+}
+
+/// Build a sensitive header value for every brokered header.
+///
+/// The headers are staged in a local buffer, so the caller commits them only
+/// after the whole loop succeeds. A multi-header mechanism with an invalid
+/// later value must leave no earlier header injected when the request is
+/// denied, or the fail-closed contract breaks.
+fn stage_brokered_headers(
+    brokered: &BrokeredCredential,
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    json_rpc_id: &serde_json::Value,
+) -> Result<Vec<(HeaderName, HeaderValue)>, FilterAction> {
+    let mut staged = Vec::with_capacity(brokered.headers.len());
+    for header in &brokered.headers {
+        // Never log the value. Build a sensitive HeaderValue so header
+        // debuggers redact the secret at the transport boundary.
+        let Ok(mut value) = HeaderValue::from_bytes(header.expose_value().expose_bytes()) else {
+            // The brokerage succeeded but the resolved value is not a valid
+            // header value. Record the failure so a denied request is never
+            // audited as allowed, then fail closed.
+            let mut audit = brokered.audit.clone();
+            audit.outcome = ResolutionOutcome::Failed;
+            audit.failure_reason =
+                Some(CredentialAuditRecord::REASON_INVALID_HEADER_VALUE.to_owned());
+            record_audit(audit_sink, &audit);
+            warn!(
+                header = %header.name(),
+                "brokered credential produced an invalid header value; denying request"
+            );
+            return Err(internal_error(
+                json_rpc_id,
+                "invalid brokered credential header value",
+            ));
+        };
+        value.set_sensitive(true);
+        staged.push((header.header_name().clone(), value));
+    }
+    Ok(staged)
 }
 
 fn internal_error(json_rpc_id: &serde_json::Value, message: &str) -> FilterAction {
