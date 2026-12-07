@@ -10,7 +10,7 @@ pub mod persistence;
 mod routes;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use http::{Response, StatusCode};
@@ -112,12 +112,6 @@ impl PluginsFeature {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    clippy::large_stack_frames,
-    reason = "plugin discovery with validation"
-)]
 fn discover_plugins(plugins_dir: &PathBuf) -> Vec<PluginManifest> {
     if !plugins_dir.is_dir() {
         tracing::info!(path = %plugins_dir.display(), "plugins directory does not exist yet");
@@ -139,59 +133,104 @@ fn discover_plugins(plugins_dir: &PathBuf) -> Vec<PluginManifest> {
             continue;
         }
 
-        // Support either entry_path/plugin.json or entry_path/<subdir>/plugin.json
-        let (manifest_path, content) = if let Ok(content) = std::fs::read_to_string(entry_path.join("plugin.json")) {
-            (entry_path.join("plugin.json"), content)
-        } else if let Ok(sub_entries) = std::fs::read_dir(&entry_path) {
-            let mut found = None;
-            for sub_entry in sub_entries.flatten() {
-                let sub_path = sub_entry.path();
-                if sub_path.is_dir() {
-                    let sub_manifest = sub_path.join("plugin.json");
-                    if let Ok(c) = std::fs::read_to_string(&sub_manifest) {
-                        found = Some((sub_manifest, c));
-                        break;
-                    }
-                }
-            }
-            match found {
-                Some(f) => f,
-                None => continue,
-            }
-        } else {
-            continue;
-        };
-
-        let manifest: PluginManifest = match serde_json::from_str(&content) {
-            Ok(m) => m,
-            Err(e) => {
-                tracing::warn!(
-                    path = %manifest_path.display(),
-                    error = %e,
-                    "failed to parse plugin manifest"
-                );
-                continue;
-            }
-        };
-
-        if manifest.id.is_empty() || manifest.entrypoint.is_empty() {
-            tracing::warn!(
-                path = %manifest_path.display(),
-                "plugin manifest missing required fields (id, entrypoint)"
-            );
-            continue;
-        }
-
-        tracing::info!(
-            plugin = %manifest.id,
-            name = %manifest.name,
-            version = %manifest.version,
-            "discovered plugin"
-        );
-        discovered.push(manifest);
+        let manifest = read_manifest_file(&entry_path)
+            .and_then(|(manifest_path, content)| parse_manifest(&manifest_path, &content));
+        discovered.extend(manifest);
     }
 
     discovered
+}
+
+/// Support either entry_path/plugin.json or entry_path/<subdir>/plugin.json
+fn read_manifest_file(entry_path: &Path) -> Option<(PathBuf, String)> {
+    if let Ok(content) = std::fs::read_to_string(entry_path.join("plugin.json")) {
+        return Some((entry_path.join("plugin.json"), content));
+    }
+    let sub_entries = std::fs::read_dir(entry_path).ok()?;
+    for sub_entry in sub_entries.flatten() {
+        let sub_path = sub_entry.path();
+        if sub_path.is_dir() {
+            let sub_manifest = sub_path.join("plugin.json");
+            if let Ok(c) = std::fs::read_to_string(&sub_manifest) {
+                return Some((sub_manifest, c));
+            }
+        }
+    }
+    None
+}
+
+fn parse_manifest(manifest_path: &Path, content: &str) -> Option<PluginManifest> {
+    let manifest: PluginManifest = match serde_json::from_str(content) {
+        Ok(m) => m,
+        Err(e) => {
+            tracing::warn!(
+                path = %manifest_path.display(),
+                error = %e,
+                "failed to parse plugin manifest"
+            );
+            return None;
+        }
+    };
+
+    if manifest.id.is_empty() || manifest.entrypoint.is_empty() {
+        tracing::warn!(
+            path = %manifest_path.display(),
+            "plugin manifest missing required fields (id, entrypoint)"
+        );
+        return None;
+    }
+
+    tracing::info!(
+        plugin = %manifest.id,
+        name = %manifest.name,
+        version = %manifest.version,
+        "discovered plugin"
+    );
+    Some(manifest)
+}
+
+impl PluginsFeature {
+    async fn install(&self, body: Option<&str>) -> Response<Vec<u8>> {
+        handlers::handle_install_plugin(
+            &self.client,
+            self.plugins_path.as_deref(),
+            &self.manifests,
+            body,
+        )
+        .await
+    }
+
+    async fn proxy_to_service(
+        &self,
+        ctx: &HttpContext<'_>,
+        plugin_id: &str,
+        service_id: &str,
+        proxy_path: &str,
+    ) -> Response<Vec<u8>> {
+        let target = self
+            .service_map
+            .read()
+            .ok()
+            .and_then(|g| g.get(&(plugin_id.to_owned(), service_id.to_owned())).cloned());
+        match target {
+            Some(target_url) => {
+                handlers::handle_proxy_service(
+                    &self.client,
+                    &target_url,
+                    proxy_path,
+                    ctx.query,
+                    ctx.method,
+                    ctx.body,
+                    ctx.headers,
+                )
+                .await
+            }
+            None => json_err(
+                StatusCode::NOT_FOUND,
+                &format!("service {service_id} not found for plugin {plugin_id}"),
+            ),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -206,10 +245,6 @@ impl Feature for PluginsFeature {
         vec![]
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "route dispatch with plugin proxy logic"
-    )]
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = resolve_plugin_route(ctx.method, ctx.path);
         if route == PluginRoute::NotFound {
@@ -220,15 +255,7 @@ impl Feature for PluginsFeature {
                 catalog::handle_catalog(&self.client, &self.catalog_source).await
             }
             PluginRoute::ListPlugins => handlers::handle_list_plugins(&self.manifests),
-            PluginRoute::InstallPlugin => {
-                handlers::handle_install_plugin(
-                    &self.client,
-                    self.plugins_path.as_deref(),
-                    &self.manifests,
-                    ctx.body,
-                )
-                .await
-            }
+            PluginRoute::InstallPlugin => self.install(ctx.body).await,
             PluginRoute::ConfigurePlugin(plugin_id) => handlers::handle_configure_plugin(
                 &plugin_id,
                 &self.service_map,
@@ -240,29 +267,8 @@ impl Feature for PluginsFeature {
                 None => json_err(StatusCode::NOT_FOUND, "plugins directory not configured"),
             },
             PluginRoute::ProxyService(plugin_id, service_id, proxy_path) => {
-                let target = self
-                    .service_map
-                    .read()
-                    .ok()
-                    .and_then(|g| g.get(&(plugin_id.clone(), service_id.clone())).cloned());
-                match target {
-                    Some(target_url) => {
-                        handlers::handle_proxy_service(
-                            &self.client,
-                            &target_url,
-                            &proxy_path,
-                            ctx.query,
-                            ctx.method,
-                            ctx.body,
-                            ctx.headers,
-                        )
-                        .await
-                    }
-                    None => json_err(
-                        StatusCode::NOT_FOUND,
-                        &format!("service {service_id} not found for plugin {plugin_id}"),
-                    ),
-                }
+                self.proxy_to_service(ctx, &plugin_id, &service_id, &proxy_path)
+                    .await
             }
             PluginRoute::NotFound => return None,
         })
