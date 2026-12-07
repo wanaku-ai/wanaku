@@ -83,6 +83,53 @@ impl InterceptFilter {
             );
         }
     }
+
+    /// The redacted interaction of one exchange.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "duration and epoch millis within u64 range"
+    )]
+    fn interaction(&self, state: &InterceptState, response_bytes: &[u8]) -> Interaction {
+        let status_code = state.status.load(Ordering::Relaxed);
+        let duration_ms = state.start.elapsed().as_millis() as u64;
+
+        let mut request_body = parse_body(&state.body);
+        let mut response_body = parse_body(response_bytes);
+
+        // Extract envelope metadata from the raw bodies before redaction. The
+        // completion id and model are routing metadata, not secrets, and are
+        // retained even when payload capture is disabled.
+        let (completion_id, model) = envelope_metadata(&request_body, &response_body);
+
+        self.redact_bodies(&mut request_body, &mut response_body);
+
+        Interaction {
+            epoch_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+            path: state.path.clone(),
+            conversation_id: Some(state.conversation_id.clone()),
+            completion_id,
+            model,
+            request_body,
+            response_body,
+            status_code,
+            duration_ms,
+        }
+    }
+
+    /// The conversation owner, when the principal may use the configured
+    /// conversation namespace.
+    fn conversation_owner(&self, ctx: &HttpFilterContext<'_>) -> Option<InteractionOwner> {
+        self.conversation_namespace
+            .as_deref()
+            .zip(ctx.extensions.get::<ExternalAuthorization>())
+            .filter(|(namespace, authorization)| authorization.permits(namespace))
+            .and_then(|(namespace, authorization)| {
+                InteractionOwner::new(namespace, authorization.principal())
+            })
+    }
 }
 
 fn parse_body(bytes: &[u8]) -> serde_json::Value {
@@ -138,6 +185,30 @@ fn inject_system_prompt(body_bytes: &[u8], conversation_id: &str) -> (Option<Byt
 
     let bytes = serde_json::to_vec(&parsed).ok().map(Bytes::from);
     (bytes, conversation_id.to_owned())
+}
+
+/// The completion id and the model of an exchange. The model of the
+/// response wins over the model of the request.
+fn envelope_metadata(
+    request_body: &serde_json::Value,
+    response_body: &serde_json::Value,
+) -> (Option<String>, Option<String>) {
+    let completion_id = response_body
+        .get("id")
+        .and_then(serde_json::Value::as_str)
+        .map(String::from);
+
+    let model = response_body
+        .get("model")
+        .and_then(serde_json::Value::as_str)
+        .map(String::from)
+        .or_else(|| {
+            request_body
+                .get("model")
+                .and_then(serde_json::Value::as_str)
+                .map(String::from)
+        });
+    (completion_id, model)
 }
 
 #[async_trait]
@@ -203,18 +274,12 @@ impl HttpFilter for InterceptFilter {
             "intercepted request"
         );
 
-        let owner = self
-            .conversation_namespace
-            .as_deref()
-            .zip(ctx.extensions.get::<ExternalAuthorization>())
-            .filter(|(namespace, authorization)| authorization.permits(namespace));
+        let owner = self.conversation_owner(ctx);
         ctx.insert_filter_state(InterceptState {
             path,
             body: body_bytes,
             conversation_id,
-            owner: owner.and_then(|(namespace, authorization)| {
-                InteractionOwner::new(namespace, authorization.principal())
-            }),
+            owner,
             start: Instant::now(),
             status: AtomicU16::new(0),
         });
@@ -235,14 +300,6 @@ impl HttpFilter for InterceptFilter {
         Ok(FilterAction::Continue)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "interaction recording with multiple field extractions"
-    )]
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "duration and epoch millis within u64 range"
-    )]
     fn on_response_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -257,54 +314,11 @@ impl HttpFilter for InterceptFilter {
             return Ok(FilterAction::Continue);
         };
 
-        let status_code = state.status.load(Ordering::Relaxed);
-        let duration_ms = state.start.elapsed().as_millis() as u64;
-
         let response_bytes = body
             .as_ref()
             .map(std::convert::AsRef::as_ref)
             .unwrap_or_default();
-
-        let mut request_body = parse_body(&state.body);
-        let mut response_body = parse_body(response_bytes);
-
-        // Extract envelope metadata from the raw bodies before redaction. The
-        // completion id and model are routing metadata, not secrets, and are
-        // retained even when payload capture is disabled.
-        let completion_id = response_body
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(String::from);
-
-        let model = response_body
-            .get("model")
-            .and_then(serde_json::Value::as_str)
-            .map(String::from)
-            .or_else(|| {
-                request_body
-                    .get("model")
-                    .and_then(serde_json::Value::as_str)
-                    .map(String::from)
-            });
-
-        self.redact_bodies(&mut request_body, &mut response_body);
-
-        let epoch_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-
-        let interaction = Interaction {
-            epoch_ms,
-            path: state.path.clone(),
-            conversation_id: Some(state.conversation_id.clone()),
-            completion_id,
-            model,
-            request_body,
-            response_body,
-            status_code,
-            duration_ms,
-        };
+        let interaction = self.interaction(state, response_bytes);
 
         tracing::debug!(
             path = %interaction.path,

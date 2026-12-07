@@ -13,10 +13,6 @@ const WELL_KNOWN_PREFIX: &str = "/.well-known/oauth-protected-resource/";
 const FORWARDING_VARY: &str = "x-forwarded-proto, x-forwarded-host";
 
 impl WellKnownFilter {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "route dispatch with multiple well-known endpoints"
-    )]
     async fn handle_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -39,22 +35,14 @@ impl WellKnownFilter {
             "/.well-known/openid-configuration" | "/.well-known/oauth-authorization-server" => Ok(
                 FilterAction::Reject(self.serve_discovery(&base, &issuer_config)),
             ),
-            "/authorize" => Ok(FilterAction::Reject(redirect_to(
-                &format!("{}/protocol/openid-connect/auth", issuer_config.issuer),
-                ctx.request.uri.query(),
-            ))),
             "/token" => {
                 let result = proxy_token_endpoint(&issuer_config, body).await;
                 Ok(FilterAction::Reject(result))
             }
-            "/register" => Ok(FilterAction::Reject(redirect_to(
-                &format!(
-                    "{}/clients-registrations/openid-connect",
-                    issuer_config.issuer
-                ),
-                ctx.request.uri.query(),
-            ))),
-            _ => Ok(FilterAction::Continue),
+            _ => Ok(
+                issuer_redirect(path, &issuer_config.issuer, ctx.request.uri.query())
+                    .map_or(FilterAction::Continue, FilterAction::Reject),
+            ),
         }
     }
 
@@ -163,11 +151,16 @@ fn resource_url(base: &str, suffix: &str) -> String {
     format!("{base}/{namespace}/mcp")
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "HTTP proxy with error handling"
-)]
+/// Redirect `/authorize` and `/register` to the issuer.
+fn issuer_redirect(path: &str, issuer: &str, query: Option<&str>) -> Option<Rejection> {
+    let target = match path {
+        "/authorize" => format!("{issuer}/protocol/openid-connect/auth"),
+        "/register" => format!("{issuer}/clients-registrations/openid-connect"),
+        _ => return None,
+    };
+    Some(redirect_to(&target, query))
+}
+
 async fn proxy_token_endpoint(config: &IssuerConfig, body: &Option<Bytes>) -> Rejection {
     let url = format!("{}/protocol/openid-connect/token", config.upstream_issuer);
 
@@ -180,10 +173,7 @@ async fn proxy_token_endpoint(config: &IssuerConfig, body: &Option<Bytes>) -> Re
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(error = %e, "failed to create HTTP client for token proxy");
-            return json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &serde_json::json!({"error": "token_proxy_error"}),
-            );
+            return token_proxy_error("token_proxy_error");
         }
     };
 
@@ -194,30 +184,33 @@ async fn proxy_token_endpoint(config: &IssuerConfig, body: &Option<Bytes>) -> Re
         .send()
         .await
     {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            match resp.bytes().await {
-                Ok(resp_body) => Rejection::status(status)
-                    .with_header("content-type", "application/json")
-                    .with_header("access-control-allow-origin", ENV.cors_origin.as_str())
-                    .with_body(resp_body),
-                Err(e) => {
-                    tracing::warn!(error = %e, "failed to read token response");
-                    json_response(
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        &serde_json::json!({"error": "token_proxy_read_error"}),
-                    )
-                }
-            }
-        }
+        Ok(resp) => relay_token_response(resp).await,
         Err(e) => {
             tracing::warn!(error = %e, url = %url, "token proxy request failed");
-            json_response(
-                StatusCode::SERVICE_UNAVAILABLE,
-                &serde_json::json!({"error": "token_proxy_unreachable"}),
-            )
+            token_proxy_error("token_proxy_unreachable")
         }
     }
+}
+
+async fn relay_token_response(resp: reqwest::Response) -> Rejection {
+    let status = resp.status().as_u16();
+    match resp.bytes().await {
+        Ok(resp_body) => Rejection::status(status)
+            .with_header("content-type", "application/json")
+            .with_header("access-control-allow-origin", ENV.cors_origin.as_str())
+            .with_body(resp_body),
+        Err(e) => {
+            tracing::warn!(error = %e, "failed to read token response");
+            token_proxy_error("token_proxy_read_error")
+        }
+    }
+}
+
+fn token_proxy_error(error: &str) -> Rejection {
+    json_response(
+        StatusCode::SERVICE_UNAVAILABLE,
+        &serde_json::json!({ "error": error }),
+    )
 }
 
 fn redirect_to(url: &str, query: Option<&str>) -> Rejection {
@@ -391,6 +384,27 @@ mod tests {
         Ok(())
     }
 
+    /// Accept one token request on the internal issuer path and answer `{}`.
+    async fn answer_token_request(listener: &tokio::net::TcpListener) -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept().await?;
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        while !request.ends_with(b"refresh_token=test") {
+            let count = stream.read(&mut buffer).await?;
+            if count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            request.extend_from_slice(&buffer[..count]);
+        }
+        assert!(
+            request.starts_with(b"POST /realms/wanaku/protocol/openid-connect/token HTTP/1.1\r\n")
+        );
+        stream
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+            .await?;
+        Ok(())
+    }
+
     #[tokio::test]
     async fn token_proxy_uses_internal_issuer() -> Result<(), Box<dyn std::error::Error>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -401,26 +415,7 @@ mod tests {
         let body = Some(Bytes::from_static(
             b"grant_type=refresh_token&refresh_token=test",
         ));
-        let upstream = async {
-            let (mut stream, _) = listener.accept().await?;
-            let mut request = Vec::new();
-            let mut buffer = [0; 1024];
-            while !request.ends_with(b"refresh_token=test") {
-                let count = stream.read(&mut buffer).await?;
-                if count == 0 {
-                    return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
-                }
-                request.extend_from_slice(&buffer[..count]);
-            }
-            assert!(
-                request
-                    .starts_with(b"POST /realms/wanaku/protocol/openid-connect/token HTTP/1.1\r\n")
-            );
-            stream
-                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
-                .await?;
-            Ok::<_, std::io::Error>(())
-        };
+        let upstream = answer_token_request(&listener);
         let (result, response) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(upstream, proxy_token_endpoint(&config, &body))
         })

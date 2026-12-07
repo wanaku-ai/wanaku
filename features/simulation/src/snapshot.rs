@@ -104,7 +104,7 @@ mod tests {
     use super::*;
 
     fn replace_inventory(registry: &RuntimeRegistry, generation: usize) {
-        use wanaku_infra::registry::{DiscoveredForward, ForwardCapabilities};
+        use wanaku_infra::registry::DiscoveredForward;
 
         let address = format!("https://generation-{generation}.example/mcp");
         let forward = serde_json::from_value(serde_json::json!({
@@ -112,6 +112,22 @@ mod tests {
         }))
         .unwrap();
         let request = registry.begin_forward_registration(forward, true).unwrap();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: generation_capabilities(generation, &address),
+                }),
+            )
+            .unwrap();
+    }
+
+    /// 32 tools, resources, and prompts that all point at the generation address.
+    fn generation_capabilities(
+        generation: usize,
+        address: &str,
+    ) -> wanaku_infra::registry::ForwardCapabilities {
         let names = (0..32).map(|index| format!("{generation}-{index}"));
         let tools = names.clone().map(|name| serde_json::json!({
             "name": name, "description": "", "uri": address, "type": "mcp-forward", "inputSchema": {},
@@ -127,26 +143,38 @@ mod tests {
         let prompts = names
             .map(|name| serde_json::json!({"name": name, "description": address}))
             .collect();
-        registry
-            .publish_forward_discovery(
-                request,
-                Ok(DiscoveredForward {
-                    server_info: None,
-                    capabilities: ForwardCapabilities {
-                        tools: serde_json::from_value(serde_json::Value::Array(tools)).unwrap(),
-                        resources: serde_json::from_value(serde_json::Value::Array(resources))
-                            .unwrap(),
-                        prompts: serde_json::from_value(serde_json::Value::Array(prompts)).unwrap(),
-                    },
-                }),
-            )
-            .unwrap();
+        wanaku_infra::registry::ForwardCapabilities {
+            tools: serde_json::from_value(serde_json::Value::Array(tools)).unwrap(),
+            resources: serde_json::from_value(serde_json::Value::Array(resources)).unwrap(),
+            prompts: serde_json::from_value(serde_json::Value::Array(prompts)).unwrap(),
+        }
+    }
+
+    /// Every captured capability points at the captured forward address.
+    fn assert_one_publication(registry: &RuntimeRegistry) {
+        use wanaku_types::registry::ForwardRegistry;
+
+        let forward = registry.get_forward("remote").unwrap();
+        let tools = registry.list_tools();
+        let resources = registry.list_resources();
+        let prompts = registry.list_prompts();
+        assert_eq!((tools.len(), resources.len(), prompts.len()), (32, 32, 32));
+        assert!(tools.iter().all(|tool| tool.uri == forward.address));
+        assert!(
+            resources
+                .iter()
+                .all(|resource| resource.location == forward.address)
+        );
+        assert!(
+            prompts
+                .iter()
+                .all(|prompt| prompt.description == forward.address)
+        );
     }
 
     #[test]
     fn capture_keeps_capabilities_and_forward_from_one_publication() {
         use std::sync::Barrier;
-        use wanaku_types::registry::ForwardRegistry;
 
         let deps = crate::tests::deps();
         replace_inventory(&deps.registry, 0);
@@ -163,22 +191,7 @@ mod tests {
                 let registry = capture(&deps, &SimulationLimits::default())
                     .unwrap()
                     .registry;
-                let forward = registry.get_forward("remote").unwrap();
-                let tools = registry.list_tools();
-                let resources = registry.list_resources();
-                let prompts = registry.list_prompts();
-                assert_eq!((tools.len(), resources.len(), prompts.len()), (32, 32, 32));
-                assert!(tools.iter().all(|tool| tool.uri == forward.address));
-                assert!(
-                    resources
-                        .iter()
-                        .all(|resource| resource.location == forward.address)
-                );
-                assert!(
-                    prompts
-                        .iter()
-                        .all(|prompt| prompt.description == forward.address)
-                );
+                assert_one_publication(&registry);
             }
         });
     }
