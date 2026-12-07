@@ -913,6 +913,33 @@ mod tests {
         }
     }
 
+    fn test_filter() -> EvaluatorFilter {
+        EvaluatorFilter {
+            max_body_bytes: 1024,
+        }
+    }
+
+    const fn continues(action: &FilterAction) -> bool {
+        matches!(action, FilterAction::Continue)
+    }
+
+    /// Installs an in-memory audit store in the context and returns it.
+    fn install_audit_store(ctx: &mut HttpFilterContext<'_>) -> InMemoryAuditStore {
+        let store = InMemoryAuditStore::new(10);
+        ctx.extensions
+            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
+        store
+    }
+
+    fn first_event(store: &InMemoryAuditStore) -> AuditEvent {
+        store
+            .query(&wanaku_types::audit::AuditQuery::default())
+            .events
+            .into_iter()
+            .next()
+            .expect("audit event")
+    }
+
     fn request() -> Request {
         Request {
             method: http::Method::POST,
@@ -982,8 +1009,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn filter_tools_resolves_duplicate_names_in_the_request_namespace() {
+    /// `shared` in curated and tenant-b, and `private` in tenant-b. Each description is
+    /// the namespace.
+    fn duplicate_name_registry() -> RuntimeRegistry {
         let registry = RuntimeRegistry::new();
         for (name, namespace) in [
             ("shared", "curated"),
@@ -998,6 +1026,20 @@ mod tests {
                 .unwrap(),
             );
         }
+        registry
+    }
+
+    fn rejection_json(action: FilterAction) -> serde_json::Value {
+        let body = match action {
+            FilterAction::Reject(rejection) => rejection.body,
+            _ => None,
+        };
+        serde_json::from_slice(&body.unwrap()).unwrap()
+    }
+
+    #[test]
+    fn filter_tools_resolves_duplicate_names_in_the_request_namespace() {
+        let registry = duplicate_name_registry();
         let request = request();
         let mut ctx = make_filter_context(&request);
         ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "curated");
@@ -1011,11 +1053,7 @@ mod tests {
             "assembly",
         )
         .unwrap();
-        let body = match result {
-            FilterAction::Reject(rejection) => rejection.body,
-            _ => None,
-        };
-        let body: serde_json::Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        let body = rejection_json(result);
         let names: Vec<&str> = body["result"]["tools"]
             .as_array()
             .unwrap()
@@ -1083,10 +1121,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "disabled bypass test includes traffic and audit assertions"
-    )]
     async fn disabled_bypasses_missing_state_and_records_no_evaluation() {
         let request = request();
         let mut ctx = make_filter_context(&request);
@@ -1095,32 +1129,14 @@ mod tests {
         governance.default.mode = EnforcementMode::Disabled;
         governance.default.disabled_reason = Some("maintenance".into());
         ctx.extensions.insert(governance);
-        let store = InMemoryAuditStore::new(10);
-        ctx.extensions
-            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-        assert!(matches!(
-            EvaluatorFilter {
-                max_body_bytes: 1024
-            }
-            .handle_body(&mut ctx, &mut None)
-            .await
-            .unwrap(),
-            FilterAction::Continue
-        ));
-        let events = store.query(&wanaku_types::audit::AuditQuery::default());
-        assert_eq!(events.events[0].reason_code, "evaluator_disabled");
-        assert_eq!(
-            events.events[0].attributes["evaluation_status"],
-            "not_evaluated"
-        );
-        assert_eq!(
-            events.events[0].attributes["disabled_reason"],
-            "maintenance"
-        );
-        assert_eq!(
-            events.events[0].attributes["would_be_action"],
-            serde_json::Value::Null
-        );
+        let store = install_audit_store(&mut ctx);
+        let result = test_filter().handle_body(&mut ctx, &mut None).await;
+        assert!(continues(&result.unwrap()));
+        let event = first_event(&store);
+        assert_eq!(event.reason_code, "evaluator_disabled");
+        assert_eq!(event.attributes["evaluation_status"], "not_evaluated");
+        assert_eq!(event.attributes["disabled_reason"], "maintenance");
+        assert_eq!(event.attributes["would_be_action"], serde_json::Value::Null);
     }
 
     #[tokio::test]
@@ -1144,11 +1160,43 @@ mod tests {
         }
     }
 
+    /// Audit mode records the action as suppressed and leaves the body and metadata unchanged.
+    fn assert_audit_suppresses(
+        request: &Request,
+        posture: &GovernancePosture,
+        action: ActionResult,
+    ) {
+        let mut ctx = make_filter_context(request);
+        let mut body = Some(Bytes::from_static(b"original"));
+        let original_metadata = ctx.filter_metadata.clone();
+        let suppressed = !matches!(action, ActionResult::Pass);
+        let outcome = Outcome::Evaluated {
+            action,
+            side_effects_suppressed: false,
+        };
+        let event = outcome_event(&ctx, body.as_ref(), &audit(posture), &outcome);
+        assert_eq!(event.decision, AuditDecision::Allow);
+        assert_eq!(
+            event.attributes["side_effects_suppressed"],
+            serde_json::json!(suppressed)
+        );
+        assert_eq!(event.attributes["evaluation_status"], "evaluated");
+        assert_eq!(event.attributes["schema_retries"], 0);
+        assert_eq!(
+            event.attributes["processor_outcome"],
+            event.attributes["would_be_action"],
+        );
+        assert_eq!(event.policy_revision.as_deref(), Some("42"));
+        assert!(!serde_json::to_string(&event).unwrap().contains("secret"));
+        assert!(matches!(
+            finish(&mut ctx, &mut body, &audit(posture), outcome).unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(body, Some(Bytes::from_static(b"original")));
+        assert_eq!(ctx.filter_metadata, original_metadata);
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete processor action matrix verifies traffic and audit outcomes"
-    )]
     fn audit_suppresses_all_processor_actions_and_retains_revision() {
         let request = request();
         let posture = GovernancePosture {
@@ -1165,42 +1213,18 @@ mod tests {
             ActionResult::SetMetadata("injected".into(), "secret".into()),
             ActionResult::SetMetadata(wanaku_types::NAMESPACE_METADATA_KEY.into(), "secret".into()),
         ] {
-            let mut ctx = make_filter_context(&request);
-            let mut body = Some(Bytes::from_static(b"original"));
-            let original_metadata = ctx.filter_metadata.clone();
-            let suppressed = !matches!(action, ActionResult::Pass);
-            let outcome = Outcome::Evaluated {
-                action,
-                side_effects_suppressed: false,
-            };
-            let event = outcome_event(&ctx, body.as_ref(), &audit(&posture), &outcome);
-            assert_eq!(event.decision, AuditDecision::Allow);
-            assert_eq!(
-                event.attributes["side_effects_suppressed"],
-                serde_json::json!(suppressed)
-            );
-            assert_eq!(event.attributes["evaluation_status"], "evaluated");
-            assert_eq!(event.attributes["schema_retries"], 0);
-            assert_eq!(
-                event.attributes["processor_outcome"],
-                event.attributes["would_be_action"],
-            );
-            assert_eq!(event.policy_revision.as_deref(), Some("42"));
-            assert!(!serde_json::to_string(&event).unwrap().contains("secret"));
-            assert!(matches!(
-                finish(&mut ctx, &mut body, &audit(&posture), outcome).unwrap(),
-                FilterAction::Continue
-            ));
-            assert_eq!(body, Some(Bytes::from_static(b"original")));
-            assert_eq!(ctx.filter_metadata, original_metadata);
+            assert_audit_suppresses(&request, &posture, action);
         }
     }
 
+    /// Finishes a request with an outcome and reports whether the request continues.
+    fn finish_continues(request: &Request, posture: &GovernancePosture, outcome: Outcome) -> bool {
+        let mut ctx = make_filter_context(request);
+        let result = finish(&mut ctx, &mut None, &audit(posture), outcome);
+        continues(&result.unwrap())
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete failure and enforcement mode matrix stays together"
-    )]
     fn operational_failures_and_invalid_configuration_obey_mode_matrix() {
         let request = request();
         for mode in [EnforcementMode::Enforce, EnforcementMode::Audit] {
@@ -1219,29 +1243,14 @@ mod tests {
                     EvaluatorFailure::ProcessorUnavailable,
                     EvaluatorFailure::Processor(EvaluatorExecutionError::Execution),
                 ] {
-                    let mut ctx = make_filter_context(&request);
-                    let result = finish(
-                        &mut ctx,
-                        &mut None,
-                        &audit(&posture),
-                        Outcome::Failure(reason),
-                    )
-                    .unwrap();
                     assert_eq!(
-                        matches!(result, FilterAction::Continue),
+                        finish_continues(&request, &posture, Outcome::Failure(reason)),
                         mode == EnforcementMode::Audit || failure == FailureBehavior::Allow
                     );
                 }
-                let mut ctx = make_filter_context(&request);
-                let result = finish(
-                    &mut ctx,
-                    &mut None,
-                    &audit(&posture),
-                    Outcome::Unavailable("configuration_invalid"),
-                )
-                .unwrap();
+                let invalid = Outcome::Unavailable("configuration_invalid");
                 assert_eq!(
-                    matches!(result, FilterAction::Continue),
+                    finish_continues(&request, &posture, invalid),
                     mode == EnforcementMode::Audit
                 );
             }
@@ -1250,76 +1259,118 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires actions/dist built with cargo-component"]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "end-to-end mode matrix includes remote server, WASM, and audit assertions"
-    )]
     async fn full_audit_calls_remote_and_processor_without_enforcing_block() {
+        let wasm = example_action("safety_review_action.wasm");
+        let request = request();
+        for mode in [EnforcementMode::Enforce, EnforcementMode::Audit] {
+            let server = single_post_server(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"{\"level\":\"red\",\"reason\":\"dangerous\"}"}}]}))).await;
+            let state = EvaluatorState::new();
+            state
+                .load_llm_connections(vec![llm_connection(&server.uri(), "secret")])
+                .unwrap();
+            state.load_evaluators(vec![serde_json::from_value(serde_json::json!({"name":"remote","trigger":{"method":"tools/call"},"engine":{"type":"llm","connection":"remote","operation":"classify","prompt":"test"},"processor":{"path":wasm}})).unwrap()]);
+            let mut governance = GovernanceConfig::default();
+            governance.default.mode = mode;
+            governance.default.audit_level = AuditLevel::Full;
+            let mut ctx = tools_call_context(&request, state, governance);
+            let metadata = ctx.filter_metadata.clone();
+            let original = Bytes::from_static(TOOLS_CALL_BODY);
+            let mut body = Some(original.clone());
+            let (result, event) = Box::pin(run_audited(&mut ctx, &mut body)).await;
+            assert_eq!(continues(&result), mode == EnforcementMode::Audit);
+            assert_eq!(body, Some(original));
+            assert_eq!(ctx.filter_metadata, metadata);
+            assert_eq!(event.reason_code, "evaluator_evaluated");
+            assert_eq!(event.attributes["would_be_action"], "block");
+            let effective = if mode == EnforcementMode::Audit {
+                "pass"
+            } else {
+                "block"
+            };
+            assert_eq!(event.attributes["effective_action"], effective);
+            server.verify().await;
+        }
+    }
+
+    const TOOLS_CALL_BODY: &[u8] =
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#;
+
+    /// The path of a sample action from `actions/dist`.
+    fn example_action(file: &str) -> std::path::PathBuf {
         let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../actions/dist/safety_review_action.wasm");
+            .join(format!("../../actions/dist/{file}"));
         assert!(
             wasm.is_file(),
             "missing example action {}: build the actions with cargo-component first",
             wasm.display()
         );
-        let request = request();
-        for mode in [EnforcementMode::Enforce, EnforcementMode::Audit] {
-            let server = wiremock::MockServer::start().await;
-            wiremock::Mock::given(wiremock::matchers::method("POST"))
-                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices":[{"message":{"content":"{\"level\":\"red\",\"reason\":\"dangerous\"}"}}]})))
-                .expect(1).mount(&server).await;
-            let state = EvaluatorState::new();
-            state
-                .load_llm_connections(vec![crate::config::LlmConnection {
-                    name: "remote".into(),
-                    url: server.uri(),
-                    model: "test".into(),
-                    api_key: "secret".into(),
-                }])
-                .unwrap();
-            state.load_evaluators(vec![serde_json::from_value(serde_json::json!({"name":"remote","trigger":{"method":"tools/call"},"engine":{"type":"llm","connection":"remote","operation":"classify","prompt":"test"},"processor":{"path":wasm}})).unwrap()]);
-            let mut ctx = make_filter_context(&request);
-            ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, "tools/call");
-            let mut governance = GovernanceConfig::default();
-            governance.default.mode = mode;
-            governance.default.audit_level = AuditLevel::Full;
-            ctx.extensions.insert(governance);
-            ctx.extensions.insert(state);
-            ctx.extensions.insert(RuntimeRegistry::new());
-            ctx.extensions.insert(InMemoryInteractionStore::new(10));
-            let store = InMemoryAuditStore::new(10);
-            ctx.extensions
-                .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-            let metadata = ctx.filter_metadata.clone();
-            let original = Bytes::from_static(
-                br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
-            );
-            let mut body = Some(original.clone());
-            let result = EvaluatorFilter {
-                max_body_bytes: 1024,
-            }
-            .handle_body(&mut ctx, &mut body)
-            .await
-            .unwrap();
-            assert_eq!(
-                matches!(result, FilterAction::Continue),
-                mode == EnforcementMode::Audit
-            );
-            assert_eq!(body, Some(original));
-            assert_eq!(ctx.filter_metadata, metadata);
-            let events = store.query(&wanaku_types::audit::AuditQuery::default());
-            assert_eq!(events.events[0].reason_code, "evaluator_evaluated");
-            assert_eq!(events.events[0].attributes["would_be_action"], "block");
-            assert_eq!(
-                events.events[0].attributes["effective_action"],
-                if mode == EnforcementMode::Audit {
-                    "pass"
-                } else {
-                    "block"
-                }
-            );
-            server.verify().await;
+        wasm
+    }
+
+    fn llm_connection(url: &str, api_key: &str) -> crate::config::LlmConnection {
+        crate::config::LlmConnection {
+            name: "remote".into(),
+            url: url.to_owned(),
+            model: "test".into(),
+            api_key: api_key.into(),
         }
+    }
+
+    /// A mock server that answers exactly one POST request with `response`.
+    async fn single_post_server(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(response)
+            .expect(1)
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A `tools/call` context with the state, the governance, an empty
+    /// registry, and an interaction store.
+    fn tools_call_context(
+        request: &Request,
+        state: EvaluatorState,
+        governance: GovernanceConfig,
+    ) -> HttpFilterContext<'_> {
+        let mut ctx = make_filter_context(request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.extensions.insert(governance);
+        ctx.extensions.insert(state);
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        ctx
+    }
+
+    /// Run the filter and return its action and the first audit event.
+    async fn run_audited(
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) -> (FilterAction, AuditEvent) {
+        let store = install_audit_store(ctx);
+        let result = test_filter().handle_body(ctx, body).await.unwrap();
+        (result, first_event(&store))
+    }
+
+    /// Governance that is disabled everywhere except in one enforced namespace.
+    fn enforced_only_in(namespace: &str) -> GovernanceConfig {
+        let mut governance = GovernanceConfig {
+            default: GovernancePosture {
+                mode: EnforcementMode::Disabled,
+                disabled_reason: Some("test".to_owned()),
+                ..GovernancePosture::default()
+            },
+            ..GovernanceConfig::default()
+        };
+        governance.namespaces.insert(
+            namespace.to_owned(),
+            wanaku_types::governance::GovernancePostureOverride {
+                mode: Some(EnforcementMode::Enforce),
+                ..Default::default()
+            },
+        );
+        governance
     }
 
     #[tokio::test]
@@ -1330,30 +1381,9 @@ mod tests {
             ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
             ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "kafka");
             ctx.set_metadata(VIRTUAL_NAMESPACE_METADATA_KEY, "integration");
-            let mut governance = GovernanceConfig {
-                default: GovernancePosture {
-                    mode: EnforcementMode::Disabled,
-                    disabled_reason: Some("test".to_owned()),
-                    ..GovernancePosture::default()
-                },
-                ..GovernanceConfig::default()
-            };
-            governance.namespaces.insert(
-                enforced.to_owned(),
-                wanaku_types::governance::GovernancePostureOverride {
-                    mode: Some(EnforcementMode::Enforce),
-                    ..Default::default()
-                },
-            );
-            ctx.extensions.insert(governance);
-            let store = InMemoryAuditStore::new(10);
-            ctx.extensions
-                .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-            let action = EvaluatorFilter {
-                max_body_bytes: 1024,
-            }
-            .handle_body(&mut ctx, &mut None)
-            .await?;
+            ctx.extensions.insert(enforced_only_in(enforced));
+            let store = install_audit_store(&mut ctx);
+            let action = test_filter().handle_body(&mut ctx, &mut None).await?;
             assert!(matches!(action, FilterAction::Reject(_)));
             let events = store.query(&Default::default()).events;
             assert_eq!(events.len(), 2);
@@ -1472,20 +1502,12 @@ mod tests {
             default: posture,
             ..GovernanceConfig::default()
         });
-        let store = InMemoryAuditStore::new(10);
-        ctx.extensions
-            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-        let result = EvaluatorFilter {
-            max_body_bytes: 1024,
-        }
-        .handle_body(&mut ctx, &mut None)
-        .await
-        .unwrap();
-        let event = store
-            .query(&wanaku_types::audit::AuditQuery::default())
-            .events
-            .remove(0);
-        (result, event)
+        let store = install_audit_store(&mut ctx);
+        let result = test_filter()
+            .handle_body(&mut ctx, &mut None)
+            .await
+            .unwrap();
+        (result, first_event(&store))
     }
 
     async fn authorize_test_principal(ctx: &mut HttpFilterContext<'_>) {
@@ -1572,10 +1594,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "agreement test runs live and simulated execution for every posture"
-    )]
     async fn live_and_simulation_agree_on_shared_fixture_allowance() {
         use crate::outcome::fixtures::{cases, postures};
         let directory = tempfile::tempdir().unwrap();
@@ -1590,11 +1608,28 @@ mod tests {
                     "engine": {"type": "passthrough"}, "processor": {"path": processor}
                 }))
                 .unwrap();
-            let prepared =
-                crate::simulation::prepare(&EvaluatorState::new(), vec![definition.clone()])
-                    .unwrap();
-            let arguments = HashMap::new();
-            let simulated = prepared.evaluate(
+            let simulated = simulate(&definition);
+            assert_eq!(
+                simulated.side_effects_suppressed(),
+                case.outcome.side_effects_suppressed(),
+                "{}",
+                case.name
+            );
+            for posture in postures() {
+                Box::pin(assert_live_agrees(&case, &simulated, &definition, &posture)).await;
+            }
+            executed += 1;
+        }
+        assert_eq!(executed, 7);
+    }
+
+    /// Simulate one `tools/call` with external engines suppressed.
+    fn simulate(definition: &crate::config::EvaluatorDef) -> Outcome {
+        let prepared =
+            crate::simulation::prepare(&EvaluatorState::new(), vec![definition.clone()]).unwrap();
+        let arguments = HashMap::new();
+        prepared
+            .evaluate(
                 &crate::simulation::SimulationInput {
                     method: wanaku_types::TOOLS_CALL,
                     namespace: "default",
@@ -1602,35 +1637,34 @@ mod tests {
                     arguments: &arguments,
                 },
                 &RuntimeRegistry::new(),
-            );
-            assert_eq!(
-                simulated.outcome.side_effects_suppressed(),
-                case.outcome.side_effects_suppressed(),
-                "{}",
-                case.name
-            );
-            for posture in postures() {
-                let context = format!("{} {posture:?}", case.name);
-                let expected = case.outcome.effective_allowance(&posture);
-                assert_eq!(
-                    simulated.outcome.proposed_allowance(&posture),
-                    (case.proposed)(&posture),
-                    "{context}"
-                );
-                assert_eq!(
-                    simulated.outcome.effective_allowance(&posture),
-                    expected,
-                    "{context}"
-                );
-                assert_eq!(
-                    Box::pin(live_allowed(&definition, &posture)).await,
-                    expected == Allowance::Allow,
-                    "{context}"
-                );
-            }
-            executed += 1;
-        }
-        assert_eq!(executed, 7);
+            )
+            .outcome
+    }
+
+    /// The simulated and the live allowance match the fixture for one posture.
+    async fn assert_live_agrees(
+        case: &crate::outcome::fixtures::Case,
+        simulated: &Outcome,
+        definition: &crate::config::EvaluatorDef,
+        posture: &GovernancePosture,
+    ) {
+        let context = format!("{} {posture:?}", case.name);
+        let expected = case.outcome.effective_allowance(posture);
+        assert_eq!(
+            simulated.proposed_allowance(posture),
+            (case.proposed)(posture),
+            "{context}"
+        );
+        assert_eq!(
+            simulated.effective_allowance(posture),
+            expected,
+            "{context}"
+        );
+        assert_eq!(
+            Box::pin(live_allowed(definition, posture)).await,
+            expected == Allowance::Allow,
+            "{context}"
+        );
     }
 
     #[tokio::test]
@@ -1693,14 +1727,7 @@ mod tests {
             (EnforcementMode::Enforce, Some("different-evaluator"), false),
             (EnforcementMode::Enforce, Some("loop"), true),
         ] {
-            let registry = RuntimeRegistry::new();
-            registry.register_tool(
-                serde_json::from_value(serde_json::json!({
-                    "name": "tool", "description": "test", "uri": "test://tool",
-                    "type": "mcp-forward", "input_schema": {}, "namespace": "default"
-                }))
-                .unwrap(),
-            );
+            let registry = default_tool_registry();
             let posture = GovernancePosture {
                 mode,
                 audit_level: AuditLevel::Full,
@@ -1720,11 +1747,19 @@ mod tests {
         }
     }
 
+    fn default_tool_registry() -> RuntimeRegistry {
+        let registry = RuntimeRegistry::new();
+        registry.register_tool(
+            serde_json::from_value(serde_json::json!({
+                "name": "tool", "description": "test", "uri": "test://tool",
+                "type": "mcp-forward", "input_schema": {}, "namespace": "default"
+            }))
+            .unwrap(),
+        );
+        registry
+    }
+
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "both remote engine fixtures verify no upstream requests and skipped audit outcomes"
-    )]
     async fn basic_audit_skips_both_remote_engines_before_dependencies() {
         let server = wiremock::MockServer::start().await;
         let request = request();
@@ -1733,79 +1768,37 @@ mod tests {
             serde_json::json!({"type":"typesafe-system-one","connection":"remote","noul":{"id":"test","instructions":"test"}}),
             serde_json::json!({"type":"opa","connection":"remote","decision_path":"wanaku/allow"}),
         ] {
-            let state = EvaluatorState::new();
-            state
-                .load_llm_connections(vec![crate::config::LlmConnection {
-                    name: "remote".into(),
-                    url: server.uri(),
-                    model: "test".into(),
-                    api_key: "secret".into(),
-                }])
-                .unwrap();
-            state
-                .load_system_one_connections(vec![crate::config::SystemOneConnection {
-                    name: "remote".into(),
-                    url: server.uri(),
-                    model: "test".into(),
-                    api_key: "secret".into(),
-                }])
-                .unwrap();
-            state
-                .load_opa_connections(&[opa_connection(&server.uri())])
-                .unwrap();
-            state.load_evaluators(vec![serde_json::from_value(serde_json::json!({"name":"remote","trigger":{"method":"tools/call"},"engine":engine,"processor":{"path":"missing.wasm"}})).unwrap()]);
             let mut ctx = make_filter_context(&request);
             ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, "tools/call");
             let mut governance = GovernanceConfig::default();
             governance.default.mode = EnforcementMode::Audit;
             ctx.extensions.insert(governance);
-            ctx.extensions.insert(state);
-            let store = InMemoryAuditStore::new(10);
             ctx.extensions
-                .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-            assert!(matches!(
-                EvaluatorFilter {
-                    max_body_bytes: 1024
-                }
-                .handle_body(&mut ctx, &mut None)
-                .await
-                .unwrap(),
-                FilterAction::Continue
-            ));
-            let events = store.query(&wanaku_types::audit::AuditQuery::default());
-            assert_eq!(
-                events.events[0].reason_code,
-                "evaluator_external_evaluation_disabled"
-            );
-            assert_eq!(
-                events.events[0].attributes["would_be_action"],
-                serde_json::Value::Null
-            );
+                .insert(remote_engine_state(&server.uri(), &engine));
+            let store = install_audit_store(&mut ctx);
+            let result = test_filter().handle_body(&mut ctx, &mut None).await;
+            assert!(continues(&result.unwrap()));
+            let event = first_event(&store);
+            assert_eq!(event.reason_code, "evaluator_external_evaluation_disabled");
+            assert_eq!(event.attributes["would_be_action"], serde_json::Value::Null);
         }
         assert!(server.received_requests().await.unwrap().is_empty());
     }
 
-    fn remote_engine_state(engine: &serde_json::Value) -> EvaluatorState {
+    fn remote_engine_state(url: &str, engine: &serde_json::Value) -> EvaluatorState {
         let state = EvaluatorState::new();
         state
-            .load_llm_connections(vec![crate::config::LlmConnection {
-                name: "remote".into(),
-                url: "http://127.0.0.1:1".into(),
-                model: "test".into(),
-                api_key: "secret".into(),
-            }])
+            .load_llm_connections(vec![llm_connection(url, "secret")])
             .unwrap();
         state
             .load_system_one_connections(vec![crate::config::SystemOneConnection {
                 name: "remote".into(),
-                url: "http://127.0.0.1:1".into(),
+                url: url.to_owned(),
                 model: "test".into(),
                 api_key: "secret".into(),
             }])
             .unwrap();
-        state
-            .load_opa_connections(&[opa_connection("http://127.0.0.1:1")])
-            .unwrap();
+        state.load_opa_connections(&[opa_connection(url)]).unwrap();
         state.load_evaluators(vec![serde_json::from_value(serde_json::json!({"name":"remote","trigger":{"method":"tools/call"},"engine":engine,"processor":{"path":"missing.wasm"}})).unwrap()]);
         state
     }
@@ -1841,7 +1834,8 @@ mod tests {
         governance.default.mode = mode;
         governance.default.audit_level = audit_level;
         ctx.extensions.insert(governance);
-        ctx.extensions.insert(remote_engine_state(engine));
+        ctx.extensions
+            .insert(remote_engine_state("http://127.0.0.1:1", engine));
         let store = InMemoryAuditStore::new(10);
         ctx.extensions
             .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
@@ -1902,22 +1896,40 @@ mod tests {
 
     /// Run one `tools/call` through an OPA evaluator and the sample
     /// `opa_allow_action.wasm` processor.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "OPA mock, evaluator state, and filter context set up one end-to-end request"
-    )]
     async fn opa_result(
         response: wiremock::ResponseTemplate,
         posture: GovernancePosture,
     ) -> (FilterAction, AuditEvent) {
+        let wasm = example_action("opa_allow_action.wasm");
+        let server = opa_server(response).await;
+        let state = EvaluatorState::new();
+        state
+            .load_opa_connections(&[opa_connection(&server.uri())])
+            .unwrap();
+        state.load_evaluators(vec![serde_json::from_value(serde_json::json!({
+            "name": "tool-policy-gate",
+            "trigger": {"method": "tools/call", "namespace": "finance"},
+            "engine": {"type": "opa", "connection": "remote", "decision_path": "wanaku/tool_call/allow"},
+            "processor": {"path": wasm},
+        }))
+        .unwrap()]);
+        let request = request();
+        let governance = GovernanceConfig {
+            default: posture,
+            ..GovernanceConfig::default()
+        };
+        let mut ctx = tools_call_context(&request, state, governance);
+        ctx.set_metadata(wanaku_filters::MCP_NAME_KEY, "transfer");
+        ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "finance");
+        let mut body = Some(Bytes::from_static(OPA_REQUEST));
+        let outcome = Box::pin(run_audited(&mut ctx, &mut body)).await;
+        server.verify().await;
+        outcome
+    }
+
+    /// An OPA server that expects one decision request with the documented input.
+    async fn opa_server(response: wiremock::ResponseTemplate) -> wiremock::MockServer {
         use wiremock::matchers::{body_json, header, method, path};
-        let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../actions/dist/opa_allow_action.wasm");
-        assert!(
-            wasm.is_file(),
-            "missing example action {}: build the actions with cargo-component first",
-            wasm.display()
-        );
         let server = wiremock::MockServer::start().await;
         // The input carries typed arguments and only the documented fields.
         wiremock::Mock::given(method("POST"))
@@ -1934,45 +1946,7 @@ mod tests {
             .expect(1)
             .mount(&server)
             .await;
-        let state = EvaluatorState::new();
-        state
-            .load_opa_connections(&[opa_connection(&server.uri())])
-            .unwrap();
-        state.load_evaluators(vec![serde_json::from_value(serde_json::json!({
-            "name": "tool-policy-gate",
-            "trigger": {"method": "tools/call", "namespace": "finance"},
-            "engine": {"type": "opa", "connection": "remote", "decision_path": "wanaku/tool_call/allow"},
-            "processor": {"path": wasm},
-        }))
-        .unwrap()]);
-        let request = request();
-        let mut ctx = make_filter_context(&request);
-        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
-        ctx.set_metadata(wanaku_filters::MCP_NAME_KEY, "transfer");
-        ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "finance");
-        ctx.extensions.insert(GovernanceConfig {
-            default: posture,
-            ..GovernanceConfig::default()
-        });
-        ctx.extensions.insert(state);
-        ctx.extensions.insert(RuntimeRegistry::new());
-        ctx.extensions.insert(InMemoryInteractionStore::new(10));
-        let store = InMemoryAuditStore::new(10);
-        ctx.extensions
-            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-        let mut body = Some(Bytes::from_static(OPA_REQUEST));
-        let result = EvaluatorFilter {
-            max_body_bytes: 1024,
-        }
-        .handle_body(&mut ctx, &mut body)
-        .await
-        .unwrap();
-        server.verify().await;
-        let event = store
-            .query(&wanaku_types::audit::AuditQuery::default())
-            .events
-            .remove(0);
-        (result, event)
+        server
     }
 
     fn opa_response(result: &serde_json::Value) -> wiremock::ResponseTemplate {
@@ -1981,10 +1955,6 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires actions/dist built with cargo-component"]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "decision matrix verifies traffic and audit outcomes together"
-    )]
     async fn opa_decisions_reach_processor_without_llm_connection() {
         for (response, allowed) in [
             (opa_response(&serde_json::json!(true)), true),
@@ -2000,36 +1970,50 @@ mod tests {
         ] {
             let (result, event) =
                 Box::pin(opa_result(response, GovernancePosture::default())).await;
-            assert_eq!(matches!(result, FilterAction::Continue), allowed);
-            // An explicit policy denial is an evaluated decision, not a failure.
-            assert_eq!(event.reason_code, "evaluator_evaluated");
-            assert_eq!(event.attributes["failure"], false);
-            assert_eq!(event.attributes["engine"], "opa");
-            assert_eq!(event.attributes["decision_path"], "wanaku/tool_call/allow");
-            assert_eq!(
-                event.decision,
-                if allowed {
-                    AuditDecision::Allow
-                } else {
-                    AuditDecision::Block
-                }
-            );
-            assert!(
-                !serde_json::to_string(&event)
-                    .unwrap()
-                    .contains("opa-secret")
-            );
+            assert_eq!(continues(&result), allowed);
+            assert_opa_decision_event(&event, allowed);
         }
+    }
+
+    /// An explicit policy denial is an evaluated decision, not a failure.
+    fn assert_opa_decision_event(event: &AuditEvent, allowed: bool) {
+        assert_eq!(event.reason_code, "evaluator_evaluated");
+        assert_eq!(event.attributes["failure"], false);
+        assert_eq!(event.attributes["engine"], "opa");
+        assert_eq!(event.attributes["decision_path"], "wanaku/tool_call/allow");
+        let decision = if allowed {
+            AuditDecision::Allow
+        } else {
+            AuditDecision::Block
+        };
+        assert_eq!(event.decision, decision);
+        assert!(!serde_json::to_string(event).unwrap().contains("opa-secret"));
     }
 
     #[tokio::test]
     #[ignore = "requires actions/dist built with cargo-component"]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "failure category and failure policy matrix stays together"
-    )]
     async fn opa_failures_follow_failure_policy() {
-        for (response, reason) in [
+        for (response, reason) in opa_failure_cases() {
+            for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
+                let posture = GovernancePosture {
+                    on_failure: failure,
+                    ..GovernancePosture::default()
+                };
+                let (result, event) = Box::pin(opa_result(response.clone(), posture)).await;
+                assert_eq!(
+                    continues(&result),
+                    failure == FailureBehavior::Allow,
+                    "{reason}"
+                );
+                assert_eq!(event.reason_code, reason);
+                assert_eq!(event.attributes["failure"], true);
+            }
+        }
+    }
+
+    /// OPA responses that fail, with the audit reason of each.
+    fn opa_failure_cases() -> [(wiremock::ResponseTemplate, &'static str); 6] {
+        [
             (
                 wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({})),
                 "evaluator_decision_undefined",
@@ -2054,88 +2038,58 @@ mod tests {
                 opa_response(&serde_json::json!(true)).set_delay(std::time::Duration::from_secs(3)),
                 "evaluator_remote_timeout",
             ),
-        ] {
-            for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
-                let posture = GovernancePosture {
-                    on_failure: failure,
-                    ..GovernancePosture::default()
-                };
-                let (result, event) = Box::pin(opa_result(response.clone(), posture)).await;
-                assert_eq!(
-                    matches!(result, FilterAction::Continue),
-                    failure == FailureBehavior::Allow,
-                    "{reason}"
-                );
-                assert_eq!(event.reason_code, reason);
-                assert_eq!(event.attributes["failure"], true);
-            }
-        }
+        ]
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete LLM evaluator, filter context, and audit setup"
-    )]
     async fn llm_failure_result(
         response: wiremock::ResponseTemplate,
         posture: GovernancePosture,
     ) -> (FilterAction, AuditEvent) {
         // The processor never runs when the LLM call fails.
         let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
-        let server = wiremock::MockServer::start().await;
-        wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .respond_with(response)
-            .expect(1)
-            .mount(&server)
-            .await;
+        let server = single_post_server(response).await;
         let state = EvaluatorState::new();
         state
-            .load_llm_connections(vec![crate::config::LlmConnection {
-                name: "remote".into(),
-                url: server.uri(),
-                model: "test".into(),
-                api_key: "llm-secret-key".into(),
-            }])
+            .load_llm_connections(vec![llm_connection(&server.uri(), "llm-secret-key")])
             .unwrap();
         state.load_evaluators(vec![serde_json::from_value(serde_json::json!({"name":"remote","trigger":{"method":"tools/call"},"engine":{"type":"llm","connection":"remote","operation":"classify","prompt":"test"},"processor":{"path":wasm}})).unwrap()]);
         let request = request();
-        let mut ctx = make_filter_context(&request);
-        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, "tools/call");
-        ctx.extensions.insert(GovernanceConfig {
+        let governance = GovernanceConfig {
             default: posture,
             ..GovernanceConfig::default()
-        });
-        ctx.extensions.insert(state);
-        ctx.extensions.insert(RuntimeRegistry::new());
-        ctx.extensions.insert(InMemoryInteractionStore::new(10));
-        let store = InMemoryAuditStore::new(10);
-        ctx.extensions
-            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
-        let mut body = Some(Bytes::from_static(
-            br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{}}}"#,
-        ));
-        let result = EvaluatorFilter {
-            max_body_bytes: 1024,
-        }
-        .handle_body(&mut ctx, &mut body)
-        .await
-        .unwrap();
+        };
+        let mut ctx = tools_call_context(&request, state, governance);
+        let mut body = Some(Bytes::from_static(TOOLS_CALL_BODY));
+        let outcome = Box::pin(run_audited(&mut ctx, &mut body)).await;
         server.verify().await;
-        let event = store
-            .query(&wanaku_types::audit::AuditQuery::default())
-            .events
-            .remove(0);
-        (result, event)
+        outcome
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "failure category and failure policy matrix stays together"
-    )]
     async fn llm_failures_follow_failure_policy_without_exposing_secrets() {
         let upstream = "upstream-private-diagnostic";
-        for (response, reason) in [
+        for (response, reason) in llm_failure_cases(upstream) {
+            for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
+                let posture = GovernancePosture {
+                    on_failure: failure,
+                    ..GovernancePosture::default()
+                };
+                let (result, event) = Box::pin(llm_failure_result(response.clone(), posture)).await;
+                assert_eq!(
+                    continues(&result),
+                    failure == FailureBehavior::Allow,
+                    "{reason}"
+                );
+                assert_eq!(event.reason_code, reason);
+                assert_eq!(event.attributes["failure"], true);
+                assert_hides_llm_details(&result, &event, upstream);
+            }
+        }
+    }
+
+    /// LLM responses that fail, each with the upstream text and its audit reason.
+    fn llm_failure_cases(upstream: &str) -> [(wiremock::ResponseTemplate, &'static str); 4] {
+        [
             (
                 wiremock::ResponseTemplate::new(401).set_body_string(upstream),
                 "evaluator_remote_auth_failed",
@@ -2153,29 +2107,18 @@ mod tests {
                     .set_body_json(serde_json::json!({"detail": upstream})),
                 "evaluator_llm_failed",
             ),
-        ] {
-            for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
-                let posture = GovernancePosture {
-                    on_failure: failure,
-                    ..GovernancePosture::default()
-                };
-                let (result, event) = Box::pin(llm_failure_result(response.clone(), posture)).await;
-                assert_eq!(
-                    matches!(result, FilterAction::Continue),
-                    failure == FailureBehavior::Allow,
-                    "{reason}"
-                );
-                assert_eq!(event.reason_code, reason);
-                assert_eq!(event.attributes["failure"], true);
-                let serialized = serde_json::to_string(&event).unwrap();
-                assert!(!serialized.contains("llm-secret-key"));
-                assert!(!serialized.contains(upstream));
-                if let FilterAction::Reject(rejection) = result {
-                    let text = format!("{rejection:?}");
-                    assert!(!text.contains("llm-secret-key"));
-                    assert!(!text.contains(upstream));
-                }
-            }
+        ]
+    }
+
+    /// Neither the audit event nor the rejection shows the key or the upstream text.
+    fn assert_hides_llm_details(result: &FilterAction, event: &AuditEvent, upstream: &str) {
+        let serialized = serde_json::to_string(event).unwrap();
+        assert!(!serialized.contains("llm-secret-key"));
+        assert!(!serialized.contains(upstream));
+        if let FilterAction::Reject(rejection) = result {
+            let text = format!("{rejection:?}");
+            assert!(!text.contains("llm-secret-key"));
+            assert!(!text.contains(upstream));
         }
     }
 
