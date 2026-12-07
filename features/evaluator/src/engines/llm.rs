@@ -486,12 +486,9 @@ mod tests {
         assert_eq!(result, Err(LlmError::Status(500)));
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one metrics scenario covers every result category"
-    )]
-    async fn run_llm_operation_records_success_failure_and_empty_metrics() {
+    /// One server for each result category, and a closed port. The servers
+    /// must stay alive while the URLs are used.
+    async fn result_category_urls() -> (Vec<MockServer>, Vec<String>) {
         let responses = [
             ResponseTemplate::new(StatusCode::OK).set_body_json(chat_response("allow")),
             ResponseTemplate::new(StatusCode::OK).set_body_json(chat_response(" ")),
@@ -511,6 +508,12 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         urls.push(format!("http://{}", listener.local_addr().unwrap()));
         drop(listener);
+        (servers, urls)
+    }
+
+    #[tokio::test]
+    async fn run_llm_operation_records_success_failure_and_empty_metrics() {
+        let (_servers, urls) = result_category_urls().await;
         let args = HashMap::new();
         let mcp = McpContext::new(TOOLS_CALL, None, &args, &[], &[]);
         let def = llm_def();

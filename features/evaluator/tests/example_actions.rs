@@ -221,15 +221,7 @@ fn evaluate_with_schema_passed_to_host() {
     let compiled = CompiledEvaluator::from_file("safety-review", &path)
         .expect("failed to compile safety-review WASM");
 
-    let schema_val = serde_json::json!({
-        "type": "object",
-        "properties": {
-            "level": { "type": "string" },
-            "reason": { "type": "string" }
-        },
-        "required": ["level", "reason"]
-    });
-    let compiled_schema = CompiledSchema::compile(&schema_val).map(Arc::new);
+    let compiled_schema = safety_review_schema();
 
     let ctx = eval_context("tools/call", r#"{"level": "red", "reason": "test"}"#);
     let result = compiled
@@ -255,11 +247,21 @@ fn evaluate_with_schema_passed_to_host() {
     );
 }
 
-#[test]
-#[ignore = "requires actions/dist built with cargo-component"]
-fn assembly_action_skips_tools_from_other_namespaces() {
-    let path = action_path("assembly_filter_action.wasm");
-    let processor = CompiledEvaluator::from_file("assembly", &path).unwrap();
+/// The result schema of the safety-review action.
+fn safety_review_schema() -> Option<Arc<CompiledSchema>> {
+    let schema_val = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "level": { "type": "string" },
+            "reason": { "type": "string" }
+        },
+        "required": ["level", "reason"]
+    });
+    CompiledSchema::compile(&schema_val).map(Arc::new)
+}
+
+/// A shared tool in `curated` and a private tool in `tenant-b`.
+fn assembly_registry() -> RuntimeRegistry {
     let registry = RuntimeRegistry::new();
     for (name, namespace) in [("shared", "curated"), ("private", "tenant-b")] {
         registry.register_tool(
@@ -270,6 +272,15 @@ fn assembly_action_skips_tools_from_other_namespaces() {
             .unwrap(),
         );
     }
+    registry
+}
+
+#[test]
+#[ignore = "requires actions/dist built with cargo-component"]
+fn assembly_action_skips_tools_from_other_namespaces() {
+    let path = action_path("assembly_filter_action.wasm");
+    let processor = CompiledEvaluator::from_file("assembly", &path).unwrap();
+    let registry = assembly_registry();
     let mut ctx = eval_context("tools/list", r#"["shared", "private"]"#);
     ctx.namespace = "curated".to_owned();
     let result = processor
