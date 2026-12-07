@@ -3,11 +3,12 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
-use wanaku_infra::registry::RuntimeRegistry;
-use wanaku_types::credentials::CredentialPurpose;
-use wanaku_types::credentials::binding::UseScope;
+use wanaku_infra::mcp_client::McpClientError;
+use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
+use wanaku_types::registry::PromptEntry;
 use wanaku_types::wasm::HostErrorKind;
 
+use crate::credentials::{ForwardTarget, open_forward_exchange, start_forward_call};
 use crate::routing_audit::RoutingAudit;
 
 crate::body_filter_boilerplate!(PromptGetFilter, "wanaku_prompt_get");
@@ -29,256 +30,250 @@ fn parse_body(body: &Option<Bytes>, json_rpc_id: serde_json::Value) -> ParsedBod
     }
 }
 
+/// Parse the `prompts/get` body and read the prompt name. Returns the response
+/// that ends the call when the name is missing.
+fn parse_request(
+    ctx: &HttpFilterContext<'_>,
+    body: &Option<Bytes>,
+    namespace: &str,
+) -> Result<(ParsedBody, String), FilterAction> {
+    let json_rpc_id =
+        crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+    let mut parsed = parse_body(body, json_rpc_id);
+    parsed.virtual_owner = ctx
+        .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
+        .map(|_| namespace.to_owned());
+
+    match parsed.name.clone() {
+        Some(prompt_name) => Ok((parsed, prompt_name)),
+        None => {
+            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "missing_target");
+            Err(crate::response::json_rpc_error(
+                &parsed.id,
+                crate::response::JSONRPC_INVALID_PARAMS,
+                "missing name in prompts/get",
+            ))
+        }
+    }
+}
+
+/// Find the prompt in the registry, recording a terminal audit when the lookup fails.
+fn lookup_prompt(
+    ctx: &HttpFilterContext<'_>,
+    namespace: &str,
+    prompt_name: &str,
+    id: &serde_json::Value,
+) -> Result<(PromptEntry, Option<ForwardInvocation>), FilterAction> {
+    let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
+        tracing::error!("RuntimeRegistry not found in request extensions");
+        RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "registry_unavailable");
+        return Err(crate::response::json_rpc_error(
+            id,
+            crate::response::JSONRPC_INTERNAL_ERROR,
+            "internal error: registry unavailable",
+        ));
+    };
+
+    registry
+        .resolve_prompt(namespace, prompt_name)
+        .ok_or_else(|| {
+            warn!(prompt = %prompt_name, "prompt not found in registry");
+            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "target_not_found");
+            crate::response::json_rpc_host_error(
+                id,
+                crate::response::JSONRPC_INVALID_PARAMS,
+                HostErrorKind::NotFound,
+                &format!("prompt not found: {prompt_name}"),
+            )
+        })
+}
+
+/// Render the messages of a local prompt, with each `{argument}` placeholder
+/// replaced by the argument value.
+fn render_messages(
+    prompt: &PromptEntry,
+    arguments: &serde_json::Map<String, serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    prompt
+        .messages
+        .iter()
+        .map(|m| {
+            let mut text = match &m.content {
+                serde_json::Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+
+            for (key, value) in arguments {
+                let placeholder = format!("{{{key}}}");
+                let replacement = match value {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                text = text.replace(&placeholder, &replacement);
+            }
+
+            serde_json::json!({
+                "role": m.role,
+                "content": {
+                    "type": "text",
+                    "text": text,
+                }
+            })
+        })
+        .collect()
+}
+
+/// The governed item of a forwarded `prompts/get`.
+fn forward_target<'a>(
+    prompt: &'a PromptEntry,
+    prompt_name: &'a str,
+    namespace: &'a str,
+) -> ForwardTarget<'a> {
+    ForwardTarget {
+        operation: crate::PROMPTS_GET,
+        kind: "prompt",
+        audit_name: prompt_name,
+        item: prompt_name,
+        namespace,
+        forward_id: prompt.forward_id.as_deref(),
+    }
+}
+
+/// Build the response of a local prompt.
+fn local_prompt(
+    ctx: &HttpFilterContext<'_>,
+    prompt_name: &str,
+    prompt: &PromptEntry,
+    parsed: &ParsedBody,
+) -> FilterAction {
+    let audit = RoutingAudit::start(
+        ctx,
+        crate::PROMPTS_GET,
+        Some(prompt_name),
+        None,
+        "local_prompt",
+    );
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": parsed.id,
+        "result": {
+            "description": prompt.description,
+            "messages": render_messages(prompt, &parsed.arguments),
+        }
+    });
+
+    let response_body = Bytes::from(response.to_string());
+    RoutingAudit::finish(audit, None, false);
+    FilterAction::Reject(crate::response::json_response(response_body))
+}
+
 impl PromptGetFilter {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "MCP protocol handler with JSON-RPC response construction"
-    )]
     async fn handle_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        let Some(method) = ctx.get_metadata(crate::MCP_METHOD_KEY) else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if method != crate::PROMPTS_GET {
+        if ctx.get_metadata(crate::MCP_METHOD_KEY) != Some(crate::PROMPTS_GET) {
             return Ok(FilterAction::Continue);
         }
 
         let namespace = ctx
             .get_metadata(crate::namespace::NAMESPACE_METADATA_KEY)
             .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
-
-        let json_rpc_id =
-            crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
-        let mut parsed = parse_body(body, json_rpc_id);
-        parsed.virtual_owner = ctx
-            .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
-            .map(|_| namespace.to_owned());
-
-        let Some(prompt_name) = parsed.name.as_deref() else {
-            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "missing_target");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                "missing name in prompts/get",
-            ));
+        let (parsed, prompt_name) = match parse_request(ctx, body, namespace) {
+            Ok(request) => request,
+            Err(action) => return Ok(action),
         };
 
         trace!(prompt = %prompt_name, namespace = %namespace, "handling MCP prompts/get request");
 
-        let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
-            tracing::error!("RuntimeRegistry not found in request extensions");
-            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "registry_unavailable");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INTERNAL_ERROR,
-                "internal error: registry unavailable",
-            ));
+        let (prompt, invocation) = match lookup_prompt(ctx, namespace, &prompt_name, &parsed.id) {
+            Ok(prompt) => prompt,
+            Err(action) => return Ok(action),
         };
 
-        let Some((prompt, invocation)) = registry.resolve_prompt(namespace, prompt_name) else {
-            warn!(prompt = %prompt_name, "prompt not found in registry");
-            RoutingAudit::record_terminal(ctx, crate::PROMPTS_GET, "target_not_found");
-            return Ok(crate::response::json_rpc_host_error(
-                &parsed.id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                HostErrorKind::NotFound,
-                &format!("prompt not found: {prompt_name}"),
-            ));
+        let response = if prompt.messages.is_empty() && prompt.forward_id.is_some() {
+            let target = forward_target(&prompt, &prompt_name, namespace);
+            Box::pin(self.forward_get(ctx, &target, invocation.as_ref(), &parsed)).await?
+        } else {
+            local_prompt(ctx, &prompt_name, &prompt, &parsed)
         };
-
-        if prompt.messages.is_empty() && prompt.forward_id.is_some() {
-            let audit = RoutingAudit::start(
-                ctx,
-                crate::PROMPTS_GET,
-                Some(prompt_name),
-                prompt.forward_id.as_deref(),
-                "mcp_forward",
-            );
-            let invocation = match crate::credentials::require_available_forward(
-                invocation.as_ref(),
-                "prompt",
-                prompt_name,
-                &parsed.id,
-            ) {
-                Ok(invocation) => invocation,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(audit, action, "forward_unavailable"));
-                }
-            };
-            let forward = &invocation.forward;
-            let address = forward.address.clone();
-            let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
-                Ok(invoker) => invoker,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(audit, action, "invoker_unavailable"));
-                }
-            };
-
-            let forward_headers = HashMap::new();
-            let request = crate::credentials::ForwardCredentialRequest {
-                forward,
-                admission: Some(&invocation.admission),
-                address: &address,
-                purpose: CredentialPurpose::Invocation,
-                scope: UseScope {
-                    namespace: Some(namespace),
-                    governed_item: Some(prompt_name),
-                    operation: Some(crate::PROMPTS_GET),
-                    identity: None,
-                },
-                json_rpc_id: &parsed.id,
-            };
-            let exchange = match crate::credentials::prepare_forward_exchange(
-                ctx,
-                invocation,
-                &request,
-                forward_headers,
-                invoker,
-            )
-            .await
-            {
-                Ok(exchange) => exchange,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(
-                        audit,
-                        action,
-                        "forward_preflight_failed",
-                    ));
-                }
-            };
-
-            let response = self
-                .handle_forwarded_get((&address, audit), prompt_name, &parsed, exchange)
-                .await?;
-            return Ok(crate::integrity::inspect_response(
-                ctx,
-                wanaku_types::integrity::ContentKind::PromptContents,
-                response,
-            )
-            .await);
-        }
-
-        let audit = RoutingAudit::start(
-            ctx,
-            crate::PROMPTS_GET,
-            Some(prompt_name),
-            None,
-            "local_prompt",
-        );
-        let messages: Vec<serde_json::Value> = prompt
-            .messages
-            .iter()
-            .map(|m| {
-                let mut text = match &m.content {
-                    serde_json::Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                };
-
-                for (key, value) in &parsed.arguments {
-                    let placeholder = format!("{{{key}}}");
-                    let replacement = match value {
-                        serde_json::Value::String(s) => s.clone(),
-                        other => other.to_string(),
-                    };
-                    text = text.replace(&placeholder, &replacement);
-                }
-
-                serde_json::json!({
-                    "role": m.role,
-                    "content": {
-                        "type": "text",
-                        "text": text,
-                    }
-                })
-            })
-            .collect();
-
-        let response = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": parsed.id,
-            "result": {
-                "description": prompt.description,
-                "messages": messages,
-            }
-        });
-
-        let response_body = Bytes::from(response.to_string());
-        RoutingAudit::finish(audit, None, false);
-        let action = FilterAction::Reject(crate::response::json_response(response_body));
         Ok(crate::integrity::inspect_response(
             ctx,
             wanaku_types::integrity::ContentKind::PromptContents,
-            action,
+            response,
         )
         .await)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "MCP forwarding handler with error paths"
-    )]
-    async fn handle_forwarded_get(
+    /// Open the upstream exchange of a forwarded prompt and get it.
+    async fn forward_get(
         &self,
-        (forward_address, audit): (&str, Option<RoutingAudit>),
-        prompt_name: &str,
+        ctx: &HttpFilterContext<'_>,
+        target: &ForwardTarget<'_>,
+        invocation: Option<&ForwardInvocation>,
         parsed: &ParsedBody,
-        exchange: crate::credentials::ForwardExchange,
     ) -> Result<FilterAction, FilterError> {
-        let crate::credentials::ForwardExchange {
-            invoker,
-            headers: forward_headers,
-            redactor,
-        } = exchange;
-        trace!(prompt = %prompt_name, forward = %forward_address, "forwarding prompts/get to remote MCP server");
-
-        let arguments = if parsed.arguments.is_empty() {
-            None
-        } else {
-            Some(parsed.arguments.clone())
+        let call = match start_forward_call(ctx, target, invocation, &parsed.id) {
+            Ok(call) => call,
+            Err(action) => return Ok(action),
         };
+        let address = call.invocation.forward.address.clone();
+        let exchange = open_forward_exchange(ctx, target, call, &parsed.id, HashMap::new()).await;
+        let (exchange, audit) = match exchange {
+            Ok(exchange) => exchange,
+            Err(action) => return Ok(action),
+        };
+        let prompt_name = target.item;
+        trace!(prompt = %prompt_name, forward = %address, "forwarding prompts/get to remote MCP server");
 
-        let result = invoker
-            .get_prompt(forward_address, prompt_name, arguments, forward_headers)
+        let arguments = (!parsed.arguments.is_empty()).then(|| parsed.arguments.clone());
+        let result = exchange
+            .invoker
+            .get_prompt(&address, prompt_name, arguments, exchange.headers)
             .await;
-        RoutingAudit::finish(
-            audit,
-            result
-                .as_ref()
-                .err()
-                .map(wanaku_infra::mcp_client::McpClientError::host_kind),
-            false,
-        );
-        match result {
-            Ok(result) => {
-                let mut response = build_get_response(&parsed.id, &result, &redactor);
-                if let Some(namespace) = &parsed.virtual_owner {
-                    crate::namespace::qualify_resource_result(
-                        &mut response["result"],
-                        namespace,
-                        crate::PROMPTS_GET,
-                    );
-                }
-                let response_body = Bytes::from(response.to_string());
-                Ok(FilterAction::Reject(crate::response::json_response(
-                    response_body,
-                )))
+        let error_kind = result.as_ref().err().map(McpClientError::host_kind);
+        RoutingAudit::finish(audit, error_kind, false);
+        Ok(forwarded_response(
+            prompt_name,
+            parsed,
+            result,
+            &exchange.redactor,
+        ))
+    }
+}
+
+/// Build the response for a forwarded prompt get result.
+fn forwarded_response(
+    prompt_name: &str,
+    parsed: &ParsedBody,
+    result: Result<serde_json::Value, McpClientError>,
+    redactor: &crate::credentials::CredentialRedactor,
+) -> FilterAction {
+    match result {
+        Ok(result) => {
+            let mut response = build_get_response(&parsed.id, &result, redactor);
+            if let Some(namespace) = &parsed.virtual_owner {
+                crate::namespace::qualify_resource_result(
+                    &mut response["result"],
+                    namespace,
+                    crate::PROMPTS_GET,
+                );
             }
-            Err(e) => {
-                // Redact any injected secret the upstream may have echoed into its
-                // error text before it reaches the logs or the agent.
-                let message = redactor.redact(&e.to_string());
-                warn!(prompt = %prompt_name, "MCP forward prompt get failed");
-                Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    e.host_kind(),
-                    &format!("forwarded prompt get failed: {message}"),
-                ))
-            }
+            let response_body = Bytes::from(response.to_string());
+            FilterAction::Reject(crate::response::json_response(response_body))
+        }
+        Err(e) => {
+            // Redact any injected secret the upstream may have echoed into its
+            // error text before it reaches the logs or the agent.
+            let message = redactor.redact(&e.to_string());
+            warn!(prompt = %prompt_name, "MCP forward prompt get failed");
+            crate::response::json_rpc_host_error(
+                &parsed.id,
+                crate::response::JSONRPC_INTERNAL_ERROR,
+                e.host_kind(),
+                &format!("forwarded prompt get failed: {message}"),
+            )
         }
     }
 }
@@ -489,6 +484,21 @@ mod filter_tests {
         assert_eq!(response["result"]["messages"], json!([]));
     }
 
+    /// Build an integrity filter that redacts the rendered greeting.
+    fn greeting_integrity_filter() -> Box<dyn praxis_filter::HttpFilter> {
+        let config = serde_yaml::from_str(
+            r"
+rules:
+  - id: rendered_greeting
+    kind: prompt_contents
+    check: {type: secret_pattern, pattern: 'hello ada'}
+    action: redact
+",
+        )
+        .unwrap();
+        crate::integrity::IntegrityFilter::from_config(&config).unwrap()
+    }
+
     #[tokio::test]
     async fn integrity_redacts_rendered_local_prompt() {
         let registry = registry(None, None);
@@ -502,17 +512,7 @@ mod filter_tests {
         let invoker = RecordingInvoker::succeeding(Value::Null);
         let req = request(&[]);
         let mut ctx = filter_context(&req, crate::PROMPTS_GET, &registry, &invoker);
-        let config = serde_yaml::from_str(
-            r"
-rules:
-  - id: rendered_greeting
-    kind: prompt_contents
-    check: {type: secret_pattern, pattern: 'hello ada'}
-    action: redact
-",
-        )
-        .unwrap();
-        let integrity = crate::integrity::IntegrityFilter::from_config(&config).unwrap();
+        let integrity = greeting_integrity_filter();
         let mut body = Some(bytes::Bytes::from_static(BODY.as_bytes()));
         assert!(matches!(
             integrity
