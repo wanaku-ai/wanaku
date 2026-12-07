@@ -160,6 +160,7 @@ pub(crate) async fn prepare_forward_exchange(
         ));
     }
     Ok(ForwardExchange {
+        trace_meta: wanaku_infra::trace::RequestTrace::forward_meta(ctx),
         invoker,
         headers,
         redactor,
@@ -174,6 +175,7 @@ pub(crate) async fn prepare_forward_exchange(
 /// under the argument-count threshold and mirrors the `HttpContext`/`McpContext`
 /// context-struct pattern.
 pub struct ForwardExchange {
+    pub trace_meta: serde_json::Map<String, serde_json::Value>,
     /// The MCP invocation adapter taken from the request extensions.
     pub invoker: Arc<dyn McpInvoker>,
     /// Headers to send on the forwarded call (may include brokered credentials).

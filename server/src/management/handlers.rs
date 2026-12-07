@@ -2505,6 +2505,7 @@ mod tests {
             tool_name: "echo",
             arguments: json!({}),
             headers: Default::default(),
+            trace_meta: Default::default(),
             admission: &admission,
         });
         let delete = async {

@@ -154,8 +154,9 @@ pub mod testing {
             &self,
             address: &str,
             resource_uri: &str,
-            headers: HashMap<HeaderName, HeaderValue>,
+            request: wanaku_infra::mcp_client::ForwardRequest,
         ) -> Result<Value, McpClientError> {
+            let headers = request.headers;
             let result = self.record(Invocation {
                 operation: crate::RESOURCES_READ,
                 address: address.to_owned(),
@@ -171,8 +172,9 @@ pub mod testing {
             address: &str,
             prompt_name: &str,
             arguments: Option<serde_json::Map<String, Value>>,
-            headers: HashMap<HeaderName, HeaderValue>,
+            request: wanaku_infra::mcp_client::ForwardRequest,
         ) -> Result<Value, McpClientError> {
+            let headers = request.headers;
             self.record(Invocation {
                 operation: crate::PROMPTS_GET,
                 address: address.to_owned(),

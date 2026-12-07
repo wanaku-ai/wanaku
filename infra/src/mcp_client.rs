@@ -239,6 +239,18 @@ pub struct ToolInvocation<'a> {
     pub arguments: Value,
     pub headers: HashMap<HeaderName, HeaderValue>,
     pub admission: &'a ForwardAdmission,
+    pub trace_meta: serde_json::Map<String, Value>,
+}
+
+/// Transport data for a forwarded resource or prompt request.
+#[derive(Default)]
+pub struct ForwardRequest {
+    pub headers: HashMap<HeaderName, HeaderValue>,
+    pub trace_meta: serde_json::Map<String, Value>,
+}
+
+fn trace_meta(values: serde_json::Map<String, Value>) -> Option<rmcp::model::RequestMetaObject> {
+    (!values.is_empty()).then(|| rmcp::model::RequestMetaObject(rmcp::model::MetaObject(values)))
 }
 
 /// The invocation contract for forwarded MCP operations.
@@ -261,7 +273,7 @@ pub trait McpInvoker: Send + Sync {
         &self,
         address: &str,
         resource_uri: &str,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ForwardRequest,
     ) -> Result<Value, McpClientError>;
 
     /// Get `prompt_name` from the MCP server at `address`.
@@ -270,7 +282,7 @@ pub trait McpInvoker: Send + Sync {
         address: &str,
         prompt_name: &str,
         arguments: Option<serde_json::Map<String, Value>>,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ForwardRequest,
     ) -> Result<Value, McpClientError>;
 }
 
@@ -291,9 +303,9 @@ impl McpInvoker for RmcpInvoker {
         &self,
         address: &str,
         resource_uri: &str,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ForwardRequest,
     ) -> Result<Value, McpClientError> {
-        Box::pin(read_resource(address, resource_uri, headers)).await
+        Box::pin(read_resource(address, resource_uri, request)).await
     }
 
     async fn get_prompt(
@@ -301,9 +313,9 @@ impl McpInvoker for RmcpInvoker {
         address: &str,
         prompt_name: &str,
         arguments: Option<serde_json::Map<String, Value>>,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: ForwardRequest,
     ) -> Result<Value, McpClientError> {
-        Box::pin(get_prompt(address, prompt_name, arguments, headers)).await
+        Box::pin(get_prompt(address, prompt_name, arguments, request)).await
     }
 }
 
@@ -478,7 +490,9 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
         arguments,
         headers,
         admission,
+        trace_meta: values,
     } = request;
+    let meta = trace_meta(values);
     admission.admit()?;
     let url = address.to_owned();
     let transport = tool_transport(&url, headers, admission)?;
@@ -488,7 +502,8 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
         .map_err(|e| connect_error(&url, &e))?;
 
-    let params = tool_params(tool_name, &arguments);
+    let mut params = tool_params(tool_name, &arguments);
+    params.meta = meta;
     let result = tokio::time::timeout(TIMEOUT, Box::pin(client.peer().call_tool(params)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
@@ -566,17 +581,19 @@ pub async fn list_resources(url: &str) -> Result<Vec<Value>, McpClientError> {
 pub async fn read_resource(
     url: &str,
     resource_uri: &str,
-    forward_headers: HashMap<HeaderName, HeaderValue>,
+    request: ForwardRequest,
 ) -> Result<Value, McpClientError> {
     let url = url.to_owned();
-    let transport = build_transport_with_headers(&url, forward_headers);
+    let meta = trace_meta(request.trace_meta);
+    let transport = build_transport_with_headers(&url, request.headers);
 
     let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
         .map_err(|e| connect_error(&url, &e))?;
 
-    let params = ReadResourceRequestParams::new(resource_uri.to_owned());
+    let mut params = ReadResourceRequestParams::new(resource_uri.to_owned());
+    params.meta = meta;
 
     let result = tokio::time::timeout(TIMEOUT, Box::pin(client.read_resource(params)))
         .await
@@ -637,10 +654,11 @@ pub async fn get_prompt(
     url: &str,
     prompt_name: &str,
     arguments: Option<serde_json::Map<String, Value>>,
-    forward_headers: HashMap<HeaderName, HeaderValue>,
+    request: ForwardRequest,
 ) -> Result<Value, McpClientError> {
     let url = url.to_owned();
-    let transport = build_transport_with_headers(&url, forward_headers);
+    let meta = trace_meta(request.trace_meta);
+    let transport = build_transport_with_headers(&url, request.headers);
 
     let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
@@ -648,6 +666,7 @@ pub async fn get_prompt(
         .map_err(|e| connect_error(&url, &e))?;
 
     let mut params = GetPromptRequestParams::new(prompt_name.to_owned());
+    params.meta = meta;
     if let Some(args) = arguments {
         params.arguments = Some(args);
     }
@@ -1157,6 +1176,7 @@ mod tests {
                 tool_name: "echo",
                 arguments: json!({}),
                 headers: Default::default(),
+                trace_meta: Default::default(),
                 admission,
             })
             .await
@@ -1293,12 +1313,44 @@ mod tests {
                     tool_name: "route_support",
                     arguments: json!({"message": "billing"}),
                     headers: Default::default(),
+                    trace_meta: Default::default(),
                     admission: &Default::default(),
                 })
                 .await
                 .expect("call tool");
             assert_eq!(response.result, result);
             assert_eq!(response.is_error, is_error);
+        }
+    }
+
+    #[tokio::test]
+    async fn serializes_sep_414_context_in_request_meta() {
+        let server = tool_server(json!({"content": []})).await;
+        let meta = json!({
+            "traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+            "tracestate": "vendor=opaque",
+            "baggage": "key=value",
+        });
+        let url = server.uri();
+        RmcpInvoker
+            .call_tool(super::ToolInvocation {
+                address: &url,
+                tool_name: "route_support",
+                arguments: json!({"message": "billing"}),
+                headers: Default::default(),
+                trace_meta: meta.as_object().expect("meta map").clone(),
+                admission: &Default::default(),
+            })
+            .await
+            .expect("tool call");
+        let requests = server.received_requests().await.expect("recorded requests");
+        let tool_call = requests
+            .iter()
+            .filter_map(|request| request.body_json::<Value>().ok())
+            .find(|body| body["method"] == "tools/call")
+            .expect("tool call");
+        for key in ["traceparent", "tracestate", "baggage"] {
+            assert_eq!(tool_call["params"]["_meta"][key], meta[key]);
         }
     }
 
@@ -1310,6 +1362,7 @@ mod tests {
             tool_name: "route_support",
             arguments: json!({"message": "billing"}),
             headers: Default::default(),
+            trace_meta: Default::default(),
             admission: &Default::default(),
         })
         .await
@@ -1329,6 +1382,7 @@ mod tests {
             tool_name: "route_support",
             arguments: json!({"message": "billing"}),
             headers: Default::default(),
+            trace_meta: Default::default(),
             admission: &Default::default(),
         })
         .await

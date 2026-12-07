@@ -3,6 +3,7 @@
 pub mod app;
 pub mod config_keys;
 mod connector_config;
+mod conversation_trace;
 pub mod http_response;
 pub mod management;
 pub mod openapi;
@@ -268,6 +269,10 @@ fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
 
 /// Protocol parsing, identity, namespace, integrity, and initialization filters.
 fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
+    praxis_filter::register_filters!(
+        @register registry,
+        http "wanaku_conversation_trace" => wanaku_filters::trace::ConversationTraceFilter::from_config
+    );
     praxis_filter::register_filters!(
         @register registry,
         http "mcp" => praxis_ai_filters::McpFilter::from_config

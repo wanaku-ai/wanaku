@@ -1184,6 +1184,142 @@
         }
       }
     },
+    "/api/v1/conversations": {
+      "get": {
+        "tags": [
+          "Conversation traces"
+        ],
+        "operationId": "list_conversations",
+        "parameters": [
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "conversation_prefix",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "since_unix_us",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Retained conversations",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_ConversationPage"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}": {
+      "get": {
+        "tags": [
+          "Conversation traces"
+        ],
+        "operationId": "get_conversation_timeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Conversation timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_Timeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No retained spans",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/evaluators": {
       "get": {
         "tags": [
@@ -3292,6 +3428,94 @@
         }
       }
     },
+    "/api/v1/traces": {
+      "delete": {
+        "tags": [
+          "Conversation traces"
+        ],
+        "operationId": "clear_traces",
+        "responses": {
+          "200": {
+            "description": "Trace store cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_bool"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/traces/{id}": {
+      "get": {
+        "tags": [
+          "Conversation traces"
+        ],
+        "operationId": "get_trace_timeline",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Trace timeline",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_Timeline"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid query",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No retained spans",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/healthz": {
       "get": {
         "tags": [
@@ -3875,6 +4099,25 @@
         },
         "additionalProperties": false
       },
+      "CategoryTime": {
+        "type": "object",
+        "required": [
+          "inclusive_us",
+          "exclusive_us"
+        ],
+        "properties": {
+          "exclusive_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "inclusive_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
       "ConfigurePluginRequest": {
         "type": "object",
         "required": [
@@ -3889,6 +4132,51 @@
             "propertyNames": {
               "type": "string"
             }
+          }
+        }
+      },
+      "ConversationPage": {
+        "type": "object",
+        "required": [
+          "conversations",
+          "total",
+          "retention"
+        ],
+        "properties": {
+          "conversations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConversationSummary"
+            }
+          },
+          "retention": {
+            "$ref": "#/components/schemas/Retention"
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "ConversationSummary": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "trace_count",
+          "last_start_unix_us"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": "string"
+          },
+          "last_start_unix_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "trace_count": {
+            "type": "integer",
+            "minimum": 0
           }
         }
       },
@@ -5602,6 +5890,29 @@
           }
         }
       },
+      "Retention": {
+        "type": "object",
+        "required": [
+          "evicted_traces",
+          "dropped_spans",
+          "incomplete"
+        ],
+        "properties": {
+          "dropped_spans": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "evicted_traces": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "incomplete": {
+            "type": "boolean"
+          }
+        }
+      },
       "RevisionMetadata": {
         "type": "object",
         "required": [
@@ -6245,6 +6556,142 @@
         },
         "additionalProperties": false
       },
+      "SpanAttributes": {
+        "type": "object",
+        "description": "Fixed allowlist of attributes. No arbitrary strings or payloads.",
+        "required": [
+          "remote_parent_supplied"
+        ],
+        "properties": {
+          "component": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "http_status": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "remote_parent_supplied": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SpanCategory": {
+        "type": "string",
+        "enum": [
+          "inference_request",
+          "mcp_request",
+          "action_policy",
+          "evaluator",
+          "evaluator_llm",
+          "schema_validation",
+          "schema_retry",
+          "wasm_action",
+          "tool_resolution",
+          "forwarded_tool"
+        ]
+      },
+      "SpanLink": {
+        "type": "object",
+        "required": [
+          "trace_id",
+          "span_id"
+        ],
+        "properties": {
+          "span_id": {
+            "type": "string"
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SpanRecord": {
+        "type": "object",
+        "required": [
+          "conversation_id",
+          "trace_id",
+          "request_id",
+          "span_id",
+          "links",
+          "name",
+          "category",
+          "start_unix_us",
+          "inclusive_us",
+          "exclusive_us",
+          "status",
+          "attributes"
+        ],
+        "properties": {
+          "attributes": {
+            "$ref": "#/components/schemas/SpanAttributes"
+          },
+          "category": {
+            "$ref": "#/components/schemas/SpanCategory"
+          },
+          "conversation_id": {
+            "type": "string"
+          },
+          "exclusive_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "inclusive_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "links": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpanLink"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "parent_span_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "request_id": {
+            "type": "string"
+          },
+          "span_id": {
+            "type": "string"
+          },
+          "start_unix_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "$ref": "#/components/schemas/SpanStatus"
+          },
+          "trace_id": {
+            "type": "string"
+          }
+        }
+      },
+      "SpanStatus": {
+        "type": "string",
+        "enum": [
+          "ok",
+          "rejected",
+          "error",
+          "timeout",
+          "incomplete"
+        ]
+      },
       "StageDecision": {
         "type": "object",
         "required": [
@@ -6326,6 +6773,87 @@
           "prompt",
           "agent"
         ]
+      },
+      "Timeline": {
+        "type": "object",
+        "required": [
+          "spans",
+          "total",
+          "observed_us",
+          "unobserved_us",
+          "requests",
+          "incomplete_requests",
+          "requests_with_remote_parent",
+          "requests_with_retained_parent",
+          "correlation_incomplete",
+          "category_totals",
+          "retention"
+        ],
+        "properties": {
+          "category_totals": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/CategoryTime"
+            },
+            "propertyNames": {
+              "type": "string",
+              "enum": [
+                "inference_request",
+                "mcp_request",
+                "action_policy",
+                "evaluator",
+                "evaluator_llm",
+                "schema_validation",
+                "schema_retry",
+                "wasm_action",
+                "tool_resolution",
+                "forwarded_tool"
+              ]
+            }
+          },
+          "correlation_incomplete": {
+            "type": "boolean"
+          },
+          "incomplete_requests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "observed_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "requests": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "requests_with_remote_parent": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "requests_with_retained_parent": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "retention": {
+            "$ref": "#/components/schemas/Retention"
+          },
+          "spans": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SpanRecord"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "unobserved_us": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
       },
       "ToolDefinitionMetadata": {
         "type": "object",
@@ -6859,6 +7387,40 @@
           }
         }
       },
+      "WanakuResponse_ConversationPage": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "conversations",
+              "total",
+              "retention"
+            ],
+            "properties": {
+              "conversations": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/ConversationSummary"
+                }
+              },
+              "retention": {
+                "$ref": "#/components/schemas/Retention"
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "WanakuResponse_CredentialBinding": {
         "type": "object",
         "properties": {
@@ -7366,6 +7928,98 @@
           }
         }
       },
+      "WanakuResponse_Timeline": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "spans",
+              "total",
+              "observed_us",
+              "unobserved_us",
+              "requests",
+              "incomplete_requests",
+              "requests_with_remote_parent",
+              "requests_with_retained_parent",
+              "correlation_incomplete",
+              "category_totals",
+              "retention"
+            ],
+            "properties": {
+              "category_totals": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/CategoryTime"
+                },
+                "propertyNames": {
+                  "type": "string",
+                  "enum": [
+                    "inference_request",
+                    "mcp_request",
+                    "action_policy",
+                    "evaluator",
+                    "evaluator_llm",
+                    "schema_validation",
+                    "schema_retry",
+                    "wasm_action",
+                    "tool_resolution",
+                    "forwarded_tool"
+                  ]
+                }
+              },
+              "correlation_incomplete": {
+                "type": "boolean"
+              },
+              "incomplete_requests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "observed_us": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              },
+              "requests": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "requests_with_remote_parent": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "requests_with_retained_parent": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "retention": {
+                "$ref": "#/components/schemas/Retention"
+              },
+              "spans": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SpanRecord"
+                }
+              },
+              "total": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "unobserved_us": {
+                "type": "integer",
+                "format": "int64",
+                "minimum": 0
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
       "WanakuResponse_ValidationReport": {
         "type": "object",
         "properties": {
@@ -7738,6 +8392,20 @@
             "items": {
               "type": "string"
             }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_bool": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "boolean"
           },
           "error": {
             "type": [

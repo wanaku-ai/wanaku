@@ -1,6 +1,8 @@
 use wanaku_infra::llm::LlmError;
 use wanaku_infra::metrics::MetricsStore;
+use wanaku_infra::trace::Span;
 use wanaku_types::mcp::McpContext;
+use wanaku_types::trace::{SpanCategory, SpanStatus};
 
 use crate::config::{EvaluationEngine, EvaluatorDef, LlmDef};
 use crate::schema::CompiledSchema;
@@ -22,6 +24,13 @@ pub enum EvaluationError {
 }
 
 impl EvaluationError {
+    pub const fn trace_status(self) -> SpanStatus {
+        match self {
+            Self::RemoteTimeout => SpanStatus::Timeout,
+            _ => SpanStatus::Error,
+        }
+    }
+
     pub const fn reason_code(self) -> &'static str {
         match self {
             Self::MissingConnection => "evaluator_connection_unavailable",
@@ -54,6 +63,7 @@ pub struct EvaluationContext<'a, 'm> {
     pub schema_retry: Option<&'a std::sync::atomic::AtomicBool>,
     pub compiled_schema: Option<&'a CompiledSchema>,
     pub metrics: Option<&'a MetricsStore>,
+    pub trace: Option<&'a Span>,
 }
 
 /// Execute the selected engine and return the normalized processor input.
@@ -145,11 +155,15 @@ async fn execute_llm(
         connection: &connection,
     };
     // Only successful output reaches schema validation and its retry.
+    let attempt = context
+        .trace
+        .map(|span| span.child(SpanCategory::EvaluatorLlm));
     let result =
         crate::engines::llm::run_llm_operation(evaluator_name, llm, context.mcp, context.metrics)
             .await
-            .map_err(llm_failure)?;
-    validate_and_retry(evaluator_name, llm, context, &result).await
+            .map_err(llm_failure);
+    finish_attempt(attempt, &result);
+    validate_and_retry(evaluator_name, llm, context, &result?).await
 }
 
 /// Map an LLM client failure to a safe evaluator failure category.
@@ -175,7 +189,7 @@ async fn validate_and_retry(
     let Some(schema) = context.compiled_schema else {
         return Ok(result.to_owned());
     };
-    let validation = schema.validate(result);
+    let validation = validate(schema, result, context.trace);
     if let Some(store) = context.metrics {
         store.record_schema_validation(evaluator_name, validation.is_ok());
     }
@@ -201,6 +215,13 @@ async fn retry_invalid_result(
     if let Some(retried) = context.schema_retry {
         retried.store(true, std::sync::atomic::Ordering::Relaxed);
     }
+
+    let correction = context
+        .trace
+        .map(|span| span.child(SpanCategory::SchemaRetry));
+    let attempt = correction
+        .as_ref()
+        .map(|span| span.child(SpanCategory::EvaluatorLlm));
     let retry = crate::engines::llm::retry_with_schema_correction(
         llm,
         context.mcp,
@@ -208,17 +229,38 @@ async fn retry_invalid_result(
         raw_schema,
         validation_error,
     )
-    .await;
-    let validated = retry.map_err(llm_failure).and_then(|retried| {
-        schema
-            .validate(&retried)
+    .await
+    .map_err(llm_failure);
+    finish_attempt(attempt, &retry);
+    let validated = retry.and_then(|retried| {
+        validate(schema, &retried, correction.as_ref())
             .map(|()| retried)
             .map_err(|_| EvaluationError::Schema)
     });
+    finish_attempt(correction, &validated);
     if let Some(store) = context.metrics {
         store.record_schema_retry(evaluator_name, validated.is_ok());
     }
     validated
+}
+
+fn finish_attempt(span: Option<Span>, result: &Result<String, EvaluationError>) {
+    if let Some(span) = span {
+        span.finish(
+            result
+                .as_ref()
+                .map_or_else(|error| error.trace_status(), |_| SpanStatus::Ok),
+        );
+    }
+}
+
+fn validate(schema: &CompiledSchema, input: &str, parent: Option<&Span>) -> Result<(), String> {
+    let span = parent.map(|parent| parent.child(SpanCategory::SchemaValidation));
+    let result = schema.validate(input);
+    if let Some(span) = span {
+        span.finish_result(&result);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -241,6 +283,7 @@ mod tests {
                 schema_retry: None,
                 compiled_schema: None,
                 metrics: None,
+                trace: None,
             },
         )
         .await
@@ -308,6 +351,7 @@ mod tests {
                 schema_retry: Some(&schema_retry),
                 compiled_schema: Some(&schema),
                 metrics: Some(&metrics),
+                trace: None,
             },
         )
         .await;
@@ -443,6 +487,7 @@ mod tests {
                 schema_retry: None,
                 compiled_schema: Some(&schema),
                 metrics: None,
+                trace: None,
             },
             "not JSON",
         )

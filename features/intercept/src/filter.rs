@@ -274,6 +274,10 @@ impl HttpFilter for InterceptFilter {
             "intercepted request"
         );
 
+        ctx.set_metadata(
+            wanaku_types::metadata::TRACE_CONVERSATION_KEY,
+            &conversation_id,
+        );
         let owner = self.conversation_owner(ctx);
         ctx.insert_filter_state(InterceptState {
             path,

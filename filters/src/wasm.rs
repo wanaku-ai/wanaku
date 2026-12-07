@@ -5,7 +5,9 @@ use std::{collections::HashMap, sync::Arc};
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use serde_json::{Value, json};
+use wanaku_infra::trace::RequestTrace;
 use wanaku_types::registry::ToolEntry;
+use wanaku_types::trace::{SpanCategory, SpanStatus};
 use wanaku_types::wasm::{
     HostError, HostErrorKind, InvocationContext, McpHostFactory, ToolHandler, ToolTarget,
 };
@@ -28,6 +30,19 @@ pub(crate) fn validate_arguments(
     Ok(())
 }
 
+pub(crate) fn validate_traced(
+    ctx: &HttpFilterContext<'_>,
+    tool: &ToolEntry,
+    arguments: &HashMap<String, Value>,
+) -> Result<(), String> {
+    let span = RequestTrace::child(ctx, SpanCategory::SchemaValidation);
+    let result = validate_arguments(tool, arguments);
+    if let Some(span) = span {
+        span.finish_result(&result);
+    }
+    result
+}
+
 pub(crate) async fn call_handler(
     ctx: &mut HttpFilterContext<'_>,
     id: &Value,
@@ -41,7 +56,7 @@ pub(crate) async fn call_handler(
         None,
         "wasm",
     );
-    if let Err(message) = validate_arguments(tool, arguments) {
+    if let Err(message) = validate_traced(ctx, tool, arguments) {
         let action =
             crate::response::json_rpc_error(id, crate::response::JSONRPC_INVALID_PARAMS, &message);
         return Ok(crate::routing_audit::RoutingAudit::reject(
@@ -50,7 +65,22 @@ pub(crate) async fn call_handler(
             "invalid_arguments",
         ));
     }
+    let span = RequestTrace::child(ctx, SpanCategory::WasmAction)
+        .map(|span| span.with_component(&tool.name));
+    if let Some(parent) = RequestTrace::local_parent(ctx, span.as_ref()) {
+        ctx.extensions.insert(parent);
+    }
     let result = execute(ctx, tool, json!(arguments)).await;
+    if let Some(span) = span {
+        span.finish(match &result {
+            Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => {
+                SpanStatus::Ok
+            }
+            Err(error) if error.kind == HostErrorKind::Timeout => SpanStatus::Timeout,
+            Err(error) if error.kind == HostErrorKind::Denied => SpanStatus::Rejected,
+            _ => SpanStatus::Error,
+        });
+    }
     crate::routing_audit::RoutingAudit::finish(
         audit,
         result.as_ref().err().map(|error| error.kind),

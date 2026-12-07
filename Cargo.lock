@@ -6514,6 +6514,7 @@ dependencies = [
  "futures",
  "http",
  "praxis-proxy-core",
+ "praxis-proxy-filter",
  "praxis-proxy-tls",
  "redb",
  "reqwest 0.12.28",

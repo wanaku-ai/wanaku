@@ -32,7 +32,8 @@ filter_chains:
       - filter: cors
         allow_origins: ["*"]
         allow_methods: ["GET", "POST", "OPTIONS"]
-        allow_headers: ["Content-Type", "Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Authorization"]
+        allow_headers: ["Content-Type", "Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Authorization", "Traceparent", "Tracestate", "Baggage", "X-Conversation-Id"]
+      - filter: wanaku_conversation_trace
       - filter: mcp
         on_invalid: continue
       - filter: wanaku_mcp_id
@@ -59,8 +60,10 @@ filter_chains:
       - filter: cors
         allow_origins: ["*"]
         allow_methods: ["GET", "POST", "OPTIONS"]
-        allow_headers: ["Content-Type", "Accept", "Authorization"]
+        allow_headers: ["Content-Type", "Accept", "Authorization", "Traceparent", "Tracestate", "Baggage", "X-Conversation-Id"]
       - filter: wanaku_intercept
+      - filter: wanaku_conversation_trace
+        inference: true
       - filter: headers
         request_set:
           - name: Host

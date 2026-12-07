@@ -152,6 +152,14 @@ The evaluator runs production WASM processors on a bounded runner. These variabl
 
 Runner failures follow the governance `on_failure` behavior. See [Processor Resource Limits](../govern/evaluators.md#processor-resource-limits).
 
+### Conversation traces
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `WANAKU_TRACE_MAX_SPANS` | `4096` | Maximum number of retained conversation spans in this process. Wanaku caps this limit at `65536`. Set it to `0` to disable retention. An invalid value uses the default. |
+
+See [Conversation traces](management-api.md#conversation-traces) for the management routes, timing, and correlation rules.
+
 ### Intercept Feature
 
 The intercept feature records request/response interactions for conversation tracking. Evaluators use this history to provide context to LLM operations.

@@ -8,6 +8,8 @@
 use std::sync::Arc;
 
 use tokio::sync::Semaphore;
+use wanaku_infra::trace::Span;
+use wanaku_types::trace::SpanCategory;
 
 use crate::engine::{
     CompiledEvaluator, EvaluationResult, EvaluatorExecutionError, ExecutionContext, ProcessorLimits,
@@ -84,6 +86,26 @@ impl ProcessorRunner {
     pub fn in_flight(&self) -> usize {
         self.max_concurrent
             .saturating_sub(self.permits.available_permits())
+    }
+
+    pub(crate) async fn run_traced(
+        &self,
+        processor: Arc<CompiledEvaluator>,
+        execution: ExecutionContext,
+        ctx: EvaluationContext,
+        parent: Option<Span>,
+    ) -> Result<EvaluationResult, EvaluatorFailure> {
+        let wasm = parent
+            .as_ref()
+            .map(|span| span.child(SpanCategory::WasmAction));
+        let result = self.run(processor, execution, ctx).await;
+        if let Some(span) = wasm {
+            span.finish_result(&result);
+        }
+        if let Some(span) = parent {
+            span.finish_result(&result);
+        }
+        result
     }
 
     /// Run one processor invocation on the blocking pool.

@@ -414,6 +414,31 @@ Replace the example host with your upstream host in both requests. See [Credenti
 
 `POST /api/v1/audit/semantic` returns `404` unless `WANAKU_AUDIT_INGESTION_ENABLED=true`. See [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md).
 
+### Conversation traces
+
+Use conversation traces to see where Wanaku spent time during an agent interaction.
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `GET` | `/api/v1/conversations` | List retained conversations. The list shows the most recent conversation first. |
+| `GET` | `/api/v1/conversations/{id}` | Get the retained timeline for a conversation. |
+| `GET` | `/api/v1/traces/{id}` | Get the retained timeline for a trace ID. |
+| `DELETE` | `/api/v1/traces` | Clear retained spans and retention counters. Trace recordings already in progress cannot restore this data. |
+
+All three `GET` routes accept `offset` and `limit`. The default offset is `0`. The default limit is `100`. The maximum limit is `500`. The conversation list also accepts `conversation_prefix` and `since_unix_us`. The time filter applies to the most recent retained request in each conversation. Timeline pages sort spans by start time and include totals for the full retained timeline. An unknown conversation or trace returns `404`.
+
+**Correlation.** Send the same opaque `X-Conversation-Id` in each HTTP request for one session. IDs can contain up to 128 ASCII letters, digits, dashes, underscores, periods, and tildes. The existing inference intercept ID and the MCP `x-request-id` tool argument serve as session fallbacks. With no session ID or fallback, Wanaku uses the trace ID as the session ID.
+
+Send a valid [W3C Trace Context](https://www.w3.org/TR/trace-context/) `traceparent` for each request in a turn. For MCP, put it in `params._meta` as specified by [MCP SEP-414](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/414-request-meta.md). A valid MCP parent takes precedence over the HTTP parent. Wanaku records a distinct HTTP parent as a span link. Wanaku also propagates valid `tracestate` and bounded `baggage` to the upstream. For forwarded MCP operations, Wanaku puts the context in the outgoing `params._meta`.
+
+Wanaku generates a new trace ID for each request that has no valid parent context. A shared conversation ID does not establish which inference span caused a tool call. The timeline reports the counts of requests with a supplied remote parent and with a parent present in the retained timeline. `correlation_incomplete` indicates that at least one request has no explicit parent. An explicit parent can refer to work outside Wanaku. A conversation can contain multiple traces.
+
+**Timing.** All duration fields use microseconds. Wanaku uses a monotonic clock for duration and a Unix timestamp for each request start. System clock changes can affect the placement of separate requests on the timeline. Inclusive time covers the full span interval. Exclusive time subtracts the union of direct child intervals inside that span. Category totals sum the included spans. Overlapping work can make category totals larger than elapsed time. Observed time is the union of the request intervals. Unobserved time is the gap between those intervals, within the first and last recorded request. Wanaku has no timing data for agent planning, local tools, or client queues. A tool result with `isError: true` has status `error`, even when the transport returns HTTP 200. Requests that end without a visible response status or completion have status `incomplete`.
+
+**Retention.** Wanaku stores spans in memory when a request ends. The store removes least recently updated traces as units when it reaches its [span limit](environment-variables.md#conversation-traces). A request can contribute at most 128 spans. If a request or trace exceeds its limit, Wanaku discards that trace. The retention fields report eviction or dropped spans for the process since startup or the last clear. Recent evicted trace IDs have bounded markers to prevent late requests from restoring a partial trace. After the marker is removed, further requests can start another retained segment for that trace ID. The incomplete retention flag remains set until the store is cleared.
+
+The default MCP and inference chains include the `wanaku_conversation_trace` filter. In a custom MCP chain, put it before the MCP parser and governance filters. Use request body buffering in the chain to read MCP metadata. In a custom inference chain, put it after `wanaku_intercept` and set `inference: true`. The store keeps IDs, timing, status, and bounded operation metadata. It does not keep prompts, tool arguments, results, credentials, or raw headers.
+
 ### Metrics
 
 | Method | Path | Purpose |

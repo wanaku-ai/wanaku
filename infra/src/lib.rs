@@ -10,6 +10,7 @@ pub mod opa;
 pub mod persistence;
 pub mod redb_persistence;
 pub mod registry;
+pub mod trace;
 pub mod typesafe;
 
 pub mod wasm;

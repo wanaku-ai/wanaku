@@ -22,6 +22,7 @@ pub mod revision;
 pub mod semantic_audit;
 pub mod startup;
 pub mod time;
+pub mod trace;
 pub mod wasm;
 
 pub use metadata::{

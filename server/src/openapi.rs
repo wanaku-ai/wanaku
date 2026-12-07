@@ -64,6 +64,37 @@ struct ManagementErrorResponse {
     error: String,
 }
 
+use wanaku_types::trace::{ConversationPage, Timeline};
+
+#[utoipa::path(get, path = "/api/v1/conversations", tag = "Conversation traces",
+    params(("offset" = Option<usize>, Query), ("limit" = Option<usize>, Query),
+           ("conversation_prefix" = Option<String>, Query), ("since_unix_us" = Option<u64>, Query)),
+    responses((status = 200, description = "Retained conversations", body = WanakuResponse<ConversationPage>),
+              (status = 400, description = "Invalid query", body = ManagementErrorResponse))
+)]
+const fn list_conversations() {}
+
+#[utoipa::path(get, path = "/api/v1/conversations/{id}", tag = "Conversation traces",
+    params(("id" = String, Path), ("offset" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, description = "Conversation timeline", body = WanakuResponse<Timeline>),
+              (status = 400, description = "Invalid query", body = ManagementErrorResponse),
+              (status = 404, description = "No retained spans", body = ManagementErrorResponse))
+)]
+const fn get_conversation_timeline() {}
+
+#[utoipa::path(get, path = "/api/v1/traces/{id}", tag = "Conversation traces",
+    params(("id" = String, Path), ("offset" = Option<usize>, Query), ("limit" = Option<usize>, Query)),
+    responses((status = 200, description = "Trace timeline", body = WanakuResponse<Timeline>),
+              (status = 400, description = "Invalid query", body = ManagementErrorResponse),
+              (status = 404, description = "No retained spans", body = ManagementErrorResponse))
+)]
+const fn get_trace_timeline() {}
+
+#[utoipa::path(delete, path = "/api/v1/traces", tag = "Conversation traces",
+    responses((status = 200, description = "Trace store cleared", body = WanakuResponse<bool>))
+)]
+const fn clear_traces() {}
+
 // -- Health -------------------------------------------------------------------
 
 #[utoipa::path(get, path = "/healthz", tag = "Health",
@@ -778,6 +809,7 @@ const fn delete_policy_replay() {}
         description = "Wanaku MCP proxy management API"
     ),
     paths(
+        list_conversations, get_conversation_timeline, get_trace_timeline, clear_traces,
         list_agents, get_agent, create_agent, update_agent, delete_agent,
         healthz,
         list_tool_handlers, replace_tool_handlers, get_tool_handler, delete_tool_handler,
@@ -941,6 +973,43 @@ pub fn openapi_json() -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn conversation_trace_contract_exposes_paging_timing_and_retention() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
+        for path in [
+            "/api/v1/conversations",
+            "/api/v1/conversations/{id}",
+            "/api/v1/traces/{id}",
+        ] {
+            let operation = &document["paths"][path]["get"];
+            let parameters = operation["parameters"].as_array();
+            for name in ["offset", "limit"] {
+                assert!(
+                    parameters
+                        .is_some_and(|params| params.iter().any(|param| param["name"] == name))
+                );
+            }
+            assert!(operation["responses"].get("200").is_some());
+        }
+        assert!(
+            document["paths"]["/api/v1/traces"]["delete"]["responses"]
+                .get("200")
+                .is_some()
+        );
+        let schemas = &document["components"]["schemas"];
+        for property in [
+            "observed_us",
+            "unobserved_us",
+            "correlation_incomplete",
+            "retention",
+        ] {
+            assert!(schemas["Timeline"]["properties"].get(property).is_some());
+        }
+        for property in ["inclusive_us", "exclusive_us", "parent_span_id", "links"] {
+            assert!(schemas["SpanRecord"]["properties"].get(property).is_some());
+        }
+    }
 
     #[test]
     fn semantic_audit_contract_has_required_body_and_neutral_observations() {

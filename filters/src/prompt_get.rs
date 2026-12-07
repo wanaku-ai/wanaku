@@ -230,7 +230,15 @@ impl PromptGetFilter {
         let arguments = (!parsed.arguments.is_empty()).then(|| parsed.arguments.clone());
         let result = exchange
             .invoker
-            .get_prompt(&address, prompt_name, arguments, exchange.headers)
+            .get_prompt(
+                &address,
+                prompt_name,
+                arguments,
+                wanaku_infra::mcp_client::ForwardRequest {
+                    headers: exchange.headers,
+                    trace_meta: exchange.trace_meta,
+                },
+            )
             .await;
         let error_kind = result.as_ref().err().map(McpClientError::host_kind);
         RoutingAudit::finish(audit, error_kind, false);

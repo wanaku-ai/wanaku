@@ -907,3 +907,334 @@ async fn assert_not_found_audits_omit_request_values(app: &App) {
         assert!(!events[0].to_string().contains("private-request-value"));
     }
 }
+
+struct TraceInvoker {
+    outcome: &'static str,
+    parent: String,
+}
+
+#[async_trait::async_trait]
+impl wanaku_infra::mcp_client::McpInvoker for TraceInvoker {
+    async fn call_tool(
+        &self,
+        request: wanaku_infra::mcp_client::ToolInvocation<'_>,
+    ) -> Result<wanaku_infra::mcp_client::CallToolResponse, wanaku_infra::mcp_client::McpClientError>
+    {
+        use wanaku_infra::mcp_client::{CallToolResponse, McpClientError};
+        request.admission.admit()?;
+        let traceparent = request.trace_meta["traceparent"].as_str().unwrap();
+        assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
+        assert!(!traceparent.contains(&self.parent));
+        assert_eq!(request.trace_meta["tracestate"], "wanaku=vendor-state");
+        assert_eq!(request.trace_meta["baggage"], "user=private-baggage");
+        assert!(request.arguments.get("x-request-id").is_none());
+        match self.outcome {
+            "timeout" => Err(McpClientError::Timeout {
+                url: request.address.to_owned(),
+            }),
+            "failure" => Err(McpClientError::CallTool {
+                url: request.address.to_owned(),
+                tool_name: request.tool_name.to_owned(),
+                message: "private-error".to_owned(),
+            }),
+            outcome => Ok(CallToolResponse {
+                result: json!({"content":[{"type":"text","text":"private-result"}]}),
+                is_error: outcome == "tool_error",
+            }),
+        }
+    }
+
+    async fn read_resource(
+        &self,
+        address: &str,
+        _uri: &str,
+        _request: wanaku_infra::mcp_client::ForwardRequest,
+    ) -> Result<Value, wanaku_infra::mcp_client::McpClientError> {
+        Err(wanaku_infra::mcp_client::McpClientError::Connection {
+            url: address.to_owned(),
+            message: "unexpected resource request".to_owned(),
+        })
+    }
+
+    async fn get_prompt(
+        &self,
+        address: &str,
+        _name: &str,
+        _arguments: Option<serde_json::Map<String, Value>>,
+        _request: wanaku_infra::mcp_client::ForwardRequest,
+    ) -> Result<Value, wanaku_infra::mcp_client::McpClientError> {
+        Err(wanaku_infra::mcp_client::McpClientError::Connection {
+            url: address.to_owned(),
+            message: "unexpected prompt request".to_owned(),
+        })
+    }
+}
+
+const TRACE_ID: &str = "4bf92f3577b34da6a3ce929d0e0e4736";
+const CLIENT_PARENT: &str = "00f067aa0ba902b7";
+
+fn tracing_app() -> App {
+    use wanaku_types::governance::{FailureBehavior, NoMatchBehavior};
+    let pipeline = wanaku_server::load_config(None).unwrap();
+    let mut governance = GovernanceConfig::default();
+    governance.default.no_match = NoMatchBehavior::Allow;
+    governance.default.on_failure = FailureBehavior::Allow;
+    let app = App::build(
+        &AppSettings {
+            pipeline: &pipeline,
+            wanaku_config: None,
+            governance,
+            plugins_dir: None,
+        },
+        AppResources {
+            persistence: AppPersistence::default(),
+            broker: Arc::new(CredentialBroker::new(ResolverRegistry::new())),
+        },
+    )
+    .unwrap();
+    app.registry.register_forward(
+        serde_json::from_value(json!({
+            "name":"trace-forward", "address":"https://backend.example/mcp"
+        }))
+        .unwrap(),
+    );
+    app.registry.register_tool(
+        serde_json::from_value(json!({
+            "name":"weather", "description":"test tool", "uri":"weather", "type":"mcp-forward",
+            "inputSchema":{"type":"object"}, "forwardId":"trace-forward"
+        }))
+        .unwrap(),
+    );
+    app
+}
+
+async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Value {
+    let mut protocol = PingoraRequestCtx::default();
+    let pipeline = protocol.pin_pipeline(app.pipelines.get("mcp").unwrap());
+    let request = praxis_filter::Request {
+        method: http::Method::POST,
+        uri: http::Uri::from_static("/default/mcp"),
+        headers: http::HeaderMap::from_iter([
+            (
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            ),
+            (
+                http::header::AUTHORIZATION,
+                http::HeaderValue::from_static("Bearer private-token"),
+            ),
+        ]),
+    };
+    let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
+    ctx.extensions
+        .insert::<Arc<dyn wanaku_infra::mcp_client::McpInvoker>>(Arc::new(TraceInvoker {
+            outcome,
+            parent: parent.to_owned(),
+        }));
+    let mut body = Some(Bytes::from(json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
+            "name":"weather", "arguments":{"x-request-id":"trace-session","city":"private-argument"},
+            "_meta":{"traceparent":format!("00-{TRACE_ID}-{parent}-01"),
+                     "tracestate":"wanaku=vendor-state", "baggage":"user=private-baggage"}
+        }
+    }).to_string()));
+    let result = pipeline
+        .execute_http_request_body(&mut ctx, &mut body, true)
+        .await
+        .unwrap();
+    let FilterAction::Reject(response) = result else {
+        unreachable!("tool response must be local")
+    };
+    assert_eq!(response.status, 200);
+    serde_json::from_slice(response.body.as_deref().unwrap()).unwrap()
+}
+
+async fn trace_inference(app: &App, proxy_failure: Option<u16>) {
+    let mut protocol = PingoraRequestCtx::default();
+    let pipeline = protocol.pin_pipeline(app.pipelines.get("inference").unwrap());
+    let request = praxis_filter::Request {
+        method: http::Method::POST,
+        uri: http::Uri::from_static("/v1/chat/completions"),
+        headers: http::HeaderMap::from_iter([
+            (
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("application/json"),
+            ),
+            (
+                "x-conversation-id".parse().unwrap(),
+                http::HeaderValue::from_static("trace-session"),
+            ),
+            (
+                "traceparent".parse().unwrap(),
+                format!("00-{TRACE_ID}-{CLIENT_PARENT}-01").parse().unwrap(),
+            ),
+        ]),
+    };
+    let mut response = praxis_filter::Response {
+        headers: http::HeaderMap::new(),
+        status: http::StatusCode::OK,
+    };
+    let mut ctx = protocol.build_filter_context(&pipeline, &request, Some(&mut response));
+    let mut body = Some(Bytes::from_static(
+        br#"{"messages":[{"role":"user","content":"private-prompt"}]}"#,
+    ));
+    assert!(matches!(
+        pipeline
+            .execute_http_request_body(&mut ctx, &mut body, true)
+            .await
+            .unwrap(),
+        FilterAction::Continue
+    ));
+    if let Some(status) = proxy_failure {
+        let formatter = ctx
+            .extensions
+            .get::<praxis_filter::ErrorResponseFormatterHandle>()
+            .unwrap();
+        let response = formatter.format(&praxis_filter::ErrorResponseContext::new(
+            "test_proxy_failure",
+            "test proxy failure",
+            status,
+        ));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&response.body).unwrap()["status"],
+            status
+        );
+        return;
+    }
+    assert!(matches!(
+        pipeline.execute_http_response(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
+    let _ = pipeline
+        .execute_http_response_body(
+            &mut ctx,
+            &mut Some(Bytes::from_static(br#"{"id":"private-completion"}"#)),
+            true,
+        )
+        .unwrap();
+}
+
+fn span_category<'a>(data: &'a Value, category: &str) -> &'a Value {
+    data["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|span| span["category"] == category)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn conversation_traces_link_inference_and_forwarded_tools_without_payloads() {
+    let app = tracing_app();
+    trace_inference(&app, None).await;
+    let (_, response) = manage(&app, "GET", &format!("/api/v1/traces/{TRACE_ID}"), None).await;
+    let inference = span_category(&response["data"], "inference_request");
+    assert_eq!(inference["status"], "ok");
+    assert_eq!(inference["parent_span_id"], CLIENT_PARENT);
+
+    trace_tool_call(&app, "success", inference["span_id"].as_str().unwrap()).await;
+    let (status, response) = manage(&app, "GET", "/api/v1/conversations/trace-session", None).await;
+    assert_eq!(status, 200);
+    let data = &response["data"];
+    let tool = span_category(data, "mcp_request");
+    assert_eq!(tool["status"], "ok");
+    assert_eq!(tool["parent_span_id"], inference["span_id"]);
+    assert_eq!(data["requests_with_retained_parent"], 1);
+    assert_eq!(data["requests_with_remote_parent"], 2);
+    assert_eq!(data["correlation_incomplete"], false);
+    let forward = span_category(data, "forwarded_tool");
+    assert_eq!(forward["status"], "ok");
+    assert_eq!(forward["parent_span_id"], tool["span_id"]);
+    for category in ["action_policy", "schema_validation", "tool_resolution"] {
+        assert_eq!(span_category(data, category)["status"], "ok");
+    }
+    assert!(!data.to_string().contains("private-"));
+
+    let headers = http::HeaderMap::new();
+    let page = app
+        .management
+        .dispatch(&HttpContext::new(
+            "GET",
+            "/api/v1/conversations",
+            Some("limit=1&offset=0&conversation_prefix=trace-"),
+            None,
+            &headers,
+        ))
+        .await;
+    let page: Value = serde_json::from_slice(page.body()).unwrap();
+    assert_eq!(page["data"]["total"], 1);
+    assert_eq!(page["data"]["conversations"][0]["trace_count"], 1);
+
+    assert_eq!(manage(&app, "DELETE", "/api/v1/traces", None).await.0, 200);
+    assert_eq!(
+        manage(&app, "GET", "/api/v1/conversations/trace-session", None)
+            .await
+            .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn traces_distinguish_denials_failures_timeouts_and_mcp_tool_errors() {
+    for (outcome, status) in [
+        ("denied", "rejected"),
+        ("failure", "error"),
+        ("timeout", "timeout"),
+        ("tool_error", "error"),
+    ] {
+        let app = tracing_app();
+        if outcome == "denied" {
+            put_policy(&app, "deny-weather", "deny").await;
+        }
+        let result = trace_tool_call(&app, outcome, CLIENT_PARENT).await;
+        let (_, response) = manage(&app, "GET", "/api/v1/conversations/trace-session", None).await;
+        let data = &response["data"];
+        assert_eq!(span_category(data, "mcp_request")["status"], status);
+        if outcome == "denied" {
+            assert_eq!(span_category(data, "action_policy")["status"], "rejected");
+            assert!(data["category_totals"].get("forwarded_tool").is_none());
+        } else {
+            assert_eq!(span_category(data, "forwarded_tool")["status"], status);
+        }
+        if outcome == "tool_error" {
+            assert_eq!(result["result"]["isError"], true);
+        }
+        assert!(!data.to_string().contains("private-"));
+    }
+
+    for (code, status) in [(502, "error"), (504, "timeout")] {
+        let app = tracing_app();
+        trace_inference(&app, Some(code)).await;
+        let (_, response) = manage(&app, "GET", "/api/v1/conversations/trace-session", None).await;
+        assert_eq!(
+            span_category(&response["data"], "inference_request")["status"],
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_legacy_conversation_id_does_not_imply_a_trace_parent() {
+    let app = tracing_app();
+    put_policy(&app, "deny-weather", "deny").await;
+    let call = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"weather","arguments":{"x-request-id":"legacy-session"}}
+    });
+    let _ = tokio::join!(mcp(&app, &call), mcp(&app, &call));
+    let (_, response) = manage(&app, "GET", "/api/v1/conversations/legacy-session", None).await;
+    let data = &response["data"];
+    assert_eq!(data["requests"], 2);
+    assert_eq!(data["requests_with_remote_parent"], 0);
+    assert_eq!(data["correlation_incomplete"], true);
+    let requests: Vec<_> = data["spans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|span| span["category"] == "mcp_request")
+        .collect();
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|span| span["parent_span_id"].is_null()));
+    assert_ne!(requests[0]["trace_id"], requests[1]["trace_id"]);
+    assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+}
