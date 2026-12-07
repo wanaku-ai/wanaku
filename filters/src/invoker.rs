@@ -199,6 +199,22 @@ pub mod testing {
         }
     }
 
+    /// Build a bearer binding for the test forward that resolves `secret_ref`.
+    fn bearer_binding(id: &str, secret_ref: &str) -> CredentialBinding {
+        CredentialBinding {
+            id: id.to_owned(),
+            forward_id: FORWARD_ID.to_owned(),
+            origin: NormalizedOrigin::from_address("https://api.example.com").unwrap(),
+            mechanism: InjectionMechanism::Bearer,
+            secret_refs: vec![SecretRef::parse(secret_ref).unwrap()],
+            allowed_purposes: vec![CredentialPurpose::Invocation],
+            restrictions: BindingRestrictions::default(),
+            cache: CacheRules::default(),
+            revision: 1,
+            cache_generation: 0,
+        }
+    }
+
     /// Build a registry with the test forward. With `binding`, the forward uses
     /// that invocation binding. With `secret_ref`, the registry also stores a
     /// bearer binding under that id that resolves the secret reference.
@@ -209,18 +225,7 @@ pub mod testing {
         if let Some(id) = binding {
             credential_bindings.insert(CredentialPurpose::Invocation, id.to_owned());
             if let Some(secret_ref) = secret_ref {
-                registry.register_binding(CredentialBinding {
-                    id: id.to_owned(),
-                    forward_id: FORWARD_ID.to_owned(),
-                    origin: NormalizedOrigin::from_address("https://api.example.com").unwrap(),
-                    mechanism: InjectionMechanism::Bearer,
-                    secret_refs: vec![SecretRef::parse(secret_ref).unwrap()],
-                    allowed_purposes: vec![CredentialPurpose::Invocation],
-                    restrictions: BindingRestrictions::default(),
-                    cache: CacheRules::default(),
-                    revision: 1,
-                    cache_generation: 0,
-                });
+                registry.register_binding(bearer_binding(id, secret_ref));
             }
         }
         registry.register_forward(ForwardEntry {
