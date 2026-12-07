@@ -952,7 +952,6 @@ fn resource_entries(
 
 /// Convert discovered prompts into registry entries. Items without a name are
 /// skipped.
-#[expect(clippy::too_many_lines, reason = "prompt and argument conversion")]
 fn prompt_entries(forward: &ForwardEntry, prompts: &[serde_json::Value]) -> Vec<PromptEntry> {
     let namespace = forward_namespace(forward);
     prompts
@@ -962,24 +961,7 @@ fn prompt_entries(forward: &ForwardEntry, prompts: &[serde_json::Value]) -> Vec<
                 warn!(forward = %forward.name, "skipping forwarded prompt with missing or empty name");
                 return None;
             };
-            let arguments = prompt_json
-                .get("arguments")
-                .and_then(|a| a.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|arg| {
-                            Some(wanaku_types::registry::PromptArgument {
-                                name: arg.get("name")?.as_str()?.to_owned(),
-                                description: optional_str(arg, "description").to_owned(),
-                                required: arg
-                                    .get("required")
-                                    .and_then(serde_json::Value::as_bool)
-                                    .unwrap_or(false),
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let arguments = prompt_arguments(prompt_json);
             info!(prompt = %name, forward = %forward.name, "discovered forwarded prompt");
             Some(PromptEntry {
                 name: name.to_owned(),
@@ -993,6 +975,29 @@ fn prompt_entries(forward: &ForwardEntry, prompts: &[serde_json::Value]) -> Vec<
             })
         })
         .collect()
+}
+
+fn prompt_arguments(
+    prompt_json: &serde_json::Value,
+) -> Vec<wanaku_types::registry::PromptArgument> {
+    prompt_json
+        .get("arguments")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|arg| {
+                    Some(wanaku_types::registry::PromptArgument {
+                        name: arg.get("name")?.as_str()?.to_owned(),
+                        description: optional_str(arg, "description").to_owned(),
+                        required: arg
+                            .get("required")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
