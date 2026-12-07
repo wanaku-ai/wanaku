@@ -462,10 +462,6 @@ impl RuntimeRegistry {
     ///
     /// Inserts directly into the DashMaps to avoid triggering
     /// `persist()` on every entry (the data already came from disk).
-    #[expect(
-        clippy::too_many_lines,
-        reason = "sequential loading of all registry types"
-    )]
     pub fn load_persisted(&self) {
         let Some(persistence) = &self.persistence else {
             return;
@@ -485,7 +481,46 @@ impl RuntimeRegistry {
             return;
         }
 
-        for agent in snapshot.agents {
+        self.load_persisted_agents(snapshot.agents);
+        self.load_persisted_entries(snapshot.tools, snapshot.resources, snapshot.prompts);
+        for namespace in snapshot.namespaces {
+            self.namespaces.insert(namespace.name.clone(), namespace);
+        }
+        self.load_persisted_forwards(&mut changes, snapshot.forwards, snapshot.bindings);
+
+        tracing::info!("loaded registry from persistence backend");
+    }
+
+    /// Load the persisted forwards and credential bindings, and drop their
+    /// pending changes.
+    fn load_persisted_forwards(
+        &self,
+        changes: &mut ForwardChanges,
+        forwards: Vec<ForwardEntry>,
+        bindings: Vec<CredentialBinding>,
+    ) {
+        // A restored forward has no inventory until its startup discovery.
+        for mut forward in forwards {
+            changes.forwards.remove(&forward.name);
+            forward.available = false;
+            forward.is_static = false;
+            self.insert_forward(forward);
+        }
+        for mut binding in bindings {
+            let Ok(generation) = next_binding_generation() else {
+                tracing::error!("credential binding cache identity exhausted");
+                break;
+            };
+            binding.cache_generation = generation;
+            changes.bindings.remove(&binding.id);
+            self.bindings.insert(binding.id.clone(), binding);
+        }
+    }
+
+    /// Load the persisted agents. Each agent namespace that does not exist yet
+    /// is created.
+    fn load_persisted_agents(&self, agents: Vec<wanaku_types::agents::AgentEntry>) {
+        for agent in agents {
             match crate::agents::RegisteredAgent::new(agent) {
                 Ok(agent) => {
                     let namespace = agent.entry.namespace.clone();
@@ -506,15 +541,23 @@ impl RuntimeRegistry {
                 Err(error) => tracing::warn!(%error, "invalid persisted agent skipped"),
             }
         }
+    }
+
+    /// Load the persisted tools, resources and prompts.
+    fn load_persisted_entries(
+        &self,
+        tools: Vec<ToolEntry>,
+        resources: Vec<ResourceEntry>,
+        prompts: Vec<PromptEntry>,
+    ) {
         // Snapshots store entries as lists, so snapshots written before entries
         // were keyed by namespace load unchanged. An entry without a namespace
         // goes to the default namespace.
         // Discovered entries come from the next discovery. Snapshots written
         // before this rule hold them all; keep only the disabled overrides.
-        let tools = persisted_entries(snapshot.tools, |t| (t.forward_id.as_deref(), t.enabled));
-        let resources =
-            persisted_entries(snapshot.resources, |r| (r.forward_id.as_deref(), r.enabled));
-        let prompts = persisted_entries(snapshot.prompts, |p| (p.forward_id.as_deref(), p.enabled));
+        let tools = persisted_entries(tools, |t| (t.forward_id.as_deref(), t.enabled));
+        let resources = persisted_entries(resources, |r| (r.forward_id.as_deref(), r.enabled));
+        let prompts = persisted_entries(prompts, |p| (p.forward_id.as_deref(), p.enabled));
         for mut tool in tools {
             let key = normalize_key(&mut tool.namespace, &tool.name);
             inject_request_id_arg(&mut tool.input_schema);
@@ -528,27 +571,6 @@ impl RuntimeRegistry {
             let key = normalize_key(&mut prompt.namespace, &prompt.name);
             self.prompts.insert(key, prompt);
         }
-        for namespace in snapshot.namespaces {
-            self.namespaces.insert(namespace.name.clone(), namespace);
-        }
-        // A restored forward has no inventory until its startup discovery.
-        for mut forward in snapshot.forwards {
-            changes.forwards.remove(&forward.name);
-            forward.available = false;
-            forward.is_static = false;
-            self.insert_forward(forward);
-        }
-        for mut binding in snapshot.bindings {
-            let Ok(generation) = next_binding_generation() else {
-                tracing::error!("credential binding cache identity exhausted");
-                break;
-            };
-            binding.cache_generation = generation;
-            changes.bindings.remove(&binding.id);
-            self.bindings.insert(binding.id.clone(), binding);
-        }
-
-        tracing::info!("loaded registry from persistence backend");
     }
 
     /// Build the persisted form of the registry.
@@ -740,9 +762,10 @@ struct PersistenceFailure {
 
 const REGISTRY_PERSISTENCE_ERROR: &str = "registry persistence unavailable";
 
-impl PersistenceCoordinator {
-    fn start(backend: Arc<dyn PersistenceBackend>) -> Self {
-        let shared = Arc::new(PersistenceShared {
+impl PersistenceShared {
+    /// Shared state with one producer and no pending snapshot.
+    const fn new() -> Self {
+        Self {
             state: Mutex::new(PersistenceState {
                 pending: None,
                 next_generation: 0,
@@ -753,7 +776,13 @@ impl PersistenceCoordinator {
             }),
             ready: Condvar::new(),
             completed: Condvar::new(),
-        });
+        }
+    }
+}
+
+impl PersistenceCoordinator {
+    fn start(backend: Arc<dyn PersistenceBackend>) -> Self {
+        let shared = Arc::new(PersistenceShared::new());
         let worker_shared = Arc::clone(&shared);
         let worker_backend = Arc::clone(&backend);
         let join = match std::thread::Builder::new()
@@ -1730,11 +1759,12 @@ mod tests {
         assert!(registry.get_tool("default", "echo").is_some());
     }
 
+    /// The `echo` tool of the default namespace.
+    fn default_echo(registry: &RuntimeRegistry) -> Option<ToolEntry> {
+        registry.get_tool("default", "echo")
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers skip, replacement, and local owners"
-    )]
     fn register_unless_taken_keeps_the_entry_of_another_owner() {
         let registry = RuntimeRegistry::new();
         registry.register_tool(owned_tool("echo", "default", "a"));
@@ -1747,31 +1777,18 @@ mod tests {
 
         assert_eq!(skipped.len(), 1);
         assert_eq!(skipped[0].forward_id.as_deref(), Some("b"));
-        assert_eq!(
-            registry
-                .get_tool("default", "echo")
-                .and_then(|t| t.forward_id)
-                .as_deref(),
-            Some("a")
-        );
+        let owner = default_echo(&registry).and_then(|t| t.forward_id);
+        assert_eq!(owner.as_deref(), Some("a"));
         assert!(registry.get_tool("other", "echo").is_some());
         assert!(registry.get_tool("default", "only-b").is_some());
 
         // The same owner replaces its own entry.
         let mut updated = owned_tool("echo", "default", "a");
         updated.description = "updated".to_owned();
-        assert!(
-            registry
-                .register_tools_unless_taken(vec![updated])
-                .is_empty()
-        );
-        assert_eq!(
-            registry
-                .get_tool("default", "echo")
-                .map(|t| t.description)
-                .as_deref(),
-            Some("updated")
-        );
+        let skipped = registry.register_tools_unless_taken(vec![updated]);
+        assert!(skipped.is_empty());
+        let description = default_echo(&registry).map(|t| t.description);
+        assert_eq!(description.as_deref(), Some("updated"));
 
         // An entry without a forwardId is a different owner from a forward.
         registry.register_tool(ToolEntry {
@@ -1890,10 +1907,9 @@ mod tests {
         );
     }
 
-    #[test]
-    fn register_tool_skips_injection_when_disabled() {
-        let registry = RuntimeRegistry::new();
-        let tool = ToolEntry {
+    /// A tool with one `msg` string argument.
+    fn msg_tool() -> ToolEntry {
+        ToolEntry {
             name: "test".to_owned(),
             description: "test tool".to_owned(),
             uri: "test://uri".to_owned(),
@@ -1910,8 +1926,13 @@ mod tests {
             forward_id: None,
             labels: std::collections::HashMap::new(),
             enabled: true,
-        };
-        registry.register_tool(tool);
+        }
+    }
+
+    #[test]
+    fn register_tool_skips_injection_when_disabled() {
+        let registry = RuntimeRegistry::new();
+        registry.register_tool(msg_tool());
         let stored = registry
             .get_tool(DEFAULT_NAMESPACE, "test")
             .expect("tool should exist");
@@ -1929,25 +1950,7 @@ mod tests {
     fn register_tool_injects_when_enabled() {
         let registry = RuntimeRegistry::new();
         registry.enable_request_id_injection();
-        let tool = ToolEntry {
-            name: "test".to_owned(),
-            description: "test tool".to_owned(),
-            uri: "test://uri".to_owned(),
-            type_: "test".to_owned(),
-            mcp: Default::default(),
-            input_schema: serde_json::json!({
-                "type": "object",
-                "properties": {
-                    "msg": {"type": "string"}
-                }
-            }),
-            namespace: None,
-            id: None,
-            forward_id: None,
-            labels: std::collections::HashMap::new(),
-            enabled: true,
-        };
-        registry.register_tool(tool);
+        registry.register_tool(msg_tool());
         let stored = registry
             .get_tool(DEFAULT_NAMESPACE, "test")
             .expect("tool should exist");
@@ -2437,6 +2440,41 @@ mod tests {
         release_first: Mutex<std::sync::mpsc::Receiver<()>>,
     }
 
+    impl BlockingBackend {
+        fn new(
+            first_entered: std::sync::mpsc::Sender<()>,
+            release_first: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
+            Self {
+                calls: std::sync::atomic::AtomicUsize::new(0),
+                active: std::sync::atomic::AtomicUsize::new(0),
+                max_active: std::sync::atomic::AtomicUsize::new(0),
+                snapshots: Mutex::new(Vec::new()),
+                first_entered,
+                release_first: Mutex::new(release_first),
+            }
+        }
+    }
+
+    /// Assert that the worker saved one snapshot at a time, and coalesced the
+    /// two later snapshots into one that holds all three tools.
+    fn assert_coalesced_snapshots(backend: &BlockingBackend) {
+        let snapshots = backend.snapshots.lock().expect("snapshot lock");
+        assert_eq!(backend.max_active.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "worker should coalesce pending snapshots"
+        );
+        let final_names: Vec<_> = snapshots
+            .last()
+            .into_iter()
+            .flat_map(|snapshot| snapshot.tools.iter().map(|tool| tool.name.as_str()))
+            .collect();
+        assert_eq!(final_names.len(), 3);
+        assert!(final_names.contains(&"third-tool"));
+    }
+
     impl PersistenceBackend for BlockingBackend {
         fn load(&self) -> Result<RegistrySnapshot, PersistenceError> {
             Ok(RegistrySnapshot::default())
@@ -2477,14 +2515,7 @@ mod tests {
     fn persistence_coalesces_pending_snapshots_and_flushes_latest_generation() {
         let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
         let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
-        let backend = Arc::new(BlockingBackend {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-            active: std::sync::atomic::AtomicUsize::new(0),
-            max_active: std::sync::atomic::AtomicUsize::new(0),
-            snapshots: Mutex::new(Vec::new()),
-            first_entered: first_entered_tx,
-            release_first: Mutex::new(release_first_rx),
-        });
+        let backend = Arc::new(BlockingBackend::new(first_entered_tx, release_first_rx));
         let registry = RuntimeRegistry::with_persistence(backend.clone());
 
         registry.register_tool(sample_tool());
@@ -2505,20 +2536,7 @@ mod tests {
         assert!(release_first_tx.send(()).is_ok());
         assert!(registry.flush_persistence(Duration::from_secs(2)).is_ok());
 
-        let snapshots = backend.snapshots.lock().expect("snapshot lock");
-        assert_eq!(backend.max_active.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            snapshots.len(),
-            2,
-            "worker should coalesce pending snapshots"
-        );
-        let final_names: Vec<_> = snapshots
-            .last()
-            .into_iter()
-            .flat_map(|snapshot| snapshot.tools.iter().map(|tool| tool.name.as_str()))
-            .collect();
-        assert_eq!(final_names.len(), 3);
-        assert!(final_names.contains(&"third-tool"));
+        assert_coalesced_snapshots(&backend);
         assert_eq!(
             registry.persistence_status().last_successful_generation,
             Some(3)
@@ -2631,10 +2649,9 @@ mod tests {
         move |agent| agent.labels.get("owner").map(String::as_str) == Some(owner)
     }
 
-    #[test]
-    fn snapshot_keeps_runtime_data_and_drops_static_and_discovered_data() {
-        let backend = Arc::new(Backend(Mutex::new(String::new())));
-        let registry = RuntimeRegistry::with_persistence(backend.clone());
+    /// Register a static and a runtime forward, a direct tool, and discovered
+    /// tools of which some are disabled.
+    fn register_runtime_and_static_data(registry: &RuntimeRegistry) {
         registry.register_forward(ForwardEntry {
             is_static: true,
             ..sample_forward("from-config", None)
@@ -2655,6 +2672,13 @@ mod tests {
         assert!(registry.set_tool_enabled(DEFAULT_NAMESPACE, "config-disabled", false));
         registry.register_tool(owned_tool("moved", "other", "from-api"));
         assert!(registry.set_tool_enabled("other", "moved", false));
+    }
+
+    #[test]
+    fn snapshot_keeps_runtime_data_and_drops_static_and_discovered_data() {
+        let backend = Arc::new(Backend(Mutex::new(String::new())));
+        let registry = RuntimeRegistry::with_persistence(backend.clone());
+        register_runtime_and_static_data(&registry);
         registry
             .flush_persistence(Duration::from_secs(2))
             .expect("persisted");
@@ -2685,6 +2709,28 @@ mod tests {
         );
     }
 
+    /// Replace a forward with `target`, discovered with `tools` only.
+    fn replace_forward_with_tools(
+        registry: &RuntimeRegistry,
+        target: ForwardEntry,
+        tools: Vec<ToolEntry>,
+    ) {
+        let request = registry.begin_forward_registration(target, true).unwrap();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools,
+                        resources: vec![],
+                        prompts: vec![],
+                    },
+                }),
+            )
+            .unwrap();
+    }
+
     #[test]
     fn forward_publication_persists_the_new_registration_and_disabled_overrides() {
         let backend = Arc::new(Backend(Mutex::new(String::new())));
@@ -2696,21 +2742,8 @@ mod tests {
 
         let mut target = sample_forward("remote", Some("moved"));
         target.address = "https://replacement.example.com/mcp".to_owned();
-        let request = registry.begin_forward_registration(target, true).unwrap();
         tool.description = "replacement".to_owned();
-        registry
-            .publish_forward_discovery(
-                request,
-                Ok(DiscoveredForward {
-                    server_info: None,
-                    capabilities: ForwardCapabilities {
-                        tools: vec![tool],
-                        resources: vec![],
-                        prompts: vec![],
-                    },
-                }),
-            )
-            .unwrap();
+        replace_forward_with_tools(&registry, target, vec![tool]);
         registry.flush_persistence(Duration::from_secs(2)).unwrap();
 
         let snapshot = backend.load().unwrap();
@@ -2840,58 +2873,28 @@ mod tests {
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "namespace isolation and persistence recovery fixtures"
-    )]
-    fn agents_are_isolated_updated_live_and_recovered_from_snapshots() {
-        let backend = Arc::new(Backend(Mutex::new(String::new())));
-        let registry = RuntimeRegistry::with_persistence(backend.clone());
-        let mut agent: wanaku_types::agents::AgentEntry =
-            serde_json::from_str(r#"{"name":"worker","address":"http://first.example/rpc"}"#)
-                .expect("agent");
-        assert!(registry.save_agent(agent.clone(), false).expect("create"));
-        assert!(
-            !registry
-                .save_agent(agent.clone(), false)
-                .expect("duplicate")
-        );
-        agent.namespace = "blue".to_owned();
-        assert!(
-            registry
-                .save_agent(agent.clone(), false)
-                .expect("other namespace")
-        );
-        agent.address = "https://second.example/rpc".to_owned();
-        assert!(registry.save_agent(agent.clone(), true).expect("update"));
+    /// The stored address of the `worker` agent in a namespace.
+    fn worker_address(registry: &RuntimeRegistry, namespace: &str) -> String {
+        registry
+            .get_agent(namespace, "worker")
+            .expect("worker agent")
+            .address
+    }
+
+    /// Checks that the updated blue worker is live and the default worker is unchanged.
+    fn assert_live_update_is_isolated(registry: &RuntimeRegistry) {
+        let endpoint = registry
+            .agent_endpoint("blue", "worker", false)
+            .expect("endpoint");
+        assert_eq!(&*endpoint.upstream.address, "second.example:443");
         assert_eq!(
-            &*registry
-                .agent_endpoint("blue", "worker", false)
-                .expect("endpoint")
-                .upstream
-                .address,
-            "second.example:443"
-        );
-        assert_eq!(
-            registry
-                .get_agent("default", "worker")
-                .expect("isolated agent")
-                .address,
+            worker_address(registry, "default"),
             "http://first.example/rpc"
         );
-        agent.address = "file:///tmp/invalid".to_owned();
-        assert!(registry.save_agent(agent, true).is_err());
-        assert_eq!(
-            registry
-                .get_agent("blue", "worker")
-                .expect("preserved agent")
-                .address,
-            "https://second.example/rpc"
-        );
-        registry
-            .flush_persistence(Duration::from_secs(2))
-            .expect("persisted");
+    }
+
+    /// Loads the persisted agents into a new registry and checks them.
+    fn assert_agents_recovered(backend: Arc<Backend>) {
         let recovered = RuntimeRegistry::with_persistence(backend);
         recovered.load_persisted();
         assert_eq!(recovered.list_agents().len(), 2);
@@ -2899,6 +2902,35 @@ mod tests {
         assert!(recovered.remove_agent("blue", "worker"));
         assert!(recovered.agent_endpoint("blue", "worker", false).is_none());
         assert!(recovered.get_agent("default", "worker").is_some());
+    }
+
+    #[test]
+    fn agents_are_isolated_updated_live_and_recovered_from_snapshots() {
+        let backend = Arc::new(Backend(Mutex::new(String::new())));
+        let registry = RuntimeRegistry::with_persistence(backend.clone());
+        let mut agent: wanaku_types::agents::AgentEntry =
+            serde_json::from_str(r#"{"name":"worker","address":"http://first.example/rpc"}"#)
+                .expect("agent");
+        let save = |agent: &wanaku_types::agents::AgentEntry, replace| {
+            registry.save_agent(agent.clone(), replace).expect("save")
+        };
+        assert!(save(&agent, false));
+        assert!(!save(&agent, false));
+        agent.namespace = "blue".to_owned();
+        assert!(save(&agent, false));
+        agent.address = "https://second.example/rpc".to_owned();
+        assert!(save(&agent, true));
+        assert_live_update_is_isolated(&registry);
+        agent.address = "file:///tmp/invalid".to_owned();
+        assert!(registry.save_agent(agent, true).is_err());
+        assert_eq!(
+            worker_address(&registry, "blue"),
+            "https://second.example/rpc"
+        );
+        registry
+            .flush_persistence(Duration::from_secs(2))
+            .expect("persisted");
+        assert_agents_recovered(backend);
         let old: RegistrySnapshot = serde_json::from_str("{}").expect("old snapshot");
         assert!(old.agents.is_empty());
     }

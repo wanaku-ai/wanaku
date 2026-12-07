@@ -361,10 +361,6 @@ impl RuntimeRegistry {
             .retain(|_, entry| entry.forward_id.as_deref() != Some(forward_id));
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "replace all three capability kinds in one publication"
-    )]
     fn replace_forward_capabilities(
         &self,
         target: &mut ForwardEntry,
@@ -374,10 +370,36 @@ impl RuntimeRegistry {
         let namespace = namespace(target);
         let capabilities = discovered.capabilities;
         let mut skipped = Vec::new();
+        let tools = self.prepare_tools(forward_id, namespace, capabilities.tools, &mut skipped);
+        let resources =
+            self.prepare_resources(forward_id, namespace, capabilities.resources, &mut skipped);
+        let prompts =
+            self.prepare_prompts(forward_id, namespace, capabilities.prompts, &mut skipped);
+        target.status_message = skipped_status(namespace, &skipped);
+        target.server_info = discovered.server_info;
+        target.available = true;
+        let _publication = self.lock_forward_publication();
+        let counts = PublishedCounts {
+            tools: tools.apply(&self.tools),
+            resources: resources.apply(&self.resources),
+            prompts: prompts.apply(&self.prompts),
+        };
+        self.insert_forward(target.clone());
+        counts
+    }
+
+    /// Prepares the discovered tools of a forward for publication.
+    fn prepare_tools(
+        &self,
+        forward_id: &str,
+        namespace: &str,
+        tools: Vec<ToolEntry>,
+        skipped: &mut Vec<String>,
+    ) -> InventoryUpdate<ToolEntry> {
         let inject = self.inject_request_id.load(Ordering::Relaxed);
-        let tools = Inventory::new(&self.tools, "tool", forward_id, namespace).prepare(
-            capabilities.tools,
-            &mut skipped,
+        Inventory::new(&self.tools, "tool", forward_id, namespace).prepare(
+            tools,
+            skipped,
             |tool| (&tool.name, tool.forward_id.as_deref(), tool.enabled),
             |tool, enabled| {
                 tool.forward_id = Some(forward_id.to_owned());
@@ -387,10 +409,20 @@ impl RuntimeRegistry {
                     inject_request_id_arg(&mut tool.input_schema);
                 }
             },
-        );
-        let resources = Inventory::new(&self.resources, "resource", forward_id, namespace).prepare(
-            capabilities.resources,
-            &mut skipped,
+        )
+    }
+
+    /// Prepares the discovered resources of a forward for publication.
+    fn prepare_resources(
+        &self,
+        forward_id: &str,
+        namespace: &str,
+        resources: Vec<ResourceEntry>,
+        skipped: &mut Vec<String>,
+    ) -> InventoryUpdate<ResourceEntry> {
+        Inventory::new(&self.resources, "resource", forward_id, namespace).prepare(
+            resources,
+            skipped,
             |resource| {
                 (
                     &resource.name,
@@ -403,28 +435,27 @@ impl RuntimeRegistry {
                 resource.namespace = Some(namespace.to_owned());
                 resource.enabled = enabled;
             },
-        );
-        let prompts = Inventory::new(&self.prompts, "prompt", forward_id, namespace).prepare(
-            capabilities.prompts,
-            &mut skipped,
+        )
+    }
+
+    /// Prepares the discovered prompts of a forward for publication.
+    fn prepare_prompts(
+        &self,
+        forward_id: &str,
+        namespace: &str,
+        prompts: Vec<PromptEntry>,
+        skipped: &mut Vec<String>,
+    ) -> InventoryUpdate<PromptEntry> {
+        Inventory::new(&self.prompts, "prompt", forward_id, namespace).prepare(
+            prompts,
+            skipped,
             |prompt| (&prompt.name, prompt.forward_id.as_deref(), prompt.enabled),
             |prompt, enabled| {
                 prompt.forward_id = Some(forward_id.to_owned());
                 prompt.namespace = Some(namespace.to_owned());
                 prompt.enabled = enabled;
             },
-        );
-        target.status_message = skipped_status(namespace, &skipped);
-        target.server_info = discovered.server_info;
-        target.available = true;
-        let _publication = self.lock_forward_publication();
-        let counts = PublishedCounts {
-            tools: tools.apply(&self.tools),
-            resources: resources.apply(&self.resources),
-            prompts: prompts.apply(&self.prompts),
-        };
-        self.insert_forward(target.clone());
-        counts
+        )
     }
 }
 
