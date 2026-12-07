@@ -223,22 +223,8 @@ impl ExternalScanner {
         kind: ContentKind,
         content: &Value,
     ) -> Result<Option<Finding>, &'static str> {
-        #[derive(serde::Serialize)]
-        struct Request<'a> {
-            kind: ContentKind,
-            content: &'a Value,
-        }
-
-        let mut body = Vec::new();
-        serde_json::to_writer(
-            LimitedWriter {
-                inner: &mut body,
-                remaining: MAX_SCAN_BYTES,
-            },
-            &Request { kind, content },
-        )
-        .map_err(|_| "scanner_request_size_limit")?;
-        let mut response = self
+        let body = scan_request_body(kind, content)?;
+        let response = self
             .client
             .post(self.url.clone())
             .header(http::header::CONTENT_TYPE, "application/json")
@@ -249,13 +235,7 @@ impl ExternalScanner {
         if !response.status().is_success() {
             return Err("scanner_unavailable");
         }
-        let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await.map_err(scanner_http_failure)? {
-            if chunk.len() > MAX_SCANNER_REPLY - bytes.len() {
-                return Err("scanner_reply_size_limit");
-            }
-            bytes.extend_from_slice(&chunk);
-        }
+        let bytes = read_scanner_reply(response).await?;
         let reply: ExternalReply =
             serde_json::from_slice(&bytes).map_err(|_| "invalid_scanner_reply")?;
         Ok(reply.matched.then(|| Finding {
@@ -265,6 +245,38 @@ impl ExternalScanner {
             action: self.config.action,
         }))
     }
+}
+
+/// Serialize the scanner request, limited to `MAX_SCAN_BYTES`.
+fn scan_request_body(kind: ContentKind, content: &Value) -> Result<Vec<u8>, &'static str> {
+    #[derive(serde::Serialize)]
+    struct Request<'a> {
+        kind: ContentKind,
+        content: &'a Value,
+    }
+
+    let mut body = Vec::new();
+    serde_json::to_writer(
+        LimitedWriter {
+            inner: &mut body,
+            remaining: MAX_SCAN_BYTES,
+        },
+        &Request { kind, content },
+    )
+    .map_err(|_| "scanner_request_size_limit")?;
+    Ok(body)
+}
+
+/// Read the scanner reply, limited to `MAX_SCANNER_REPLY`.
+async fn read_scanner_reply(mut response: reqwest::Response) -> Result<Vec<u8>, &'static str> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(scanner_http_failure)? {
+        if chunk.len() > MAX_SCANNER_REPLY - bytes.len() {
+            return Err("scanner_reply_size_limit");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn scanner_http_failure(error: reqwest::Error) -> &'static str {
@@ -285,27 +297,13 @@ fn response_structure(kind: ContentKind, tool_error: bool, content: &Value) -> V
         kind
     };
     match kind {
-        ContentKind::ToolResult => {
-            for item in array_items(&mut structure, "content") {
-                mask_content_text(item);
-            }
-            if let Some(value) = structure.get_mut("structuredContent") {
-                mask_payload_strings(value);
-            }
-        }
+        ContentKind::ToolResult => mask_tool_result(&mut structure),
         ContentKind::ResourceContents => {
             for item in array_items(&mut structure, "contents") {
                 mask_text(item, "/text");
             }
         }
-        ContentKind::PromptContents => {
-            mask_text(&mut structure, "/description");
-            for message in array_items(&mut structure, "messages") {
-                if let Some(item) = message.get_mut("content") {
-                    mask_content_text(item);
-                }
-            }
-        }
+        ContentKind::PromptContents => mask_prompt_contents(&mut structure),
         ContentKind::UpstreamError => {
             mask_text(&mut structure, "/message");
             if let Some(data) = structure.get_mut("data") {
@@ -315,6 +313,24 @@ fn response_structure(kind: ContentKind, tool_error: bool, content: &Value) -> V
         ContentKind::ToolArguments => {}
     }
     structure
+}
+
+fn mask_tool_result(structure: &mut Value) {
+    for item in array_items(structure, "content") {
+        mask_content_text(item);
+    }
+    if let Some(value) = structure.get_mut("structuredContent") {
+        mask_payload_strings(value);
+    }
+}
+
+fn mask_prompt_contents(structure: &mut Value) {
+    mask_text(structure, "/description");
+    for message in array_items(structure, "messages") {
+        if let Some(item) = message.get_mut("content") {
+            mask_content_text(item);
+        }
+    }
 }
 
 fn array_items<'a>(content: &'a mut Value, field: &str) -> impl Iterator<Item = &'a mut Value> {
@@ -363,11 +379,33 @@ impl Scanner {
         content: &Value,
         external_allowed: bool,
     ) -> Inspection {
-        let mut inspection = Inspection::default();
         // An MCP tool-level error has a result envelope. Apply both sets of
         // local rules before any redaction changes the evidence.
         let tool_error = kind == ContentKind::UpstreamError
             && content.get("isError").and_then(Value::as_bool) == Some(true);
+        let mut inspection = self.inspect_locally(kind, content, tool_error);
+        if let Some((external, scan_kind)) =
+            self.external_scan(kind, tool_error, external_allowed, &inspection)
+        {
+            let candidate = inspection.replacement.as_ref().unwrap_or(content);
+            match external.scan(scan_kind, candidate).await {
+                Ok(finding) => inspection.findings.extend(finding),
+                Err(reason) => {
+                    inspection.failure = Some(InspectionFailure {
+                        scanner: EXTERNAL_SCANNER,
+                        scanner_id: Some(external.config.id.clone()),
+                        reason,
+                    });
+                }
+            }
+        }
+        inspection
+    }
+
+    /// Apply the local rules, then block a redaction that changes the
+    /// response structure.
+    fn inspect_locally(&self, kind: ContentKind, content: &Value, tool_error: bool) -> Inspection {
+        let mut inspection = Inspection::default();
         for rule in self.rules.iter().filter(|rule| {
             rule.kind == kind || (tool_error && rule.kind == ContentKind::ToolResult)
         }) {
@@ -394,26 +432,26 @@ impl Scanner {
                 action: IntegrityAction::Block,
             });
         }
-        if let Some(external) = self.external.as_ref().filter(|_| {
-            external_allowed && finding_action(&inspection) < IntegrityAction::RequireApproval
-        }) && let Some(scan_kind) = [Some(kind), tool_error.then_some(ContentKind::ToolResult)]
+        inspection
+    }
+
+    /// Return the external scanner and the content kind to send to it, when
+    /// the external scan applies.
+    fn external_scan(
+        &self,
+        kind: ContentKind,
+        tool_error: bool,
+        external_allowed: bool,
+        inspection: &Inspection,
+    ) -> Option<(&ExternalScanner, ContentKind)> {
+        let external = self.external.as_ref().filter(|_| {
+            external_allowed && finding_action(inspection) < IntegrityAction::RequireApproval
+        })?;
+        let scan_kind = [Some(kind), tool_error.then_some(ContentKind::ToolResult)]
             .into_iter()
             .flatten()
-            .find(|kind| external.config.kinds.contains(kind))
-        {
-            let candidate = inspection.replacement.as_ref().unwrap_or(content);
-            match external.scan(scan_kind, candidate).await {
-                Ok(finding) => inspection.findings.extend(finding),
-                Err(reason) => {
-                    inspection.failure = Some(InspectionFailure {
-                        scanner: EXTERNAL_SCANNER,
-                        scanner_id: Some(external.config.id.clone()),
-                        reason,
-                    });
-                }
-            }
-        }
-        inspection
+            .find(|kind| external.config.kinds.contains(kind))?;
+        Some((external, scan_kind))
     }
 }
 
@@ -503,31 +541,40 @@ impl HttpFilter for IntegrityFilter {
         if !is_tool_call {
             return Ok(FilterAction::Continue);
         }
-        let mut request = body
-            .as_ref()
-            .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
-        let empty = json!({});
-        let arguments = request
-            .as_ref()
-            .map(|request| request.pointer("/params/arguments").unwrap_or(&empty));
-        match inspect(ctx, ContentKind::ToolArguments, arguments, true).await {
-            Applied::Reject(action) => {
-                let id =
-                    crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
-                return Ok(reject(&id, action));
-            }
-            Applied::Replace(replacement) => {
-                if let Some(request) = request.as_mut()
-                    && let Some(arguments) = request.pointer_mut("/params/arguments")
-                {
-                    *arguments = replacement;
-                    *body = Some(Bytes::from(request.to_string()));
-                }
-            }
-            Applied::Pass => {}
-        }
-        Ok(FilterAction::Continue)
+        Ok(inspect_request_arguments(ctx, body).await)
     }
+}
+
+/// Inspect the `tools/call` arguments in the request body. A redaction
+/// rewrites the body.
+async fn inspect_request_arguments(
+    ctx: &HttpFilterContext<'_>,
+    body: &mut Option<Bytes>,
+) -> FilterAction {
+    let mut request = body
+        .as_ref()
+        .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok());
+    let empty = json!({});
+    let arguments = request
+        .as_ref()
+        .map(|request| request.pointer("/params/arguments").unwrap_or(&empty));
+    match inspect(ctx, ContentKind::ToolArguments, arguments, true).await {
+        Applied::Reject(action) => {
+            let id =
+                crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+            return reject(&id, action);
+        }
+        Applied::Replace(replacement) => {
+            if let Some(request) = request.as_mut()
+                && let Some(arguments) = request.pointer_mut("/params/arguments")
+            {
+                *arguments = replacement;
+                *body = Some(Bytes::from(request.to_string()));
+            }
+        }
+        Applied::Pass => {}
+    }
+    FilterAction::Continue
 }
 
 fn finding_action(inspection: &Inspection) -> IntegrityAction {
@@ -554,22 +601,7 @@ async fn inspect(
     let Some(scanner) = ctx.extensions.get::<Arc<Scanner>>() else {
         return Applied::Pass;
     };
-    let governance = ctx.extensions.get::<GovernanceConfig>();
-    let concrete = ctx
-        .get_metadata(crate::NAMESPACE_METADATA_KEY)
-        .unwrap_or(DEFAULT_NAMESPACE);
-    let scopes: Vec<_> = std::iter::once(concrete)
-        .chain(ctx.get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY))
-        .map(|namespace| {
-            (
-                namespace,
-                governance.map_or_else(GovernancePosture::default, |config| {
-                    config.resolve(namespace)
-                }),
-            )
-        })
-        .filter(|(_, posture)| posture.mode != EnforcementMode::Disabled)
-        .collect();
+    let scopes = enforced_scopes(ctx);
     if scopes.is_empty() {
         return Applied::Pass;
     }
@@ -592,6 +624,32 @@ async fn inspect(
         effective = effective.max(action);
         record(ctx, namespace, kind, &inspection, action);
     }
+    applied(effective, inspection)
+}
+
+/// The request namespace and its virtual namespace, each with its governance
+/// posture. Namespaces whose integrity enforcement is disabled are left out.
+fn enforced_scopes<'a>(ctx: &'a HttpFilterContext<'_>) -> Vec<(&'a str, GovernancePosture)> {
+    let governance = ctx.extensions.get::<GovernanceConfig>();
+    let concrete = ctx
+        .get_metadata(crate::NAMESPACE_METADATA_KEY)
+        .unwrap_or(DEFAULT_NAMESPACE);
+    std::iter::once(concrete)
+        .chain(ctx.get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY))
+        .map(|namespace| {
+            (
+                namespace,
+                governance.map_or_else(GovernancePosture::default, |config| {
+                    config.resolve(namespace)
+                }),
+            )
+        })
+        .filter(|(_, posture)| posture.mode != EnforcementMode::Disabled)
+        .collect()
+}
+
+/// Turn the effective action of an inspection into its outcome.
+fn applied(effective: IntegrityAction, inspection: Inspection) -> Applied {
     match effective {
         IntegrityAction::RequireApproval | IntegrityAction::Block => Applied::Reject(effective),
         IntegrityAction::Redact => inspection
@@ -619,15 +677,9 @@ fn record(
     let Some(store) = ctx.extensions.get::<AuditHandle>() else {
         return;
     };
-    let decision = match action {
-        IntegrityAction::Block | IntegrityAction::RequireApproval => AuditDecision::Block,
-        _ if inspection.failure.is_some() => AuditDecision::Error,
-        IntegrityAction::Allow => AuditDecision::Allow,
-        _ => AuditDecision::Observed,
-    };
     let mut event = AuditEvent::new(
         AuditCategory::Decision,
-        decision,
+        audit_decision(action, inspection),
         ctx.get_metadata(crate::MCP_METHOD_KEY).unwrap_or("mcp"),
         "mcp_content_integrity",
         "MCP content inspection completed.",
@@ -640,6 +692,16 @@ fn record(
     } else if let Some(id) = &event.request_id {
         event.correlation_id.clone_from(id);
     }
+    add_inspection_attributes(&mut event, kind, inspection, action);
+    store.record(event);
+}
+
+fn add_inspection_attributes(
+    event: &mut AuditEvent,
+    kind: ContentKind,
+    inspection: &Inspection,
+    action: IntegrityAction,
+) {
     event.attributes.insert("content_kind".into(), json!(kind));
     event
         .attributes
@@ -650,7 +712,15 @@ fn record(
             .attributes
             .insert("scanner_failure".into(), json!(failure));
     }
-    store.record(event);
+}
+
+const fn audit_decision(action: IntegrityAction, inspection: &Inspection) -> AuditDecision {
+    match action {
+        IntegrityAction::Block | IntegrityAction::RequireApproval => AuditDecision::Block,
+        _ if inspection.failure.is_some() => AuditDecision::Error,
+        IntegrityAction::Allow => AuditDecision::Allow,
+        _ => AuditDecision::Observed,
+    }
 }
 
 fn reject(id: &Value, action: IntegrityAction) -> FilterAction {
@@ -687,6 +757,35 @@ pub(crate) async fn inspect_mapped_arguments(
     Ok(())
 }
 
+/// The content kind and the envelope field that a response inspection reads.
+/// An upstream error and an MCP tool-level error are inspected as upstream
+/// errors.
+fn inspected_part(kind: ContentKind, envelope: &Value) -> (ContentKind, &'static str) {
+    if envelope.get("error").is_some() {
+        (ContentKind::UpstreamError, "error")
+    } else if kind == ContentKind::ToolResult
+        && envelope.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
+    {
+        (ContentKind::UpstreamError, "result")
+    } else {
+        (kind, "result")
+    }
+}
+
+/// Inspect a response whose body is not JSON. The inspection records the
+/// failure, and the posture decides whether the response is rejected.
+async fn inspect_unparsed_response(
+    ctx: &HttpFilterContext<'_>,
+    kind: ContentKind,
+    response: praxis_filter::Rejection,
+) -> FilterAction {
+    if let Applied::Reject(action) = inspect(ctx, kind, None, true).await {
+        let id = crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+        return reject(&id, action);
+    }
+    FilterAction::Reject(response)
+}
+
 pub(crate) async fn inspect_response(
     ctx: &HttpFilterContext<'_>,
     kind: ContentKind,
@@ -703,22 +802,9 @@ pub(crate) async fn inspect_response(
         .as_ref()
         .and_then(|bytes| serde_json::from_slice::<Value>(bytes).ok())
     else {
-        if let Applied::Reject(action) = inspect(ctx, kind, None, true).await {
-            let id =
-                crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
-            return reject(&id, action);
-        }
-        return FilterAction::Reject(response);
+        return inspect_unparsed_response(ctx, kind, response).await;
     };
-    let (kind, key) = if envelope.get("error").is_some() {
-        (ContentKind::UpstreamError, "error")
-    } else if kind == ContentKind::ToolResult
-        && envelope.pointer("/result/isError").and_then(Value::as_bool) == Some(true)
-    {
-        (ContentKind::UpstreamError, "result")
-    } else {
-        (kind, "result")
-    };
+    let (kind, key) = inspected_part(kind, &envelope);
     match inspect(ctx, kind, envelope.get(key), true).await {
         Applied::Pass => {}
         Applied::Replace(replacement) => {
@@ -811,34 +897,44 @@ mod tests {
         scanner.url = format!("http://{}", listener.local_addr().unwrap())
             .parse()
             .unwrap();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut reader = BufReader::new(&mut stream);
-            let mut length = 0;
-            loop {
-                let mut line = String::new();
-                assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-                if line == "\r\n" {
-                    break;
-                }
-                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
-                    length = value.trim().parse().unwrap();
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).await.unwrap();
-            let request = serde_json::from_slice(&body).unwrap();
-            let length = reply.len() + usize::from(stall);
-            let headers =
-                format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
-            stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(&reply).await.unwrap();
-            if stall {
-                tokio::time::sleep(Duration::from_secs(1)).await;
-            }
-            request
-        });
+        let server = tokio::spawn(serve_scanner_reply(listener, reply, stall));
         (scanner, server)
+    }
+
+    /// Accept one scanner request, answer it with `reply`, and return the
+    /// request body. With `stall`, the reply announces one more byte than it
+    /// sends and the connection stays open for a second.
+    async fn serve_scanner_reply(listener: TcpListener, reply: Vec<u8>, stall: bool) -> Value {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let request = read_json_request(&mut reader).await;
+        let length = reply.len() + usize::from(stall);
+        let headers =
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n");
+        stream.write_all(headers.as_bytes()).await.unwrap();
+        stream.write_all(&reply).await.unwrap();
+        if stall {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        request
+    }
+
+    /// Read the headers of an HTTP request, then its JSON body.
+    async fn read_json_request<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Value {
+        let mut length = 0;
+        loop {
+            let mut line = String::new();
+            assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        let mut body = vec![0; length];
+        reader.read_exact(&mut body).await.unwrap();
+        serde_json::from_slice(&body).unwrap()
     }
 
     #[tokio::test]
@@ -868,9 +964,11 @@ mod tests {
         assert_eq!(sent["content"], body["result"]);
     }
 
-    #[tokio::test]
-    async fn response_redaction_preserves_mcp_and_json_rpc_structure() {
-        for (kind, key, content, editable, protected) in [
+    /// For each content kind: the envelope key, the content, a payload field
+    /// that redaction can edit, and a structural field that it must not edit.
+    fn redaction_structure_cases()
+    -> [(ContentKind, &'static str, Value, &'static str, &'static str); 4] {
+        [
             (
                 ContentKind::ToolResult,
                 "result",
@@ -899,21 +997,32 @@ mod tests {
                 "/message",
                 "/code",
             ),
-        ] {
+        ]
+    }
+
+    /// A scanner with one rule that redacts the field at `pointer`.
+    fn field_redaction_scanner(kind: ContentKind, pointer: &str) -> Arc<Scanner> {
+        Arc::new(Scanner {
+            rules: vec![Rule {
+                id: "test".into(),
+                kind,
+                action: IntegrityAction::Redact,
+                pointer: pointer.into(),
+                check: Check::Field,
+            }],
+            external: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn response_redaction_preserves_mcp_and_json_rpc_structure() {
+        for (kind, key, content, editable, protected) in redaction_structure_cases() {
             let req = request(&[]);
             let invoker = RecordingInvoker::succeeding(json!({}));
             let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry(None, None), &invoker);
             for (pointer, blocked) in [(editable, false), (protected, true)] {
-                ctx.extensions.insert(Arc::new(Scanner {
-                    rules: vec![Rule {
-                        id: "test".into(),
-                        kind,
-                        action: IntegrityAction::Redact,
-                        pointer: pointer.into(),
-                        check: Check::Field,
-                    }],
-                    external: None,
-                }));
+                ctx.extensions
+                    .insert(field_redaction_scanner(kind, pointer));
                 let mut original = json!({"jsonrpc":"2.0","id":7});
                 original[key] = content.clone();
                 let action = FilterAction::Reject(crate::response::json_response(Bytes::from(
@@ -931,6 +1040,27 @@ mod tests {
         }
     }
 
+    fn governance(mode: EnforcementMode, on_failure: FailureBehavior) -> GovernanceConfig {
+        GovernanceConfig {
+            default: GovernancePosture {
+                mode,
+                on_failure,
+                ..GovernancePosture::default()
+            },
+            ..GovernanceConfig::default()
+        }
+    }
+
+    fn latest_event(audit: &InMemoryAuditStore) -> AuditEvent {
+        audit
+            .query(&AuditQuery {
+                limit: 1,
+                ..AuditQuery::default()
+            })
+            .events
+            .remove(0)
+    }
+
     #[tokio::test]
     async fn http_scanner_failures_follow_governance_posture() {
         let req = request(&[]);
@@ -938,13 +1068,10 @@ mod tests {
         let mut ctx = filter_context(&req, crate::RESOURCES_READ, &registry(None, None), &invoker);
         let audit = Arc::new(InMemoryAuditStore::new(10));
         ctx.extensions.insert(AuditHandle::new(audit.clone()));
+        let oversized = vec![b' '; MAX_SCANNER_REPLY + 1];
         for (reply, stall, reason) in [
             (b"{".to_vec(), true, "scanner_timeout"),
-            (
-                vec![b' '; MAX_SCANNER_REPLY + 1],
-                false,
-                "scanner_reply_size_limit",
-            ),
+            (oversized, false, "scanner_reply_size_limit"),
             (b"invalid".to_vec(), false, "invalid_scanner_reply"),
         ] {
             for (mode, on_failure, blocked) in [
@@ -958,40 +1085,37 @@ mod tests {
                     rules: vec![],
                     external: Some(external),
                 }));
-                ctx.extensions.insert(GovernanceConfig {
-                    default: GovernancePosture {
-                        mode,
-                        on_failure,
-                        ..GovernancePosture::default()
-                    },
-                    ..GovernanceConfig::default()
-                });
+                ctx.extensions.insert(governance(mode, on_failure));
                 let outcome =
                     inspect(&ctx, ContentKind::ResourceContents, Some(&json!({})), true).await;
-                assert!(match outcome {
-                    Applied::Reject(IntegrityAction::Block) => blocked,
-                    Applied::Pass => !blocked,
-                    _ => false,
-                });
                 server.await.unwrap();
-                let events = audit
-                    .query(&AuditQuery {
-                        limit: 1,
-                        ..AuditQuery::default()
-                    })
-                    .events;
-                assert_eq!(events[0].attributes["scanner_failure"]["reason"], reason);
-                assert_eq!(
-                    events[0].attributes["action"],
-                    if blocked { "block" } else { "allow" }
-                );
+                assert_scanner_failure(&outcome, &audit, reason, blocked);
             }
         }
     }
 
-    #[tokio::test]
-    async fn rewrites_only_matching_argument_strings_and_audits_without_content() {
-        let filter = filter(
+    /// Assert the outcome and the audit event of a failed external scan.
+    fn assert_scanner_failure(
+        outcome: &Applied,
+        audit: &InMemoryAuditStore,
+        reason: &str,
+        blocked: bool,
+    ) {
+        assert!(match outcome {
+            Applied::Reject(IntegrityAction::Block) => blocked,
+            Applied::Pass => !blocked,
+            _ => false,
+        });
+        let event = latest_event(audit);
+        assert_eq!(event.attributes["scanner_failure"]["reason"], reason);
+        assert_eq!(
+            event.attributes["action"],
+            if blocked { "block" } else { "allow" }
+        );
+    }
+
+    fn token_redaction_filter() -> Box<dyn HttpFilter> {
+        filter(
             r"
 rules:
   - id: service_token
@@ -1004,7 +1128,40 @@ rules:
     check: {type: field}
     action: tag
 ",
+        )
+    }
+
+    /// Assert one redaction event for `canonical_id` that names the findings
+    /// and holds no argument content.
+    fn assert_redaction_audit(audit: &InMemoryAuditStore, canonical_id: &str) {
+        let events = audit
+            .query(&AuditQuery {
+                limit: 10,
+                ..AuditQuery::default()
+            })
+            .events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].request_id.as_deref(), Some(canonical_id));
+        assert_eq!(events[0].correlation_id, canonical_id);
+        assert_eq!(events[0].attributes["action"], "redact");
+        assert_eq!(
+            events[0].attributes["findings"][0]["scanner"],
+            "wanaku.local.v1"
         );
+        assert_eq!(events[0].attributes["findings"][0]["rule"], "service_token");
+        assert_eq!(events[0].attributes["findings"][1]["action"], "tag");
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains("svc_Z1234567")
+        );
+    }
+
+    const TOKEN_REQUEST: &[u8] = br#"{"jsonrpc":"2.0","id":7,"params":{"name":"echo","arguments":{"nested":["key svc_Z1234567", "svc_EXAMPLE", "a regular note"],"note":"unchanged"}}}"#;
+
+    #[tokio::test]
+    async fn rewrites_only_matching_argument_strings_and_audits_without_content() {
+        let filter = token_redaction_filter();
         let req = request(&[]);
         let invoker = RecordingInvoker::succeeding(json!({}));
         let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry(None, None), &invoker);
@@ -1016,9 +1173,7 @@ rules:
         let canonical_id = ctx.request_id().unwrap().to_owned();
         let audit = Arc::new(InMemoryAuditStore::new(10));
         ctx.extensions.insert(AuditHandle::new(audit.clone()));
-        let mut body = Some(Bytes::from_static(
-            br#"{"jsonrpc":"2.0","id":7,"params":{"name":"echo","arguments":{"nested":["key svc_Z1234567", "svc_EXAMPLE", "a regular note"],"note":"unchanged"}}}"#,
-        ));
+        let mut body = Some(Bytes::from_static(TOKEN_REQUEST));
         assert!(matches!(
             filter
                 .on_request_body(&mut ctx, &mut body, true)
@@ -1035,27 +1190,7 @@ rules:
         );
         assert_eq!(result["params"]["arguments"]["note"], "unchanged");
 
-        let events = audit
-            .query(&AuditQuery {
-                limit: 10,
-                ..AuditQuery::default()
-            })
-            .events;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].request_id.as_deref(), Some(canonical_id.as_str()));
-        assert_eq!(events[0].correlation_id, canonical_id);
-        assert_eq!(events[0].attributes["action"], "redact");
-        assert_eq!(
-            events[0].attributes["findings"][0]["scanner"],
-            "wanaku.local.v1"
-        );
-        assert_eq!(events[0].attributes["findings"][0]["rule"], "service_token");
-        assert_eq!(events[0].attributes["findings"][1]["action"], "tag");
-        assert!(
-            !serde_json::to_string(&events)
-                .unwrap()
-                .contains("svc_Z1234567")
-        );
+        assert_redaction_audit(&audit, &canonical_id);
     }
 
     #[tokio::test]
@@ -1088,9 +1223,8 @@ rules:
         assert!(invoker.calls().is_empty());
     }
 
-    #[tokio::test]
-    async fn withholds_outcomes_for_approval_and_redacts_upstream_errors() {
-        let filter = filter(
+    fn approval_and_error_filter() -> Box<dyn HttpFilter> {
+        filter(
             r"
 rules:
   - id: resource_size
@@ -1103,7 +1237,12 @@ rules:
     check: {type: field}
     action: redact
 ",
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn withholds_outcomes_for_approval_and_redacts_upstream_errors() {
+        let filter = approval_and_error_filter();
         let req = request(&[]);
         let invoker = RecordingInvoker::succeeding(json!({}));
         let mut ctx = filter_context(&req, crate::RESOURCES_READ, &registry(None, None), &invoker);
@@ -1130,9 +1269,29 @@ rules:
         assert_eq!(redacted["error"]["code"], -32603);
     }
 
-    #[tokio::test]
-    async fn external_request_limit_flows_through_effective_failure_posture() {
-        let filter = filter(
+    /// Assert three request-size failures of the `remote_test` scanner.
+    fn assert_request_size_failures(audit: &InMemoryAuditStore) {
+        let events = audit
+            .query(&AuditQuery {
+                limit: 10,
+                ..AuditQuery::default()
+            })
+            .events;
+        assert_eq!(events.len(), 3);
+        for event in events {
+            assert_eq!(
+                event.attributes["scanner_failure"]["reason"],
+                "scanner_request_size_limit"
+            );
+            assert_eq!(
+                event.attributes["scanner_failure"]["scanner_id"],
+                "remote_test"
+            );
+        }
+    }
+
+    fn remote_scanner_filter() -> Box<dyn HttpFilter> {
+        filter(
             r"
 external:
   id: remote_test
@@ -1140,7 +1299,12 @@ external:
   kinds: [resource_contents]
   action: block
 ",
-        );
+        )
+    }
+
+    #[tokio::test]
+    async fn external_request_limit_flows_through_effective_failure_posture() {
+        let filter = remote_scanner_filter();
         let req = request(&[]);
         let invoker = RecordingInvoker::succeeding(json!({}));
         let mut ctx = filter_context(&req, crate::RESOURCES_READ, &registry(None, None), &invoker);
@@ -1160,41 +1324,16 @@ external:
             Applied::Reject(IntegrityAction::Block)
         ));
 
-        for posture in [
-            GovernancePosture {
-                on_failure: FailureBehavior::Allow,
-                ..GovernancePosture::default()
-            },
-            GovernancePosture {
-                mode: EnforcementMode::Audit,
-                ..GovernancePosture::default()
-            },
+        for governance in [
+            governance(EnforcementMode::default(), FailureBehavior::Allow),
+            governance(EnforcementMode::Audit, FailureBehavior::default()),
         ] {
-            ctx.extensions.insert(GovernanceConfig {
-                default: posture,
-                ..GovernanceConfig::default()
-            });
+            ctx.extensions.insert(governance);
             assert!(matches!(
                 inspect(&ctx, ContentKind::ResourceContents, Some(&large), true).await,
                 Applied::Pass
             ));
         }
-        let events = audit
-            .query(&AuditQuery {
-                limit: 10,
-                ..AuditQuery::default()
-            })
-            .events;
-        assert_eq!(events.len(), 3);
-        for event in events {
-            assert_eq!(
-                event.attributes["scanner_failure"]["reason"],
-                "scanner_request_size_limit"
-            );
-            assert_eq!(
-                event.attributes["scanner_failure"]["scanner_id"],
-                "remote_test"
-            );
-        }
+        assert_request_size_failures(&audit);
     }
 }

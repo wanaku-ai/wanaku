@@ -67,16 +67,7 @@ impl NamespaceFilter {
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        if ctx.get_metadata(crate::MCP_METHOD_KEY).is_some()
-            && ctx
-                .extensions
-                .get::<wanaku_types::audit::McpExecutionId>()
-                .is_none()
-        {
-            let id = ctx.id_generator.generate(ctx.time_source);
-            ctx.extensions
-                .insert(wanaku_types::audit::McpExecutionId(id));
-        }
+        assign_execution_id(ctx);
         let Some(namespace) = extract_namespace(ctx.request.uri.path()).map(str::to_owned) else {
             return Ok(invalid_namespace_path(ctx));
         };
@@ -97,6 +88,20 @@ impl NamespaceFilter {
         ctx.set_metadata(NAMESPACE_METADATA_KEY, namespace);
         pin_invocation(ctx, body);
         Ok(FilterAction::Continue)
+    }
+}
+
+/// Give an MCP request an execution id, unless it already has one.
+fn assign_execution_id(ctx: &mut HttpFilterContext<'_>) {
+    if ctx.get_metadata(crate::MCP_METHOD_KEY).is_some()
+        && ctx
+            .extensions
+            .get::<wanaku_types::audit::McpExecutionId>()
+            .is_none()
+    {
+        let id = ctx.id_generator.generate(ctx.time_source);
+        ctx.extensions
+            .insert(wanaku_types::audit::McpExecutionId(id));
     }
 }
 
@@ -323,6 +328,8 @@ mod tests {
 
 #[cfg(test)]
 mod virtual_tests {
+    use std::sync::Arc;
+
     use praxis_filter::{BodyAccess, HttpFilter};
     use serde_json::json;
     use wanaku_types::registry::{BindingRegistry, PromptRegistry, ResourceRegistry, ToolRegistry};
@@ -359,6 +366,119 @@ mod virtual_tests {
         registry
     }
 
+    /// A governed method called through the virtual endpoint.
+    struct QualifiedCase {
+        method: &'static str,
+        /// The parameter that carries the identifier.
+        field: &'static str,
+        /// The identifier sent to the virtual endpoint.
+        qualified: &'static str,
+        /// The identifier the upstream receives.
+        original: &'static str,
+        terminal: Box<dyn HttpFilter>,
+    }
+
+    fn qualified_action_cases() -> [QualifiedCase; 3] {
+        let config = serde_yaml::Value::Null;
+        [
+            QualifiedCase {
+                method: crate::TOOLS_CALL,
+                field: "name",
+                qualified: "default/health-check",
+                original: "health-check",
+                terminal: crate::ToolCallFilter::from_config(&config).unwrap(),
+            },
+            QualifiedCase {
+                method: crate::RESOURCES_READ,
+                field: "uri",
+                qualified: "wanaku://default/file:///report/42",
+                original: "file:///report/42",
+                terminal: crate::ResourceReadFilter::from_config(&config).unwrap(),
+            },
+            QualifiedCase {
+                method: crate::PROMPTS_GET,
+                field: "name",
+                qualified: "default/summary",
+                original: "summary",
+                terminal: crate::PromptGetFilter::from_config(&config).unwrap(),
+            },
+        ]
+    }
+
+    /// Run the namespace filter and assert that it selects the concrete
+    /// member of the virtual namespace.
+    async fn enter_virtual_namespace(
+        namespace: &NamespaceFilter,
+        ctx: &mut HttpFilterContext<'_>,
+        body: &mut Option<Bytes>,
+    ) {
+        assert!(matches!(
+            namespace.on_request_body(ctx, body, true).await.unwrap(),
+            FilterAction::Continue
+        ));
+        assert_eq!(ctx.get_metadata(NAMESPACE_METADATA_KEY), Some("default"));
+        assert_eq!(
+            ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
+            Some("integration")
+        );
+    }
+
+    /// An invoker whose result names the report resource in every shape that
+    /// the namespace filter qualifies.
+    fn report_invoker() -> Arc<RecordingInvoker> {
+        RecordingInvoker::succeeding(json!({
+            "content":[
+                {"type":"resource_link","name":"report","uri":"file:///report/42"},
+                {"type":"resource","resource":{"uri":"file:///report/42","text":"report"}},
+                {"type":"text","text":"file:///report/42"}
+            ],
+            "messages":[{"role":"user","content":{"type":"resource","resource":{"uri":"file:///report/42","text":"report"}}}],
+            "structuredContent":{"uri":"file:///report/42"},
+            "uri":"file:///report/42", "text":"report"
+        }))
+    }
+
+    /// Assert that the response qualifies resource identifiers for the virtual
+    /// namespace, and leaves plain text and structured content unchanged.
+    fn assert_qualified_response(method: &str, qualified: &str, response: &Value) {
+        assert!(response.get("error").is_none(), "{method}: {response}");
+        let result = &response["result"];
+        if method == crate::RESOURCES_READ {
+            assert_eq!(result["contents"][0]["uri"], qualified);
+        }
+        if method == crate::TOOLS_CALL {
+            assert_eq!(
+                result["content"][0]["uri"],
+                "wanaku://default/file:///report/42"
+            );
+            assert_eq!(result["content"][0]["name"], "default/report");
+            assert_eq!(
+                result["content"][1]["resource"]["uri"],
+                "wanaku://default/file:///report/42"
+            );
+            assert_eq!(result["content"][2]["text"], "file:///report/42");
+            assert_eq!(result["structuredContent"]["uri"], "file:///report/42");
+        }
+        if method == crate::PROMPTS_GET {
+            assert_eq!(
+                result["messages"][0]["content"]["resource"]["uri"],
+                "wanaku://default/file:///report/42"
+            );
+        }
+    }
+
+    /// Assert one upstream call with the original identifier and the
+    /// credential of the concrete namespace.
+    fn assert_concrete_call(invoker: &RecordingInvoker, original: &str, method: &str) {
+        let calls = invoker.calls();
+        assert_eq!(calls.len(), 1, "{method}");
+        assert_eq!(calls[0].target, original);
+        assert_eq!(
+            calls[0].headers.get(&http::header::AUTHORIZATION).unwrap(),
+            "Bearer s3cr3t"
+        );
+    }
+
     #[tokio::test]
     async fn qualified_actions_dispatch_original_identifiers_with_concrete_credentials() {
         let registry = virtual_registry();
@@ -366,101 +486,23 @@ mod virtual_tests {
             max_body_bytes: 4096,
         };
         assert_eq!(namespace.request_body_access(), BodyAccess::ReadWrite);
-        let config = serde_yaml::Value::Null;
-        let cases = [
-            (
-                crate::TOOLS_CALL,
-                "name",
-                "default/health-check",
-                "health-check",
-                crate::ToolCallFilter::from_config(&config).unwrap(),
-            ),
-            (
-                crate::RESOURCES_READ,
-                "uri",
-                "wanaku://default/file:///report/42",
-                "file:///report/42",
-                crate::ResourceReadFilter::from_config(&config).unwrap(),
-            ),
-            (
-                crate::PROMPTS_GET,
-                "name",
-                "default/summary",
-                "summary",
-                crate::PromptGetFilter::from_config(&config).unwrap(),
-            ),
-        ];
-        for (method, field, qualified, original, terminal) in cases {
-            let invoker = RecordingInvoker::succeeding(json!({
-                "content":[
-                    {"type":"resource_link","name":"report","uri":"file:///report/42"},
-                    {"type":"resource","resource":{"uri":"file:///report/42","text":"report"}},
-                    {"type":"text","text":"file:///report/42"}
-                ],
-                "messages":[{"role":"user","content":{"type":"resource","resource":{"uri":"file:///report/42","text":"report"}}}],
-                "structuredContent":{"uri":"file:///report/42"},
-                "uri":"file:///report/42", "text":"report"
-            }));
+        for case in qualified_action_cases() {
+            let invoker = report_invoker();
             let mut req = request(&[]);
             req.uri = "/virtual-ns/integration/mcp".parse().unwrap();
-            let mut ctx = filter_context(&req, method, &registry, &invoker);
+            let mut ctx = filter_context(&req, case.method, &registry, &invoker);
             let mut value =
-                json!({"jsonrpc":"2.0", "id":7, "method":method,"params":{"arguments":{}}});
-            value["params"][field] = json!(qualified);
+                json!({"jsonrpc":"2.0", "id":7, "method":case.method,"params":{"arguments":{}}});
+            value["params"][case.field] = json!(case.qualified);
             let mut body = Some(Bytes::from(value.to_string()));
-            assert!(matches!(
-                namespace
-                    .on_request_body(&mut ctx, &mut body, true)
-                    .await
-                    .unwrap(),
-                FilterAction::Continue
-            ));
-            assert_eq!(ctx.get_metadata(NAMESPACE_METADATA_KEY), Some("default"));
-            assert_eq!(
-                ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
-                Some("integration")
-            );
-            let action = terminal
+            enter_virtual_namespace(&namespace, &mut ctx, &mut body).await;
+            let action = case
+                .terminal
                 .on_request_body(&mut ctx, &mut body, true)
                 .await
                 .unwrap();
-            let response = response_json(action);
-            assert!(response.get("error").is_none(), "{method}: {response}");
-            if method == crate::RESOURCES_READ {
-                assert_eq!(response["result"]["contents"][0]["uri"], qualified);
-            }
-            if method == crate::TOOLS_CALL {
-                assert_eq!(
-                    response["result"]["content"][0]["uri"],
-                    "wanaku://default/file:///report/42"
-                );
-                assert_eq!(response["result"]["content"][0]["name"], "default/report");
-                assert_eq!(
-                    response["result"]["content"][1]["resource"]["uri"],
-                    "wanaku://default/file:///report/42"
-                );
-                assert_eq!(
-                    response["result"]["content"][2]["text"],
-                    "file:///report/42"
-                );
-                assert_eq!(
-                    response["result"]["structuredContent"]["uri"],
-                    "file:///report/42"
-                );
-            }
-            if method == crate::PROMPTS_GET {
-                assert_eq!(
-                    response["result"]["messages"][0]["content"]["resource"]["uri"],
-                    "wanaku://default/file:///report/42"
-                );
-            }
-            let calls = invoker.calls();
-            assert_eq!(calls.len(), 1, "{method}: {response}");
-            assert_eq!(calls[0].target, original);
-            assert_eq!(
-                calls[0].headers.get(&http::header::AUTHORIZATION).unwrap(),
-                "Bearer s3cr3t"
-            );
+            assert_qualified_response(case.method, case.qualified, &response_json(action));
+            assert_concrete_call(&invoker, case.original, case.method);
         }
     }
 
