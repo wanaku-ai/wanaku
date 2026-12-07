@@ -20,7 +20,9 @@ use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::registry::{BindingRegistry, ForwardEntry};
 
 use super::audit_sink::{CredentialAuditSink, record_audit};
-use super::broker::{BrokerError, CredentialAuditRecord, CredentialBroker, ResolutionOutcome};
+use super::broker::{
+    BrokerError, BrokeredCredential, CredentialAuditRecord, CredentialBroker, ResolutionOutcome,
+};
 use super::redaction::CredentialRedactor;
 use crate::registry::RuntimeRegistry;
 
@@ -72,71 +74,105 @@ pub async fn resolve_discovery_headers(
     forward: &ForwardEntry,
     audit_sink: Option<&dyn CredentialAuditSink>,
 ) -> Result<DiscoveryExchange, DiscoveryCredentialError> {
-    let mut headers = HashMap::new();
-
     let Some(binding_id) = forward.binding_for(CredentialPurpose::Discovery) else {
         // No discovery binding configured: discover unauthenticated and redact
         // nothing.
         return Ok(DiscoveryExchange {
-            headers,
+            headers: HashMap::new(),
             redactor: CredentialRedactor::default(),
         });
     };
 
     let Some(binding) = registry.get_binding(binding_id) else {
-        // Fail closed and audit the denial: a forward that references a binding
-        // that is not registered never reaches the broker.
-        record_audit(
-            audit_sink,
-            &CredentialAuditRecord::denial(
-                binding_id,
-                forward.forward_id(),
-                CredentialPurpose::Discovery,
-                CredentialAuditRecord::REASON_BINDING_NOT_FOUND,
-            ),
-        );
-        warn!(
-            forward_id = %forward.forward_id(),
-            binding_id = %binding_id,
-            "discovery credential binding referenced by forward not found"
-        );
-        return Err(DiscoveryCredentialError::BindingNotFound);
+        return Err(binding_not_found(audit_sink, forward, binding_id));
     };
 
-    // Discovery is a forward-level operation with no governed item or per-call
-    // identity. The scope still carries the forward namespace for the resolver.
-    let scope = UseScope {
-        namespace: forward.namespace.as_deref(),
-        governed_item: None,
-        operation: None,
-        identity: None,
-    };
-
-    let brokered = match broker
+    let brokered = broker
         .broker(
             &binding,
             forward.forward_id(),
             &forward.address,
             CredentialPurpose::Discovery,
-            &scope,
+            &discovery_scope(forward),
         )
         .await
-    {
-        Ok(brokered) => brokered,
-        Err(e) => {
-            // Fail closed. The audit record is redacted (no secret material).
-            record_audit(audit_sink, &e.audit);
-            warn!(
-                forward_id = %forward.forward_id(),
-                binding_id = %e.audit.binding_id,
-                outcome = %e.audit.outcome.as_str(),
-                reason = ?e.audit.failure_reason,
-                "discovery credential brokerage failed; skipping discovery"
-            );
-            return Err(DiscoveryCredentialError::Brokerage(e));
-        }
-    };
+        .map_err(|e| brokerage_failed(audit_sink, forward, e))?;
 
+    let headers = sensitive_headers(audit_sink, forward, &brokered)
+        .ok_or(DiscoveryCredentialError::InvalidHeaderValue)?;
+
+    // The headers are built, so record the brokerage outcome now. Recording after
+    // the header loop keeps a header-rejection denial from being audited as an
+    // allowed brokerage.
+    record_audit(audit_sink, &brokered.audit);
+    log_resolved(forward, &brokered);
+
+    // Carry a redactor for the injected secret so the caller can strip it from
+    // the discovery response before persisting and serving it to agents.
+    let redactor = CredentialRedactor::from_brokered(&brokered);
+    Ok(DiscoveryExchange { headers, redactor })
+}
+
+/// Discovery is a forward-level operation with no governed item or per-call
+/// identity. The scope still carries the forward namespace for the resolver.
+fn discovery_scope(forward: &ForwardEntry) -> UseScope<'_> {
+    UseScope {
+        namespace: forward.namespace.as_deref(),
+        governed_item: None,
+        operation: None,
+        identity: None,
+    }
+}
+
+/// Fails closed and audits the denial: a forward that references a binding
+/// that is not registered never reaches the broker.
+fn binding_not_found(
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    forward: &ForwardEntry,
+    binding_id: &str,
+) -> DiscoveryCredentialError {
+    record_audit(
+        audit_sink,
+        &CredentialAuditRecord::denial(
+            binding_id,
+            forward.forward_id(),
+            CredentialPurpose::Discovery,
+            CredentialAuditRecord::REASON_BINDING_NOT_FOUND,
+        ),
+    );
+    warn!(
+        forward_id = %forward.forward_id(),
+        binding_id = %binding_id,
+        "discovery credential binding referenced by forward not found"
+    );
+    DiscoveryCredentialError::BindingNotFound
+}
+
+/// Fails closed. The audit record is redacted (no secret material).
+fn brokerage_failed(
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    forward: &ForwardEntry,
+    e: BrokerError,
+) -> DiscoveryCredentialError {
+    record_audit(audit_sink, &e.audit);
+    warn!(
+        forward_id = %forward.forward_id(),
+        binding_id = %e.audit.binding_id,
+        outcome = %e.audit.outcome.as_str(),
+        reason = ?e.audit.failure_reason,
+        "discovery credential brokerage failed; skipping discovery"
+    );
+    DiscoveryCredentialError::Brokerage(e)
+}
+
+/// Converts the brokered headers into sensitive header values.
+/// Returns `None` after it audits an invalid header value.
+fn sensitive_headers(
+    audit_sink: Option<&dyn CredentialAuditSink>,
+    forward: &ForwardEntry,
+    brokered: &BrokeredCredential,
+) -> Option<HashMap<HeaderName, HeaderValue>> {
+    let mut headers = HashMap::new();
     for header in &brokered.headers {
         let Ok(mut value) = HeaderValue::from_bytes(header.expose_value().expose_bytes()) else {
             // The brokerage succeeded but the resolved value is not a valid header
@@ -152,17 +188,15 @@ pub async fn resolve_discovery_headers(
                 header = %header.name(),
                 "brokered discovery credential produced an invalid header value"
             );
-            return Err(DiscoveryCredentialError::InvalidHeaderValue);
+            return None;
         };
         value.set_sensitive(true);
         headers.insert(header.header_name().clone(), value);
     }
+    Some(headers)
+}
 
-    // The headers are built, so record the brokerage outcome now. Recording after
-    // the header loop keeps a header-rejection denial from being audited as an
-    // allowed brokerage.
-    record_audit(audit_sink, &brokered.audit);
-
+fn log_resolved(forward: &ForwardEntry, brokered: &BrokeredCredential) {
     trace!(
         forward_id = %forward.forward_id(),
         binding_id = %brokered.audit.binding_id,
@@ -171,11 +205,6 @@ pub async fn resolve_discovery_headers(
         mechanism = %brokered.audit.mechanism,
         "resolved brokered discovery credential headers"
     );
-
-    // Carry a redactor for the injected secret so the caller can strip it from
-    // the discovery response before persisting and serving it to agents.
-    let redactor = CredentialRedactor::from_brokered(&brokered);
-    Ok(DiscoveryExchange { headers, redactor })
 }
 
 #[cfg(test)]
