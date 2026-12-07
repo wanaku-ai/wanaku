@@ -324,7 +324,7 @@ async fn wasm_dispatch_preserves_typed_arguments_results_credentials_and_target_
         .ok_or("missing audit events")?;
     assert!(
         events.iter().any(|event| event["operation"] == "tools/call"
-            && event["correlation_id"] == "wasm-host-correlation"
+            && event["request_id"] == "wasm-host-correlation"
             && event["attributes"]["concrete_namespace"] == "kafka"
             && event["attributes"]["virtual_namespace"] == "integration"),
         "{events:?}"

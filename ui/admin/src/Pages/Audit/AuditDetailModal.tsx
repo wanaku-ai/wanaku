@@ -1,5 +1,6 @@
 import { ComposedModal, ModalBody, ModalHeader, Tag } from '@carbon/react';
 import type { AuditEvent } from '../../models';
+import { RequestTimeline } from './RequestTimeline';
 import { formatAuditDate, getDecisionTagType } from './audit-utils';
 
 interface AuditDetailModalProps {
@@ -105,7 +106,13 @@ export const AuditDetailModal = ({ event, onRequestClose }: AuditDetailModalProp
           <DetailField label="Sequence" value={event.sequence} />
         </dl>
       </section>
-      {event.decision !== 'observed' && (
+      {!event.source &&
+        event.attributes.execution_correlated === true &&
+        event.protocol === 'mcp' &&
+        !event.redaction.redacted_fields.includes('/correlation_id') && (
+          <RequestTimeline correlationId={event.correlation_id} key={event.correlation_id} />
+        )}
+      {(event.decision !== 'observed' || event.category === 'routing') && (
         <section className="audit-detail__section" aria-labelledby="audit-enforcement-heading">
           <h3 id="audit-enforcement-heading">Enforcement</h3>
           <dl className="audit-detail__grid">

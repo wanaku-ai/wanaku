@@ -700,6 +700,7 @@
           {
             "name": "correlation_id",
             "in": "query",
+            "description": "Request correlation ID for a retained timeline. Results are ordered by sequence, newest first.",
             "required": false,
             "schema": {
               "type": "string"
@@ -3445,6 +3446,7 @@
         "type": "string",
         "enum": [
           "decision",
+          "routing",
           "administrative",
           "semantic"
         ]
