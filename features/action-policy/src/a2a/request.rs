@@ -73,13 +73,7 @@ pub(super) fn validate_request(
     method: &str,
     version: Version,
 ) -> Result<(), (i32, &'static str)> {
-    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
-        || !request
-            .get("id")
-            .is_some_and(|id| id.is_string() || id.is_number())
-    {
-        return Err((-32600, "A2A requires a JSON-RPC 2.0 request with an ID."));
-    }
+    validate_envelope(request)?;
     if version == Version::V1 {
         validate_v1_method(request, method)?;
     }
@@ -94,6 +88,25 @@ pub(super) fn validate_request(
         .and_then(Value::as_object)
         .ok_or((-32602, "A2A params must be an object."))?;
     validate_configuration(params, version)?;
+    validate_params(params, method, version)
+}
+
+fn validate_envelope(request: &Value) -> Result<(), (i32, &'static str)> {
+    if request.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !request
+            .get("id")
+            .is_some_and(|id| id.is_string() || id.is_number())
+    {
+        return Err((-32600, "A2A requires a JSON-RPC 2.0 request with an ID."));
+    }
+    Ok(())
+}
+
+fn validate_params(
+    params: &serde_json::Map<String, Value>,
+    method: &str,
+    version: Version,
+) -> Result<(), (i32, &'static str)> {
     match method {
         "GetTask" | "CancelTask"
             if !params
@@ -112,39 +125,10 @@ fn validate_configuration(
     params: &serde_json::Map<String, Value>,
     version: Version,
 ) -> Result<(), (i32, &'static str)> {
-    let streaming = |options: &serde_json::Map<String, Value>| {
-        ["stream", "streaming"].iter().any(|key| {
-            options
-                .get(*key)
-                .is_some_and(|value| value != &Value::Bool(false))
-        })
-    };
-    if version == Version::V1
-        && params
-            .get("configuration")
-            .and_then(Value::as_object)
-            .is_some_and(|options| {
-                options.contains_key("taskPushNotificationConfig")
-                    || options.contains_key("task_push_notification_config")
-                    || options.contains_key("pushNotificationConfig")
-            })
-    {
-        return Err((-32003, "Push notifications are not supported."));
+    if version == Version::V1 {
+        validate_v1_configuration(params)?;
     }
-    if version == Version::V1
-        && params
-            .get("configuration")
-            .is_some_and(|configuration| !configuration.is_object())
-    {
-        return Err((-32602, "A2A configuration must be an object."));
-    }
-    if streaming(params)
-        || params.get("configuration").is_some_and(|configuration| {
-            configuration.as_object().is_none_or(|options| {
-                streaming(options) || options.contains_key("pushNotificationConfig")
-            })
-        })
-    {
+    if streaming_requested(params) {
         return Err((
             if version == Version::V1 {
                 -32004
@@ -155,6 +139,45 @@ fn validate_configuration(
         ));
     }
     Ok(())
+}
+
+fn validate_v1_configuration(
+    params: &serde_json::Map<String, Value>,
+) -> Result<(), (i32, &'static str)> {
+    if params
+        .get("configuration")
+        .and_then(Value::as_object)
+        .is_some_and(|options| {
+            options.contains_key("taskPushNotificationConfig")
+                || options.contains_key("task_push_notification_config")
+                || options.contains_key("pushNotificationConfig")
+        })
+    {
+        return Err((-32003, "Push notifications are not supported."));
+    }
+    if params
+        .get("configuration")
+        .is_some_and(|configuration| !configuration.is_object())
+    {
+        return Err((-32602, "A2A configuration must be an object."));
+    }
+    Ok(())
+}
+
+fn streaming_requested(params: &serde_json::Map<String, Value>) -> bool {
+    let streaming = |options: &serde_json::Map<String, Value>| {
+        ["stream", "streaming"].iter().any(|key| {
+            options
+                .get(*key)
+                .is_some_and(|value| value != &Value::Bool(false))
+        })
+    };
+    streaming(params)
+        || params.get("configuration").is_some_and(|configuration| {
+            configuration.as_object().is_none_or(|options| {
+                streaming(options) || options.contains_key("pushNotificationConfig")
+            })
+        })
 }
 
 fn validate_message(message: Option<&Value>, version: Version) -> Result<(), (i32, &'static str)> {
@@ -181,9 +204,27 @@ fn validate_message(message: Option<&Value>, version: Version) -> Result<(), (i3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    /// The error code of a request that A2A 1.0 refuses.
+    fn v1_error(request: &Value, method: &str) -> i32 {
+        validate_request(request, method, Version::V1)
+            .expect_err("refused")
+            .0
+    }
+
+    /// Validates a 1.0 `SendMessage` with one part.
+    fn v1_message(role: &Value, part: &Value) -> Result<(), (i32, &'static str)> {
+        validate_request(&message(role, part), "SendMessage", Version::V1)
+    }
+
+    /// A 1.0 user message with one text part.
+    fn user_hello() -> Value {
+        message(&json!("ROLE_USER"), &json!({"text":"hello"}))
+    }
 
     fn message(role: &Value, part: &Value) -> Value {
-        serde_json::json!({"jsonrpc":"2.0", "id":"request", "method":"SendMessage", "params":{
+        json!({"jsonrpc":"2.0", "id":"request", "method":"SendMessage", "params":{
             "message":{"messageId":"message", "role":role, "parts":[part]}
         }})
     }
@@ -212,53 +253,32 @@ mod tests {
 
     #[test]
     fn v1_supports_protojson_roles_and_content_oneof() {
-        for role in [
-            serde_json::json!("ROLE_USER"),
-            serde_json::json!("ROLE_AGENT"),
-            serde_json::json!(1),
-            serde_json::json!(2),
-        ] {
+        for role in [json!("ROLE_USER"), json!("ROLE_AGENT"), json!(1), json!(2)] {
             for part in [
-                serde_json::json!({"text":"hello"}),
-                serde_json::json!({"raw":"aGVsbG8=", "mediaType":"text/plain"}),
-                serde_json::json!({"url":"https://files.example/document"}),
-                serde_json::json!({"data":{"custom":"value"}}),
-                serde_json::json!({"data":null}),
+                json!({"text":"hello"}),
+                json!({"raw":"aGVsbG8=", "mediaType":"text/plain"}),
+                json!({"url":"https://files.example/document"}),
+                json!({"data":{"custom":"value"}}),
+                json!({"data":null}),
             ] {
-                assert!(
-                    validate_request(&message(&role, &part), "SendMessage", Version::V1).is_ok()
-                );
+                assert!(v1_message(&role, &part).is_ok());
             }
         }
         for role in [
-            serde_json::json!("user"),
-            serde_json::json!("ROLE_UNSPECIFIED"),
-            serde_json::json!(0),
+            json!("user"),
+            json!("ROLE_UNSPECIFIED"),
+            json!(0),
             Value::Null,
         ] {
-            assert!(
-                validate_request(
-                    &message(&role, &serde_json::json!({"text":"hello"})),
-                    "SendMessage",
-                    Version::V1
-                )
-                .is_err()
-            );
+            assert!(v1_message(&role, &json!({"text":"hello"})).is_err());
         }
         for part in [
-            serde_json::json!({}),
-            serde_json::json!({"text":7}),
-            serde_json::json!({"text":"hello", "data":{}}),
+            json!({}),
+            json!({"text":7}),
+            json!({"text":"hello", "data":{}}),
             Value::Null,
         ] {
-            assert!(
-                validate_request(
-                    &message(&serde_json::json!("ROLE_USER"), &part),
-                    "SendMessage",
-                    Version::V1
-                )
-                .is_err()
-            );
+            assert!(v1_message(&json!("ROLE_USER"), &part).is_err());
         }
     }
 
@@ -273,58 +293,31 @@ mod tests {
             ("DeleteTaskPushNotificationConfig", -32003),
             ("unknown", -32601),
         ] {
-            let request =
-                serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":{}});
-            assert_eq!(
-                validate_request(&request, method, Version::V1)
-                    .expect_err("unsupported")
-                    .0,
-                code
-            );
+            let request = json!({"jsonrpc":"2.0", "id":1, "method":method, "params":{}});
+            assert_eq!(v1_error(&request, method), code);
         }
         for field in [
             "taskPushNotificationConfig",
             "task_push_notification_config",
             "pushNotificationConfig",
         ] {
-            let mut request = message(
-                &serde_json::json!("ROLE_USER"),
-                &serde_json::json!({"text":"hello"}),
-            );
-            request["params"]["configuration"] =
-                serde_json::json!({field: {"url":"http://callback"}});
-            assert_eq!(
-                validate_request(&request, "SendMessage", Version::V1)
-                    .expect_err("push")
-                    .0,
-                -32003
-            );
+            let mut request = user_hello();
+            request["params"]["configuration"] = json!({field: {"url":"http://callback"}});
+            assert_eq!(v1_error(&request, "SendMessage"), -32003);
         }
-        let mut alias = message(
-            &serde_json::json!("ROLE_USER"),
-            &serde_json::json!({"text":"hello"}),
-        );
-        alias["method"] = serde_json::json!("message/send");
-        assert_eq!(
-            validate_request(&alias, "SendMessage", Version::V1)
-                .expect_err("legacy alias")
-                .0,
-            -32601
-        );
+        let mut alias = user_hello();
+        alias["method"] = json!("message/send");
+        assert_eq!(v1_error(&alias, "SendMessage"), -32601);
     }
 
     #[test]
     fn v1_task_operations_require_ids_and_do_not_accept_names() {
         for method in ["GetTask", "CancelTask"] {
-            let mut request = serde_json::json!({"jsonrpc":"2.0", "id":1, "method":method, "params":{"id":"task"}});
+            let mut request =
+                json!({"jsonrpc":"2.0", "id":1, "method":method, "params":{"id":"task"}});
             assert!(validate_request(&request, method, Version::V1).is_ok());
-            request["params"] = serde_json::json!({"name":"task"});
-            assert_eq!(
-                validate_request(&request, method, Version::V1)
-                    .expect_err("missing id")
-                    .0,
-                -32602
-            );
+            request["params"] = json!({"name":"task"});
+            assert_eq!(v1_error(&request, method), -32602);
         }
     }
 }

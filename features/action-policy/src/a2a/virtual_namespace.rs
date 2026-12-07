@@ -28,6 +28,20 @@ pub(super) fn catalog(ctx: &HttpFilterContext<'_>, public_origin: &str) -> Optio
     {
         return Some(super::route_error(404, "virtual namespace not found"));
     }
+    let agents = catalog_entries(registry, name, public_origin);
+    Some(FilterAction::Reject(
+        wanaku_filters::response::json_response(Bytes::from(
+            serde_json::json!({"agents": agents}).to_string(),
+        )),
+    ))
+}
+
+/// The agents of a virtual namespace with their proxy URLs, sorted by name.
+fn catalog_entries(
+    registry: &RuntimeRegistry,
+    name: &str,
+    public_origin: &str,
+) -> Vec<serde_json::Value> {
     let mut agents: Vec<_> = registry
         .list_virtual_agents(name)
         .into_iter()
@@ -47,11 +61,7 @@ pub(super) fn catalog(ctx: &HttpFilterContext<'_>, public_origin: &str) -> Optio
         })
         .collect();
     agents.sort_by(|left, right| left["name"].as_str().cmp(&right["name"].as_str()));
-    Some(FilterAction::Reject(
-        wanaku_filters::response::json_response(Bytes::from(
-            serde_json::json!({"agents": agents}).to_string(),
-        )),
-    ))
+    agents
 }
 
 pub(super) fn route(path: &str) -> Option<(&str, &str, &str, bool)> {
