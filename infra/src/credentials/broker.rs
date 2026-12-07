@@ -17,7 +17,7 @@ use wanaku_types::credentials::binding::{
 };
 use wanaku_types::credentials::injection::{CredentialHeader, InjectionError};
 use wanaku_types::credentials::resolver::{
-    ResolutionContext, ResolverError, ResolverRegistry, SecretRef,
+    ResolutionContext, ResolvedSecret, ResolverError, ResolverRegistry, SecretRef,
 };
 use wanaku_types::credentials::secret::SecretMaterial;
 
@@ -263,110 +263,32 @@ impl CredentialBroker {
     ) -> Result<BrokeredCredential, BrokerError> {
         let now = OffsetDateTime::now_utc();
         let origin = binding.origin.as_str().to_owned();
+        let fail = |outcome, kind| Self::fail(binding, purpose, &origin, outcome, kind);
 
         // Fail-closed scope enforcement runs before any secret is resolved.
-        if let Err(e) = binding.validate() {
-            return Err(Self::fail(
-                binding,
-                purpose,
-                &origin,
-                ResolutionOutcome::Failed,
-                e.into(),
-            ));
-        }
-        if let Err(e) = binding.authorize_use(forward_id, address, purpose, scope) {
-            return Err(Self::fail(
-                binding,
-                purpose,
-                &origin,
-                ResolutionOutcome::Denied,
-                e.into(),
-            ));
-        }
-        let context = ResolutionContext {
-            namespace: scope.namespace.map(str::to_owned),
-            governed_item_type: None,
-            governed_item_id: scope.governed_item.map(str::to_owned),
-            forward_id: Some(forward_id.to_owned()),
-            upstream_origin: Some(origin.clone()),
-            operation: scope.operation.map(str::to_owned),
-            identity: scope.identity.map(str::to_owned),
-            correlation_id: None,
-            purpose: Some(purpose),
-        };
+        binding
+            .validate()
+            .map_err(|e| fail(ResolutionOutcome::Failed, e.into()))?;
+        binding
+            .authorize_use(forward_id, address, purpose, scope)
+            .map_err(|e| fail(ResolutionOutcome::Denied, e.into()))?;
+        let context = resolution_context(scope, forward_id, &origin, purpose);
 
-        let mut materials: Vec<SecretMaterial> = Vec::with_capacity(binding.secret_refs.len());
-        let mut resolver_types: Vec<String> = Vec::new();
-        let mut any_fresh = false;
-        let mut expiry_category = ExpiryCategory::NotCached;
-
+        let mut resolution = Resolution::new(binding.secret_refs.len());
         for secret_ref in &binding.secret_refs {
-            resolver_types.push(secret_ref.scheme().to_owned());
+            resolution
+                .resolver_types
+                .push(secret_ref.scheme().to_owned());
             let key = build_cache_key(binding, purpose, forward_id, &origin, secret_ref, scope);
-
-            match self
+            let resolved = self
                 .resolve_one(binding, secret_ref, &key, &context, (now, admission))
                 .await
-            {
-                Ok(Resolved {
-                    material,
-                    fresh,
-                    category,
-                }) => {
-                    if fresh {
-                        any_fresh = true;
-                    }
-                    if category != ExpiryCategory::NotCached {
-                        expiry_category = category;
-                    }
-                    materials.push(material);
-                }
-                Err(kind) => {
-                    return Err(Self::fail(
-                        binding,
-                        purpose,
-                        &origin,
-                        ResolutionOutcome::Failed,
-                        kind,
-                    ));
-                }
-            }
+                .map_err(|kind| fail(ResolutionOutcome::Failed, kind))?;
+            resolution.record(resolved);
         }
-
-        let headers = match binding.mechanism.build_headers(&materials) {
-            Ok(h) => h,
-            Err(e) => {
-                return Err(Self::fail(
-                    binding,
-                    purpose,
-                    &origin,
-                    ResolutionOutcome::Failed,
-                    e.into(),
-                ));
-            }
-        };
-
-        let outcome = if any_fresh {
-            ResolutionOutcome::Resolved
-        } else {
-            ResolutionOutcome::CacheHit
-        };
-        Ok(BrokeredCredential {
-            headers,
-            redaction_material: materials,
-            audit: CredentialAuditRecord {
-                binding_id: binding.id.clone(),
-                binding_revision: binding.revision,
-                resolver_types,
-                outcome,
-                mechanism: mechanism_name(binding),
-                forward_id: forward_id.to_owned(),
-                upstream_origin: origin,
-                purpose,
-                expiry_category,
-                failure_reason: None,
-            },
-        })
+        resolution
+            .finish(binding, forward_id, &origin, purpose)
+            .map_err(|kind| fail(ResolutionOutcome::Failed, kind))
     }
 
     async fn resolve_one(
@@ -402,36 +324,43 @@ impl CredentialBroker {
 
         let resolution = self.resolvers.resolve(secret_ref, context).await;
         let result = match resolution {
-            Ok(resolved) => {
-                let expiry =
-                    effective_expiry(resolved.expires_at(), binding.cache.max_ttl_seconds, now);
-                let category =
-                    classify_expiry(resolved.expires_at(), binding.cache.max_ttl_seconds);
-                let material = resolved.into_material();
-                if let Some(expires_at) = expiry {
-                    let cache = || {
-                        self.cache
-                            .insert(key.clone(), material.clone(), expires_at, category)
-                    };
-                    if let Some(admission) = admission {
-                        // Deletion closes admission before invalidating the cache.
-                        // A pending resolution must not refill it after deletion.
-                        let _ = admission.while_open(cache);
-                    } else {
-                        cache();
-                    }
-                }
-                Ok(Resolved {
-                    material,
-                    fresh: true,
-                    category,
-                })
-            }
+            Ok(resolved) => Ok(self.cache_resolved(binding, key, resolved, (now, admission))),
             Err(error) => Err(error.into()),
         };
         drop(guard);
         self.remove_inflight_lock(key, &lock);
         result
+    }
+
+    /// Caches a fresh resolution when the binding allows it.
+    fn cache_resolved(
+        &self,
+        binding: &CredentialBinding,
+        key: &CacheKey,
+        resolved: ResolvedSecret,
+        (now, admission): (OffsetDateTime, Option<&crate::registry::ForwardAdmission>),
+    ) -> Resolved {
+        let expiry = effective_expiry(resolved.expires_at(), binding.cache.max_ttl_seconds, now);
+        let category = classify_expiry(resolved.expires_at(), binding.cache.max_ttl_seconds);
+        let material = resolved.into_material();
+        if let Some(expires_at) = expiry {
+            let cache = || {
+                self.cache
+                    .insert(key.clone(), material.clone(), expires_at, category)
+            };
+            if let Some(admission) = admission {
+                // Deletion closes admission before invalidating the cache.
+                // A pending resolution must not refill it after deletion.
+                let _ = admission.while_open(cache);
+            } else {
+                cache();
+            }
+        }
+        Resolved {
+            material,
+            fresh: true,
+            category,
+        }
     }
 
     fn inflight_lock(&self, key: &CacheKey) -> Arc<tokio::sync::Mutex<()>> {
@@ -498,6 +427,87 @@ struct Resolved {
     material: SecretMaterial,
     fresh: bool,
     category: ExpiryCategory,
+}
+
+/// Secrets resolved so far for one brokerage request.
+struct Resolution {
+    materials: Vec<SecretMaterial>,
+    resolver_types: Vec<String>,
+    any_fresh: bool,
+    expiry_category: ExpiryCategory,
+}
+
+impl Resolution {
+    fn new(capacity: usize) -> Self {
+        Self {
+            materials: Vec::with_capacity(capacity),
+            resolver_types: Vec::new(),
+            any_fresh: false,
+            expiry_category: ExpiryCategory::NotCached,
+        }
+    }
+
+    fn record(&mut self, resolved: Resolved) {
+        if resolved.fresh {
+            self.any_fresh = true;
+        }
+        if resolved.category != ExpiryCategory::NotCached {
+            self.expiry_category = resolved.category;
+        }
+        self.materials.push(resolved.material);
+    }
+
+    /// Builds the headers and the audit record from the resolved secrets.
+    fn finish(
+        self,
+        binding: &CredentialBinding,
+        forward_id: &str,
+        origin: &str,
+        purpose: CredentialPurpose,
+    ) -> Result<BrokeredCredential, BrokerErrorKind> {
+        let headers = binding.mechanism.build_headers(&self.materials)?;
+        let outcome = if self.any_fresh {
+            ResolutionOutcome::Resolved
+        } else {
+            ResolutionOutcome::CacheHit
+        };
+        Ok(BrokeredCredential {
+            headers,
+            redaction_material: self.materials,
+            audit: CredentialAuditRecord {
+                binding_id: binding.id.clone(),
+                binding_revision: binding.revision,
+                resolver_types: self.resolver_types,
+                outcome,
+                mechanism: mechanism_name(binding),
+                forward_id: forward_id.to_owned(),
+                upstream_origin: origin.to_owned(),
+                purpose,
+                expiry_category: self.expiry_category,
+                failure_reason: None,
+            },
+        })
+    }
+}
+
+/// The resolver context of a brokerage request.
+fn resolution_context(
+    scope: &UseScope<'_>,
+    forward_id: &str,
+    origin: &str,
+    purpose: CredentialPurpose,
+) -> ResolutionContext {
+    ResolutionContext {
+        namespace: scope.namespace.map(str::to_owned),
+        governed_item_type: None,
+        governed_item_id: scope.governed_item.map(str::to_owned),
+        forward_id: Some(forward_id.to_owned()),
+        upstream_origin: Some(origin.to_owned()),
+        operation: scope.operation.map(str::to_owned),
+        identity: scope.identity.map(str::to_owned),
+        correlation_id: None,
+        purpose: Some(purpose),
+    }
 }
 
 const fn classify_expiry(
@@ -749,50 +759,38 @@ mod tests {
         assert_ne!(prod, dev);
     }
 
-    #[test]
-    fn cache_key_distinct_per_origin_forward_and_purpose() {
-        let binding = binding();
+    /// Cache key of the `fake:token` reference with the default scope.
+    fn token_key(purpose: CredentialPurpose, forward_id: &str, origin: &str) -> CacheKey {
         let reference = SecretRef::parse("fake:token").unwrap();
-        let base = build_cache_key(
-            &binding,
-            CredentialPurpose::Invocation,
-            "fwd-a",
-            "https://api.example.com:443",
+        build_cache_key(
+            &binding(),
+            purpose,
+            forward_id,
+            origin,
             &reference,
             &UseScope::default(),
-        );
+        )
+    }
+
+    #[test]
+    fn cache_key_distinct_per_origin_forward_and_purpose() {
+        let api = "https://api.example.com:443";
+        let base = token_key(CredentialPurpose::Invocation, "fwd-a", api);
 
         // A different origin must never reuse the same cache entry.
-        let other_origin = build_cache_key(
-            &binding,
+        let other_origin = token_key(
             CredentialPurpose::Invocation,
             "fwd-a",
             "https://other.example.com:443",
-            &reference,
-            &UseScope::default(),
         );
         assert_ne!(base, other_origin);
 
         // A different forward must never reuse the same cache entry.
-        let other_forward = build_cache_key(
-            &binding,
-            CredentialPurpose::Invocation,
-            "fwd-b",
-            "https://api.example.com:443",
-            &reference,
-            &UseScope::default(),
-        );
+        let other_forward = token_key(CredentialPurpose::Invocation, "fwd-b", api);
         assert_ne!(base, other_forward);
 
         // A different purpose must never reuse the same cache entry.
-        let other_purpose = build_cache_key(
-            &binding,
-            CredentialPurpose::Discovery,
-            "fwd-a",
-            "https://api.example.com:443",
-            &reference,
-            &UseScope::default(),
-        );
+        let other_purpose = token_key(CredentialPurpose::Discovery, "fwd-a", api);
         assert_ne!(base, other_purpose);
     }
 }
