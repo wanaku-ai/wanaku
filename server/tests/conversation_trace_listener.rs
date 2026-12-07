@@ -1,7 +1,7 @@
 //! Exercise conversation trace outcomes through the live Pingora listener.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::time::Duration;
@@ -9,6 +9,8 @@ use std::time::Duration;
 use serde_json::Value;
 
 const SOCKET_TIMEOUT: Duration = Duration::from_secs(5);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(250);
 
 struct TestServer {
     child: Child,
@@ -56,11 +58,19 @@ impl TestServer {
     }
 
     async fn wait_until_ready(&mut self) {
-        tokio::time::timeout(SOCKET_TIMEOUT, async {
+        let ping = r#"{"jsonrpc":"2.0","method":"ping","id":1}"#;
+        let mcp_probe = format!(
+            "POST /default/mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{ping}",
+            ping.len()
+        );
+        let management_probe =
+            b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        tokio::time::timeout(STARTUP_TIMEOUT, async {
             loop {
                 assert!(self.child.try_wait().unwrap().is_none(), "server exited");
-                if TcpStream::connect(self.mcp).is_ok()
-                    && TcpStream::connect(self.management).is_ok()
+                if probe(self.mcp, mcp_probe.as_bytes()).unwrap_or(false)
+                    && probe(self.management, management_probe).unwrap_or(false)
                 {
                     break;
                 }
@@ -72,7 +82,7 @@ impl TestServer {
     }
 
     fn request_status(&self, conversation_id: &str, content_length: usize, body: &str) -> u16 {
-        let mut stream = connect(self.mcp);
+        let mut stream = connect(self.mcp, SOCKET_TIMEOUT).expect("connect to MCP listener");
         write!(
             stream,
             "POST /default/mcp HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\
@@ -95,7 +105,8 @@ impl TestServer {
     async fn span(&self, conversation_id: &str) -> Value {
         tokio::time::timeout(SOCKET_TIMEOUT, async {
             loop {
-                let mut stream = connect(self.management);
+                let mut stream = connect(self.management, SOCKET_TIMEOUT)
+                    .expect("connect to management listener");
                 write!(
                     stream,
                     "GET /api/v1/conversations/{conversation_id} HTTP/1.1\r\n\
@@ -118,48 +129,47 @@ impl TestServer {
     }
 }
 
-fn connect(address: SocketAddr) -> TcpStream {
-    let stream = TcpStream::connect_timeout(&address, SOCKET_TIMEOUT).unwrap();
-    stream.set_read_timeout(Some(SOCKET_TIMEOUT)).unwrap();
-    stream.set_write_timeout(Some(SOCKET_TIMEOUT)).unwrap();
-    stream
+fn probe(address: SocketAddr, request: &[u8]) -> io::Result<bool> {
+    let mut stream = connect(address, PROBE_TIMEOUT)?;
+    stream.write_all(request)?;
+    let mut status_line = String::new();
+    BufReader::new(stream).read_line(&mut status_line)?;
+    Ok(status_line.split_ascii_whitespace().nth(1) == Some("200"))
+}
+
+fn connect(address: SocketAddr, timeout: Duration) -> io::Result<TcpStream> {
+    let stream = TcpStream::connect_timeout(&address, timeout)?;
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
+    Ok(stream)
 }
 
 #[tokio::test]
-async fn retains_upload_timeout_and_rejected_upload_outcomes() {
+async fn retains_timeout_rejected_upload_and_unsupported_method_outcomes() {
     let config_dir = tempfile::tempdir().unwrap();
     let mut server = TestServer::start(&config_dir);
     server.wait_until_ready().await;
 
-    assert_eq!(server.request_status("stalled-upload", 64, "{"), 408);
-    let stalled = server.span("stalled-upload").await;
-    assert_eq!(stalled["category"], "mcp_request");
-    assert_eq!(stalled["status"], "timeout");
-    assert_eq!(stalled["attributes"]["http_status"], 408);
-
-    assert_eq!(
-        server.request_status("oversized-upload", 64 * 1024 * 1024, ""),
-        413
-    );
-    let oversized = server.span("oversized-upload").await;
-    assert_eq!(oversized["category"], "mcp_request");
-    assert_eq!(oversized["status"], "rejected");
-    assert_eq!(oversized["attributes"]["http_status"], 413);
-}
-
-#[tokio::test]
-async fn retains_the_default_unsupported_method_outcome() {
-    let config_dir = tempfile::tempdir().unwrap();
-    let mut server = TestServer::start(&config_dir);
-    server.wait_until_ready().await;
-
-    let request = r#"{"jsonrpc":"2.0","method":"unrecognized/method","id":1}"#;
-    assert_eq!(
-        server.request_status("unsupported-method", request.len(), request),
-        200
-    );
-    let span = server.span("unsupported-method").await;
-    assert_eq!(span["category"], "mcp_request");
-    assert_eq!(span["status"], "error");
-    assert_eq!(span["attributes"]["http_status"], 200);
+    let unsupported = r#"{"jsonrpc":"2.0","method":"unrecognized/method","id":1}"#;
+    for (conversation, length, request, http_status, span_status) in [
+        ("stalled-upload", 64, "{", 408, "timeout"),
+        ("oversized-upload", 64 * 1024 * 1024, "", 413, "rejected"),
+        (
+            "unsupported-method",
+            unsupported.len(),
+            unsupported,
+            200,
+            "error",
+        ),
+    ] {
+        assert_eq!(
+            server.request_status(conversation, length, request),
+            http_status,
+            "{conversation}"
+        );
+        let span = server.span(conversation).await;
+        assert_eq!(span["category"], "mcp_request");
+        assert_eq!(span["status"], span_status, "{conversation}");
+        assert_eq!(span["attributes"]["http_status"], http_status);
+    }
 }
