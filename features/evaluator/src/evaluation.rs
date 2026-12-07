@@ -230,19 +230,8 @@ mod tests {
     async fn passthrough_returns_normalized_context_without_llm_connection() {
         let args = HashMap::from([("city".to_owned(), "Berlin".to_owned())]);
         let context = McpContext::new("tools/call", Some("weather"), &args, &[], &[]);
-        let evaluator = EvaluatorDef {
-            name: "pass".to_owned(),
-            trigger: crate::config::TriggerDef {
-                method: "tools/call".to_owned(),
-                namespace: None,
-            },
-            engine: EvaluationEngine::Passthrough,
-            processor: crate::config::ProcessorRef {
-                path: "/unused.wasm".into(),
-            },
-        };
         let result = execute(
-            &evaluator,
+            &passthrough_evaluator(),
             &EvaluationEngine::Passthrough,
             &EvaluationContext {
                 state: &EvaluatorState::new(),
@@ -260,6 +249,20 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&result).expect("JSON")["arguments"]["city"],
             "Berlin"
         );
+    }
+
+    fn passthrough_evaluator() -> EvaluatorDef {
+        EvaluatorDef {
+            name: "pass".to_owned(),
+            trigger: crate::config::TriggerDef {
+                method: "tools/call".to_owned(),
+                namespace: None,
+            },
+            engine: EvaluationEngine::Passthrough,
+            processor: crate::config::ProcessorRef {
+                path: "/unused.wasm".into(),
+            },
+        }
     }
 
     #[test]
@@ -281,46 +284,14 @@ mod tests {
 
     /// Run an LLM evaluator with a result schema against one mock response
     /// per call. The mock verifies the exact number of LLM calls.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete LLM state, schema, and mock server setup"
-    )]
     async fn execute_llm_with_schema(
         responses: Vec<wiremock::ResponseTemplate>,
     ) -> (Result<String, EvaluationError>, MetricsStore, bool) {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer};
-
-        let server = MockServer::start().await;
-        for response in responses {
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .respond_with(response)
-                .up_to_n_times(1)
-                .expect(1)
-                .mount(&server)
-                .await;
-        }
-        let raw_schema = serde_json::json!({
-            "type": "object",
-            "properties": {"allowed": {"type": "boolean"}},
-            "required": ["allowed"]
-        });
-        let schema = CompiledSchema::compile(&raw_schema).expect("valid schema");
-        let definition = LlmDef {
-            operation: crate::config::LlmOperation::Classify,
-            prompt: "classify".to_owned(),
-            connection: "test".to_owned(),
-            result_schema: Some(raw_schema),
-        };
+        let server = chat_server(responses).await;
+        let (definition, schema) = schema_definition();
         let state = EvaluatorState::new();
         state
-            .load_llm_connections(vec![crate::config::LlmConnection {
-                name: "test".to_owned(),
-                model: "test".to_owned(),
-                url: server.uri(),
-                api_key: String::new(),
-            }])
+            .load_llm_connections(vec![test_connection(&server)])
             .expect("valid connection");
         let arguments = HashMap::new();
         let mcp = McpContext::new("tools/call", Some("test"), &arguments, &[], &[]);
@@ -344,18 +315,58 @@ mod tests {
         (result, metrics, schema_retry.into_inner())
     }
 
+    /// A chat server that answers each response once, in order.
+    async fn chat_server(responses: Vec<wiremock::ResponseTemplate>) -> wiremock::MockServer {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer};
+
+        let server = MockServer::start().await;
+        for response in responses {
+            Mock::given(method("POST"))
+                .and(path("/chat/completions"))
+                .respond_with(response)
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        server
+    }
+
+    /// A classify definition whose result must be `{"allowed": <bool>}`.
+    fn schema_definition() -> (LlmDef, CompiledSchema) {
+        let raw_schema = serde_json::json!({
+            "type": "object",
+            "properties": {"allowed": {"type": "boolean"}},
+            "required": ["allowed"]
+        });
+        let schema = CompiledSchema::compile(&raw_schema).expect("valid schema");
+        let definition = LlmDef {
+            operation: crate::config::LlmOperation::Classify,
+            prompt: "classify".to_owned(),
+            connection: "test".to_owned(),
+            result_schema: Some(raw_schema),
+        };
+        (definition, schema)
+    }
+
+    fn test_connection(server: &wiremock::MockServer) -> crate::config::LlmConnection {
+        crate::config::LlmConnection {
+            name: "test".to_owned(),
+            model: "test".to_owned(),
+            url: server.uri(),
+            api_key: String::new(),
+        }
+    }
+
     fn content(value: &str) -> wiremock::ResponseTemplate {
         wiremock::ResponseTemplate::new(200)
             .set_body_json(serde_json::json!({"choices": [{"message": {"content": value}}]}))
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "failure category matrix and the retry case stay together"
-    )]
-    async fn only_schema_invalid_output_triggers_schema_correction() {
-        for (response, expected) in [
+    /// LLM failures that are not schema failures, with their categories.
+    fn non_schema_failures() -> [(wiremock::ResponseTemplate, EvaluationError); 5] {
+        [
             (
                 wiremock::ResponseTemplate::new(401),
                 EvaluationError::RemoteAuth,
@@ -370,7 +381,12 @@ mod tests {
                 EvaluationError::Llm,
             ),
             (content(" "), EvaluationError::Llm),
-        ] {
+        ]
+    }
+
+    #[tokio::test]
+    async fn only_schema_invalid_output_triggers_schema_correction() {
+        for (response, expected) in non_schema_failures() {
             // One mounted response: a correction request would fail verification.
             let (result, metrics, retried) = execute_llm_with_schema(vec![response]).await;
             assert_eq!(result, Err(expected));
@@ -406,41 +422,10 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "complete initial-response and correction HTTP scenario"
-    )]
     async fn exhausted_schema_correction_returns_failure_instead_of_invalid_result() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .and(path("/chat/completions"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "choices": [{"message": {"content": "{\"allowed\":\"invalid\"}"}}]
-            })))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let raw_schema = serde_json::json!({
-            "type": "object",
-            "properties": {"allowed": {"type": "boolean"}},
-            "required": ["allowed"]
-        });
-        let schema = CompiledSchema::compile(&raw_schema).expect("valid schema");
-        let definition = LlmDef {
-            operation: crate::config::LlmOperation::Classify,
-            prompt: "classify".to_owned(),
-            connection: "test".to_owned(),
-            result_schema: Some(raw_schema),
-        };
-        let connection = crate::config::LlmConnection {
-            name: "test".to_owned(),
-            model: "test".to_owned(),
-            url: server.uri(),
-            api_key: String::new(),
-        };
+        let server = chat_server(vec![content(r#"{"allowed":"invalid"}"#)]).await;
+        let (definition, schema) = schema_definition();
+        let connection = test_connection(&server);
         let arguments = HashMap::new();
         let mcp = McpContext::new("tools/call", Some("test"), &arguments, &[], &[]);
         let state = EvaluatorState::new();

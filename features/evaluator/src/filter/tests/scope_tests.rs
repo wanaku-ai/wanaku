@@ -41,9 +41,7 @@ async fn virtual_catalog_resolves_only_qualified_members() {
         json!({"name": "tenant-b"}),
         json!({"name": "allowed", "members": ["tenant-a"]}),
     ] {
-        registry
-            .try_register_namespace(serde_json::from_value(entry).unwrap())
-            .unwrap();
+        register_namespace(&registry, entry);
     }
     let pipeline = mcp_pipeline(true);
     let request = mcp_request("/virtual-ns/allowed/mcp");
@@ -52,37 +50,48 @@ async fn virtual_catalog_resolves_only_qualified_members() {
     ctx.extensions.insert(registry.clone());
     assert_route_continues(&pipeline, &mut ctx, None).await;
     let scope = AuthorizedScope::from_request(&ctx);
-    let tools = scope.tools(&registry);
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0].name, "tenant-a/shared-name");
-    let tool = scope.tool(&registry, "tenant-a/shared-name").unwrap();
-    assert_eq!(tool.name, "tenant-a/shared-name");
-    assert_eq!(tool.description, "authorized tool description");
-    assert!(scope.tool(&registry, "shared-name").is_none());
-    assert!(scope.tool(&registry, "tenant-b/shared-name").is_none());
+    assert_only_qualified_member(&scope, &registry);
     assert!(scope.history(&conversations(), "own").is_empty());
 
     // A registry update after authorization cannot expose an ungranted member.
-    registry
-        .try_register_namespace(
-            serde_json::from_value(json!({"name": "allowed", "members": ["tenant-a", "tenant-b"]}))
-                .unwrap(),
-        )
-        .unwrap();
+    register_namespace(
+        &registry,
+        json!({"name": "allowed", "members": ["tenant-a", "tenant-b"]}),
+    );
     assert!(scope.tool(&registry, "tenant-b/shared-name").is_none());
     assert_eq!(scope.tools(&registry).len(), 1);
+    let tools = listed_tools(&mut ctx).await;
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "tenant-a/shared-name");
+}
+
+fn register_namespace(registry: &RuntimeRegistry, entry: Value) {
+    registry
+        .try_register_namespace(serde_json::from_value(entry).unwrap())
+        .unwrap();
+}
+
+/// The scope shows only the qualified `tenant-a` tool.
+fn assert_only_qualified_member(scope: &crate::scope::AuthorizedScope, registry: &RuntimeRegistry) {
+    let tools = scope.tools(registry);
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0].name, "tenant-a/shared-name");
+    let tool = scope.tool(registry, "tenant-a/shared-name").unwrap();
+    assert_eq!(tool.name, "tenant-a/shared-name");
+    assert_eq!(tool.description, "authorized tool description");
+    assert!(scope.tool(registry, "shared-name").is_none());
+    assert!(scope.tool(registry, "tenant-b/shared-name").is_none());
+}
+
+/// The tools that the ordinary `tools/list` filter returns.
+async fn listed_tools(ctx: &mut HttpFilterContext<'_>) -> Vec<Value> {
     let list = wanaku_filters::ToolListFilter::from_config(&serde_yaml::Value::Null).unwrap();
-    let FilterAction::Reject(response) = list
-        .on_request_body(&mut ctx, &mut None, true)
-        .await
-        .unwrap()
+    let FilterAction::Reject(response) = list.on_request_body(ctx, &mut None, true).await.unwrap()
     else {
         unreachable!("expected the ordinary tools/list response");
     };
     let response: Value = serde_json::from_slice(&response.body.unwrap()).unwrap();
-    let tools = response["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 1);
-    assert_eq!(tools[0]["name"], "tenant-a/shared-name");
+    response["result"]["tools"].as_array().unwrap().clone()
 }
 
 fn conversations() -> InMemoryInteractionStore {
@@ -112,11 +121,8 @@ fn conversations() -> InMemoryInteractionStore {
     interactions
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "Sets up the LLM evaluator and attempts the obsolete namespace binding"
-)]
-async fn llm_evaluator() -> (MockServer, EvaluatorState) {
+/// An LLM server that keeps no tool in every filter response.
+async fn empty_filter_server() -> MockServer {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
@@ -124,16 +130,13 @@ async fn llm_evaluator() -> (MockServer, EvaluatorState) {
         })))
         .mount(&server)
         .await;
+    server
+}
+
+async fn llm_evaluator() -> (MockServer, EvaluatorState) {
+    let server = empty_filter_server().await;
     let feature = crate::EvaluatorFeature::new();
-    let headers = http::HeaderMap::new();
-    let obsolete_binding = HttpContext::new(
-        "PUT",
-        "/api/v1/evaluators/namespaces/tenant-a",
-        None,
-        Some(r#"{"conversation_id":"foreign"}"#),
-        &headers,
-    );
-    assert!(feature.handle_route(&obsolete_binding).await.is_none());
+    assert_obsolete_binding_is_not_routed(&feature).await;
     let state = feature.state();
     state
         .load_llm_connections(vec![crate::config::LlmConnection {
@@ -155,6 +158,19 @@ async fn llm_evaluator() -> (MockServer, EvaluatorState) {
         .unwrap(),
     ]);
     (server, state)
+}
+
+/// The feature no longer owns the namespace conversation binding route.
+async fn assert_obsolete_binding_is_not_routed(feature: &crate::EvaluatorFeature) {
+    let headers = http::HeaderMap::new();
+    let obsolete_binding = HttpContext::new(
+        "PUT",
+        "/api/v1/evaluators/namespaces/tenant-a",
+        None,
+        Some(r#"{"conversation_id":"foreign"}"#),
+        &headers,
+    );
+    assert!(feature.handle_route(&obsolete_binding).await.is_none());
 }
 
 praxis_filter::register_filters!(
@@ -321,15 +337,7 @@ async fn evaluator_only_receives_history_captured_for_its_scope() {
     let (server, state) = llm_evaluator().await;
     let registry = catalog();
     let store = InMemoryInteractionStore::new(10);
-    let owned = capture(
-        &store,
-        "tenant-a",
-        "tenant-a",
-        "authorized conversation text",
-    )
-    .await;
-    let foreign = capture(&store, "tenant-b", "tenant-b", "foreign namespace text").await;
-    let unowned = capture(&store, "tenant-a", "tenant-b", "ungranted capture text").await;
+    let [owned, foreign, unowned] = scoped_captures(&store).await;
     let authorized = mcp_pipeline(true);
     let unresolved = mcp_pipeline(false);
     let request = mcp_request("/tenant-a/mcp");
@@ -358,6 +366,22 @@ async fn evaluator_only_receives_history_captured_for_its_scope() {
     for (request, (_, _, _, has_catalog, has_history)) in requests.iter().zip(cases) {
         assert_prompt(request, has_catalog, has_history);
     }
+}
+
+/// Conversations captured in the granted namespace, in a foreign namespace,
+/// and in a namespace that the capture principal was not granted.
+async fn scoped_captures(store: &InMemoryInteractionStore) -> [String; 3] {
+    [
+        capture(
+            store,
+            "tenant-a",
+            "tenant-a",
+            "authorized conversation text",
+        )
+        .await,
+        capture(store, "tenant-b", "tenant-b", "foreign namespace text").await,
+        capture(store, "tenant-a", "tenant-b", "ungranted capture text").await,
+    ]
 }
 
 #[test]
