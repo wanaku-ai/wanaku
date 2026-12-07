@@ -1211,8 +1211,7 @@ mod forward_helpers_tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "covers every capability type")]
-    fn conversion_builds_entries_and_skips_invalid_items() {
+    fn tool_conversion_builds_entries_and_skips_invalid_items() {
         let forward = forward_at("remote", "http://remote:8080/mcp");
         let tools = tool_entries(
             &forward,
@@ -1228,7 +1227,11 @@ mod forward_helpers_tests {
         assert_eq!(tools[0].forward_id.as_deref(), Some("remote"));
         assert_eq!(tools[0].namespace.as_deref(), Some("default"));
         assert_eq!(tools[0].input_schema, serde_json::json!({"type": "object"}));
+    }
 
+    #[test]
+    fn resource_conversion_labels_templates_and_skips_invalid_items() {
+        let forward = forward_at("remote", "http://remote:8080/mcp");
         let resources = resource_entries(
             &forward,
             &[
@@ -1248,7 +1251,11 @@ mod forward_helpers_tests {
                 .map(String::as_str),
             Some("true")
         );
+    }
 
+    #[test]
+    fn prompt_conversion_skips_invalid_arguments() {
+        let forward = forward_at("remote", "http://remote:8080/mcp");
         let prompts = prompt_entries(
             &forward,
             &[serde_json::json!({
