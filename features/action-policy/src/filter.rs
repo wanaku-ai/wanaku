@@ -794,11 +794,93 @@ fn policy_error(id: &serde_json::Value, reason_code: &str, message: &str) -> Fil
 mod tests {
     use super::*;
     use crate::DEFAULT_DENY_REASON_CODE;
+    use praxis_protocol::http::pingora::context::PingoraRequestCtx;
     use wanaku_infra::audit::InMemoryAuditStore;
     use wanaku_types::audit::AuditQuery;
     use wanaku_types::registry::{
         PromptEntry, PromptRegistry, ResourceEntry, ResourceRegistry, ToolEntry,
     };
+
+    /// Evaluation of a default-namespace request with no agent and no selected entry.
+    fn basic_evaluation<'a>(
+        method: &'a str,
+        body: &'a Bytes,
+        policy: &'a crate::CompiledPolicy,
+        (posture, registry, id): (
+            &'a GovernancePosture,
+            &'a RuntimeRegistry,
+            &'a serde_json::Value,
+        ),
+    ) -> RequestEvaluation<'a> {
+        RequestEvaluation {
+            method,
+            namespace: DEFAULT_NAMESPACE,
+            body: Some(body),
+            policy,
+            posture,
+            registry,
+            id,
+            agent: None,
+            concrete_namespace: None,
+            selected_tool: None,
+            selected_resource: None,
+        }
+    }
+
+    /// An audit context for a request ID and a target, with no other request metadata.
+    fn audit_context<'a>(
+        store: &'a dyn AuditStore,
+        request_id: &'a str,
+        target: &'a str,
+    ) -> DecisionAuditContext<'a> {
+        DecisionAuditContext {
+            operation: None,
+            namespace: None,
+            a2a_version: None,
+            store,
+            request_id: Some(request_id),
+            execution: None,
+            target: Some(target),
+            policy_revision: None,
+            virtual_namespace: None,
+            concrete_namespace: None,
+            invocation: None,
+        }
+    }
+
+    /// Evaluates a request with these params and the JSON-RPC ID 7.
+    fn evaluate_params(
+        method: &str,
+        params: &serde_json::Value,
+        policy: &crate::CompiledPolicy,
+        (posture, registry): (&GovernancePosture, &RuntimeRegistry),
+    ) -> FilterAction {
+        let body = request(method, params);
+        let id = serde_json::json!(7);
+        evaluate_request(basic_evaluation(
+            method,
+            &body,
+            policy,
+            (posture, registry, &id),
+        ))
+    }
+
+    fn test_pipeline() -> praxis_filter::FilterPipeline {
+        let filters = praxis_filter::FilterRegistry::with_builtins();
+        praxis_filter::FilterPipeline::build(&mut [], &filters).expect("pipeline")
+    }
+
+    fn mcp_post(path: &str) -> praxis_filter::Request {
+        praxis_filter::Request {
+            method: http::Method::POST,
+            uri: path.parse().expect("path"),
+            headers: http::HeaderMap::new(),
+        }
+    }
+
+    const fn continues(action: &FilterAction) -> bool {
+        matches!(action, FilterAction::Continue)
+    }
 
     fn compile_policy(rule: &serde_json::Value) -> crate::CompiledPolicy {
         compile_policy_rules(std::slice::from_ref(rule))
@@ -838,37 +920,53 @@ mod tests {
         }
     }
 
+    /// A policy state that allows tool calls, and denies them in `denied_scope` when set.
+    fn scope_denial_state(denied_scope: Option<&str>) -> Result<ActionPolicyState, FilterError> {
+        let state = ActionPolicyState::new();
+        let mut rules = vec![
+            serde_json::json!({"id":"allow", "effect":"allow", "selectors":{"operation":TOOLS_CALL}}),
+        ];
+        if let Some(namespace) = denied_scope {
+            rules.push(serde_json::json!({"id":"deny", "effect":"deny", "selectors":{"namespace":namespace,"operation":TOOLS_CALL}}));
+        }
+        let policy = serde_json::from_value(serde_json::json!({"rules":rules}))?;
+        state
+            .try_activate(
+                policy,
+                crate::state::ActivatePolicyParams {
+                    origin: crate::revision::RevisionOrigin::Api,
+                    actor: None,
+                    expected_revision: None,
+                },
+            )
+            .map_err(|error| format!("{error:?}"))?;
+        Ok(state)
+    }
+
+    /// One event for the concrete namespace and one for the virtual namespace.
+    fn assert_both_scopes_audited(events: &[AuditEvent]) {
+        assert_eq!(events.len(), 2);
+        for event in events {
+            assert_eq!(event.attributes["virtual_namespace"], "integration");
+            assert_eq!(event.attributes["concrete_namespace"], "kafka");
+        }
+        for namespace in ["kafka", "integration"] {
+            assert!(
+                events
+                    .iter()
+                    .any(|event| event.namespace.as_deref() == Some(namespace))
+            );
+        }
+    }
+
     #[tokio::test]
     async fn virtual_actions_evaluate_and_audit_both_scopes() -> Result<(), FilterError> {
         for denied_scope in [Some("kafka"), Some("integration"), None] {
-            let state = ActionPolicyState::new();
-            let mut rules = vec![
-                serde_json::json!({"id":"allow", "effect":"allow", "selectors":{"operation":TOOLS_CALL}}),
-            ];
-            if let Some(namespace) = denied_scope {
-                rules.push(serde_json::json!({"id":"deny", "effect":"deny", "selectors":{"namespace":namespace,"operation":TOOLS_CALL}}));
-            }
-            let policy = serde_json::from_value(serde_json::json!({"rules":rules}))?;
-            state
-                .try_activate(
-                    policy,
-                    crate::state::ActivatePolicyParams {
-                        origin: crate::revision::RevisionOrigin::Api,
-                        actor: None,
-                        expected_revision: None,
-                    },
-                )
-                .map_err(|error| format!("{error:?}"))?;
+            let state = scope_denial_state(denied_scope)?;
             let recorder = std::sync::Arc::new(RecordingAuditStore::default());
-            let filters = praxis_filter::FilterRegistry::with_builtins();
-            let pipeline = praxis_filter::FilterPipeline::build(&mut [], &filters)?;
-            let request = praxis_filter::Request {
-                method: http::Method::POST,
-                uri: http::Uri::from_static("/virtual-ns/integration/mcp"),
-                headers: http::HeaderMap::new(),
-            };
-            let mut protocol =
-                praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
+            let pipeline = test_pipeline();
+            let request = mcp_post("/virtual-ns/integration/mcp");
+            let mut protocol = PingoraRequestCtx::default();
             let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
             ctx.extensions.insert(state);
             ctx.extensions.insert(RuntimeRegistry::new());
@@ -887,22 +985,7 @@ mod tests {
                 matches!(action, FilterAction::Reject(_)),
                 denied_scope.is_some()
             );
-            let page = recorder.query(&AuditQuery::default());
-            assert_eq!(page.events.len(), 2);
-            for event in &page.events {
-                assert_eq!(event.attributes["virtual_namespace"], "integration");
-                assert_eq!(event.attributes["concrete_namespace"], "kafka");
-            }
-            assert!(
-                page.events
-                    .iter()
-                    .any(|event| event.namespace.as_deref() == Some("kafka"))
-            );
-            assert!(
-                page.events
-                    .iter()
-                    .any(|event| event.namespace.as_deref() == Some("integration"))
-            );
+            assert_both_scopes_audited(&recorder.query(&AuditQuery::default()).events);
         }
         Ok(())
     }
@@ -967,12 +1050,15 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    #[expect(clippy::too_many_lines, reason = "three governed MCP method fixtures")]
-    fn denies_tool_resource_and_prompt_actions() {
-        let registry = RuntimeRegistry::new();
-        let posture = GovernancePosture::default();
-        registry.register_tool(ToolEntry {
+    /// Registers the `delete` tool (high risk), the `secrets` resource and the `admin` prompt.
+    fn register_denied_targets(registry: &RuntimeRegistry) {
+        registry.register_tool(delete_tool());
+        registry.register_resource(secrets_resource());
+        registry.register_prompt(admin_prompt());
+    }
+
+    fn delete_tool() -> ToolEntry {
+        ToolEntry {
             name: "delete".to_owned(),
             description: String::new(),
             uri: "tool://delete".to_owned(),
@@ -984,8 +1070,11 @@ mod tests {
             namespace: None,
             forward_id: None,
             enabled: true,
-        });
-        registry.register_resource(ResourceEntry {
+        }
+    }
+
+    fn secrets_resource() -> ResourceEntry {
+        ResourceEntry {
             name: "secrets".to_owned(),
             description: String::new(),
             location: "file:///secrets".to_owned(),
@@ -996,8 +1085,11 @@ mod tests {
             namespace: None,
             forward_id: None,
             enabled: true,
-        });
-        registry.register_prompt(PromptEntry {
+        }
+    }
+
+    fn admin_prompt() -> PromptEntry {
+        PromptEntry {
             name: "admin".to_owned(),
             description: String::new(),
             arguments: Vec::new(),
@@ -1006,9 +1098,17 @@ mod tests {
             namespace: None,
             forward_id: None,
             enabled: true,
-        });
+        }
+    }
 
-        let cases = [
+    /// Method, params, deny rule and expected reason code for each governed MCP method.
+    fn denied_target_cases() -> [(
+        &'static str,
+        serde_json::Value,
+        serde_json::Value,
+        &'static str,
+    ); 3] {
+        [
             (
                 TOOLS_CALL,
                 serde_json::json!({"name": "delete", "arguments": {}}),
@@ -1036,25 +1136,24 @@ mod tests {
                 }),
                 "prompt_denied",
             ),
-        ];
+        ]
+    }
 
-        for (method, params, rule, reason) in cases {
+    #[test]
+    fn denies_tool_resource_and_prompt_actions() {
+        let registry = RuntimeRegistry::new();
+        let posture = GovernancePosture::default();
+        register_denied_targets(&registry);
+        for (method, params, rule, reason) in denied_target_cases() {
             let policy = compile_policy(&rule);
             let body = request(method, &params);
             let id = serde_json::json!(7);
-            let action = evaluate_request(RequestEvaluation {
+            let action = evaluate_request(basic_evaluation(
                 method,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&body),
-                policy: &policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            });
+                &body,
+                &policy,
+                (&posture, &registry, &id),
+            ));
             assert_denied(action, reason);
         }
     }
@@ -1073,92 +1172,67 @@ mod tests {
         let body = request(TOOLS_CALL, &serde_json::json!({"name": "safe"}));
         let id = serde_json::json!(7);
         assert!(matches!(
-            evaluate_request(RequestEvaluation {
-                method: TOOLS_CALL,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&body),
-                policy: &policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            }),
+            evaluate_request(basic_evaluation(
+                TOOLS_CALL,
+                &body,
+                &policy,
+                (&posture, &registry, &id)
+            )),
             FilterAction::Continue
         ));
 
         let body = request(PROMPTS_GET, &serde_json::json!({"name": "safe"}));
         assert!(matches!(
-            evaluate_request(RequestEvaluation {
-                method: PROMPTS_GET,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&body),
-                policy: &policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            }),
+            evaluate_request(basic_evaluation(
+                PROMPTS_GET,
+                &body,
+                &policy,
+                (&posture, &registry, &id)
+            )),
             FilterAction::Continue
         ));
     }
 
+    /// Evaluates an audited `tools/call` of `name` in the default posture. The request ID is
+    /// `request-<label>` and the conversation ID is `conversation-<label>`.
+    fn audited_tool_call(
+        store: &dyn AuditStore,
+        policy: &crate::CompiledPolicy,
+        label: &str,
+        name: &str,
+    ) -> FilterAction {
+        let body = request(
+            TOOLS_CALL,
+            &serde_json::json!({
+                "name": name,
+                "arguments": {"x-request-id": format!("conversation-{label}")}
+            }),
+        );
+        let request_id = format!("request-{label}");
+        let audit = DecisionAuditContext {
+            policy_revision: Some("revision-1".to_owned()),
+            ..audit_context(store, &request_id, name)
+        };
+        let (posture, registry, id) = (
+            GovernancePosture::default(),
+            RuntimeRegistry::new(),
+            serde_json::json!(7),
+        );
+        evaluate_request_impl(
+            Some(&audit),
+            basic_evaluation(TOOLS_CALL, &body, policy, (&posture, &registry, &id)),
+        )
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "allow and deny fixtures verify emitted audit evidence"
-    )]
     fn allowed_and_blocked_mcp_requests_emit_correlated_audit_events() {
-        let registry = RuntimeRegistry::new();
-        let posture = GovernancePosture::default();
         let store = InMemoryAuditStore::new(10);
-        let id = serde_json::json!(7);
 
         let allow_policy = compile_policy(&serde_json::json!({
             "id": "allow-safe", "effect": "allow",
             "selectors": {"operation": TOOLS_CALL, "target_name": {"matcher": "exact", "value": "safe"}}
         }));
-        let allow_body = request(
-            TOOLS_CALL,
-            &serde_json::json!({
-                "name": "safe",
-                "arguments": {"x-request-id": "conversation-allow"}
-            }),
-        );
-        let allow_audit = DecisionAuditContext {
-            operation: None,
-            namespace: None,
-            a2a_version: None,
-            store: &store,
-            request_id: Some("request-allow"),
-            execution: None,
-            target: Some("safe"),
-            policy_revision: Some("revision-1".to_owned()),
-            virtual_namespace: None,
-            concrete_namespace: None,
-            invocation: None,
-        };
-        let allow_action = evaluate_request_impl(
-            Some(&allow_audit),
-            RequestEvaluation {
-                method: TOOLS_CALL,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&allow_body),
-                policy: &allow_policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            },
-        );
+        let allow_action = audited_tool_call(&store, &allow_policy, "allow", "safe");
         assert!(matches!(allow_action, FilterAction::Continue));
 
         let deny_policy = compile_policy_rules(&[
@@ -1171,47 +1245,16 @@ mod tests {
                 "selectors": {"operation": TOOLS_CALL, "target_name": {"matcher": "exact", "value": "unsafe"}}
             }),
         ]);
-        let deny_body = request(
-            TOOLS_CALL,
-            &serde_json::json!({
-                "name": "unsafe",
-                "arguments": {"x-request-id": "conversation-deny"}
-            }),
-        );
-        let deny_audit = DecisionAuditContext {
-            operation: None,
-            namespace: None,
-            a2a_version: None,
-            store: &store,
-            request_id: Some("request-deny"),
-            execution: None,
-            target: Some("unsafe"),
-            policy_revision: Some("revision-1".to_owned()),
-            virtual_namespace: None,
-            concrete_namespace: None,
-            invocation: None,
-        };
-        let deny_action = evaluate_request_impl(
-            Some(&deny_audit),
-            RequestEvaluation {
-                method: TOOLS_CALL,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&deny_body),
-                policy: &deny_policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            },
-        );
+        let deny_action = audited_tool_call(&store, &deny_policy, "deny", "unsafe");
         assert_denied(deny_action, DEFAULT_DENY_REASON_CODE);
 
         let events = store.query(&AuditQuery::default()).events;
         assert_eq!(events.len(), 2);
-        let denied = &events[0];
+        assert_explicit_deny_event(&events[0]);
+        assert_explicit_allow_event(&events[1]);
+    }
+
+    fn assert_explicit_deny_event(denied: &AuditEvent) {
         assert_eq!(denied.decision, AuditDecision::Block);
         assert_eq!(denied.request_id.as_deref(), Some("request-deny"));
         assert_eq!(denied.correlation_id, "request-deny");
@@ -1234,7 +1277,9 @@ mod tests {
         })));
         assert_eq!(denied.attributes["policy_decision"], "explicit_deny");
         assert_eq!(denied.attributes["enforcement_action"], "reject");
-        let allowed = &events[1];
+    }
+
+    fn assert_explicit_allow_event(allowed: &AuditEvent) {
         assert_eq!(allowed.decision, AuditDecision::Allow);
         assert_eq!(allowed.request_id.as_deref(), Some("request-allow"));
         assert_eq!(allowed.correlation_id, "request-allow");
@@ -1253,43 +1298,29 @@ mod tests {
         assert_eq!(allowed.attributes["enforcement_action"], "continue");
     }
 
+    /// Registers a resource whose name differs from its URI, and a tool that has a URI.
+    fn register_uri_fixtures(registry: &RuntimeRegistry) {
+        registry.register_resource(ResourceEntry {
+            name: "registered-name".to_owned(),
+            location: "file:///requested-resource".to_owned(),
+            ..secrets_resource()
+        });
+        registry.register_tool(ToolEntry {
+            name: "tool-with-uri".to_owned(),
+            uri: "file:///tool-location".to_owned(),
+            labels: std::collections::HashMap::new(),
+            ..delete_tool()
+        });
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "resource and tool registry fixtures verify URI isolation"
-    )]
     fn resource_name_comes_from_registry_and_tool_uri_is_not_exposed() {
         let registry = RuntimeRegistry::new();
         let posture = GovernancePosture {
             no_match: NoMatchBehavior::Allow,
             ..GovernancePosture::default()
         };
-        registry.register_resource(ResourceEntry {
-            name: "registered-name".to_owned(),
-            description: String::new(),
-            location: "file:///requested-resource".to_owned(),
-            type_: "mcp-forward".to_owned(),
-            mime_type: String::new(),
-            labels: std::collections::HashMap::new(),
-            id: None,
-            namespace: None,
-            forward_id: None,
-            enabled: true,
-        });
-        registry.register_tool(ToolEntry {
-            name: "tool-with-uri".to_owned(),
-            description: String::new(),
-            uri: "file:///tool-location".to_owned(),
-            type_: "mcp-forward".to_owned(),
-            mcp: Default::default(),
-            input_schema: serde_json::json!({}),
-            labels: std::collections::HashMap::new(),
-            id: None,
-            namespace: None,
-            forward_id: None,
-            enabled: true,
-        });
-        let id = serde_json::json!(7);
+        register_uri_fixtures(&registry);
 
         let resource_policy = compile_policy(&serde_json::json!({
             "id": "deny-resource-name", "effect": "deny",
@@ -1298,26 +1329,10 @@ mod tests {
                 "target_name": {"matcher": "exact", "value": "registered-name"}
             }
         }));
-        let resource_body = request(
-            RESOURCES_READ,
-            &serde_json::json!({"uri": "file:///requested-resource"}),
-        );
-        assert_denied(
-            evaluate_request(RequestEvaluation {
-                method: RESOURCES_READ,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&resource_body),
-                policy: &resource_policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            }),
-            DEFAULT_DENY_REASON_CODE,
-        );
+        let params = serde_json::json!({"uri": "file:///requested-resource"});
+        let deps = (&posture, &registry);
+        let action = evaluate_params(RESOURCES_READ, &params, &resource_policy, deps);
+        assert_denied(action, DEFAULT_DENY_REASON_CODE);
 
         let tool_uri_policy = compile_policy(&serde_json::json!({
             "id": "deny-tool-uri", "effect": "deny",
@@ -1326,26 +1341,9 @@ mod tests {
                 "uri": {"matcher": "exact", "value": "file:///tool-location"}
             }
         }));
-        let tool_body = request(
-            TOOLS_CALL,
-            &serde_json::json!({"name": "tool-with-uri", "arguments": {}}),
-        );
-        assert!(matches!(
-            evaluate_request(RequestEvaluation {
-                method: TOOLS_CALL,
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&tool_body),
-                policy: &tool_uri_policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
-                agent: None,
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
-            }),
-            FilterAction::Continue
-        ));
+        let params = serde_json::json!({"name": "tool-with-uri", "arguments": {}});
+        let action = evaluate_params(TOOLS_CALL, &params, &tool_uri_policy, deps);
+        assert!(continues(&action));
     }
 
     #[test]
@@ -1357,19 +1355,12 @@ mod tests {
         }));
         let malformed = Bytes::from("not JSON");
         let id = serde_json::json!(7);
-        let action = evaluate_request(RequestEvaluation {
-            method: TOOLS_CALL,
-            namespace: DEFAULT_NAMESPACE,
-            body: Some(&malformed),
-            policy: &policy,
-            posture: &posture,
-            registry: &registry,
-            id: &id,
-            agent: None,
-            concrete_namespace: None,
-            selected_tool: None,
-            selected_resource: None,
-        });
+        let action = evaluate_request(basic_evaluation(
+            TOOLS_CALL,
+            &malformed,
+            &policy,
+            (&posture, &registry, &id),
+        ));
         assert_denied(action, INVALID_ACTION_REASON_CODE);
     }
 
@@ -1382,14 +1373,8 @@ mod tests {
             ..GovernancePosture::default()
         };
 
-        assert!(matches!(
-            apply_no_match(&permissive, &id),
-            FilterAction::Continue
-        ));
-        assert!(matches!(
-            apply_failure(&permissive, &id),
-            FilterAction::Continue
-        ));
+        assert!(continues(&apply_no_match(&permissive, &id)));
+        assert!(continues(&apply_failure(&permissive, &id)));
         assert_denied(
             apply_no_match(&GovernancePosture::default(), &id),
             NO_MATCH_REASON_CODE,
@@ -1403,11 +1388,8 @@ mod tests {
             mode: EnforcementMode::Audit,
             ..GovernancePosture::default()
         };
-        assert!(matches!(
-            apply_no_match(&audit, &id),
-            FilterAction::Continue
-        ));
-        assert!(matches!(apply_failure(&audit, &id), FilterAction::Continue));
+        assert!(continues(&apply_no_match(&audit, &id)));
+        assert!(continues(&apply_failure(&audit, &id)));
 
         assert_eq!(
             no_match_audit_decision(&GovernancePosture::default()),
@@ -1430,36 +1412,12 @@ mod tests {
         };
         let body = request(TOOLS_CALL, &serde_json::json!({"name": "unsafe"}));
         let id = serde_json::json!(7);
-        let audit = DecisionAuditContext {
-            operation: None,
-            namespace: None,
-            a2a_version: None,
-            store: &store,
-            request_id: Some("audit-mode-request"),
-            execution: None,
-            target: Some("unsafe"),
-            policy_revision: None,
-            virtual_namespace: None,
-            concrete_namespace: None,
-            invocation: None,
-        };
+        let audit = audit_context(&store, "audit-mode-request", "unsafe");
 
         assert!(matches!(
             evaluate_request_impl(
                 Some(&audit),
-                RequestEvaluation {
-                    method: TOOLS_CALL,
-                    namespace: DEFAULT_NAMESPACE,
-                    body: Some(&body),
-                    policy: &policy,
-                    posture: &posture,
-                    registry: &registry,
-                    id: &id,
-                    agent: None,
-                    concrete_namespace: None,
-                    selected_tool: None,
-                    selected_resource: None,
-                }
+                basic_evaluation(TOOLS_CALL, &body, &policy, (&posture, &registry, &id))
             ),
             FilterAction::Continue
         ));
@@ -1497,27 +1455,14 @@ mod tests {
         assert!(context.actor().is_none());
         assert_denied(
             evaluate_request(RequestEvaluation {
-                method: "SendMessage",
-                namespace: DEFAULT_NAMESPACE,
-                body: Some(&body),
-                policy: &policy,
-                posture: &posture,
-                registry: &registry,
-                id: &id,
                 agent: Some("worker"),
-                concrete_namespace: None,
-                selected_tool: None,
-                selected_resource: None,
+                ..basic_evaluation("SendMessage", &body, &policy, (&posture, &registry, &id))
             }),
             "agent_denied",
         );
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "A2A posture and correlated audit fixtures"
-    )]
     fn a2a_decisions_use_posture_and_emit_protocol_specific_audit() {
         let registry = RuntimeRegistry::new();
         let store = InMemoryAuditStore::new(10);
@@ -1527,49 +1472,40 @@ mod tests {
         let body = request("GetTask", &serde_json::json!({"id": "t1"}));
         let id = serde_json::json!(7);
         let audit = DecisionAuditContext {
-            operation: None,
-            namespace: None,
             a2a_version: Some("1.0"),
-            store: &store,
-            request_id: Some("http-request"),
-            execution: None,
-            target: Some("worker"),
-            policy_revision: None,
-            virtual_namespace: None,
-            concrete_namespace: None,
-            invocation: None,
+            ..audit_context(&store, "http-request", "worker")
         };
         let audit_posture = GovernancePosture {
             mode: EnforcementMode::Audit,
             ..GovernancePosture::default()
         };
         let input = RequestEvaluation {
-            method: "GetTask",
-            namespace: DEFAULT_NAMESPACE,
-            body: Some(&body),
-            policy: &policy,
-            posture: &audit_posture,
-            registry: &registry,
-            id: &id,
             agent: Some("worker"),
-            concrete_namespace: None,
-            selected_tool: None,
-            selected_resource: None,
+            ..basic_evaluation("GetTask", &body, &policy, (&audit_posture, &registry, &id))
         };
         assert!(matches!(
             evaluate_request_impl(Some(&audit), input),
             FilterAction::Continue
         ));
         let events = store.query(&AuditQuery::default()).events;
-        assert_eq!(events[0].protocol, "a2a");
-        assert_eq!(events[0].attributes["a2a_version"], "1.0");
-        assert_eq!(events[0].target_type.as_deref(), Some("agent"));
-        assert_eq!(events[0].target.as_deref(), Some("worker"));
-        assert_eq!(events[0].decision, AuditDecision::Block);
-        assert_eq!(events[0].attributes["task_id"], "t1");
-        assert_eq!(events[0].correlation_id, "http-request");
-        assert_eq!(events[0].attributes["enforcement_action"], "continue");
+        assert_blocked_a2a_task_event(&events[0]);
+        assert_a2a_postures(input);
+    }
 
+    /// Checks the audit-mode event of a blocked A2A `GetTask` for task `t1`.
+    fn assert_blocked_a2a_task_event(event: &AuditEvent) {
+        assert_eq!(event.protocol, "a2a");
+        assert_eq!(event.attributes["a2a_version"], "1.0");
+        assert_eq!(event.target_type.as_deref(), Some("agent"));
+        assert_eq!(event.target.as_deref(), Some("worker"));
+        assert_eq!(event.decision, AuditDecision::Block);
+        assert_eq!(event.attributes["task_id"], "t1");
+        assert_eq!(event.correlation_id, "http-request");
+        assert_eq!(event.attributes["enforcement_action"], "continue");
+    }
+
+    /// An explicit deny and an unmatched method are enforced, unless no-match is allowed.
+    fn assert_a2a_postures(input: RequestEvaluation<'_>) {
         let enforce = GovernancePosture::default();
         assert_denied(
             evaluate_request(RequestEvaluation {
@@ -1638,27 +1574,8 @@ mod tests {
         }
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fixture builds a real request context with a recording audit handle"
-    )]
-    fn audited_requests_record_through_extension_handle_without_store_runtime() {
-        let recorder = std::sync::Arc::new(RecordingAuditStore::default());
-        let filters = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &filters).expect("pipeline");
-        let mut headers = http::HeaderMap::new();
-        headers.insert("x-request-id", http::HeaderValue::from_static("request-9"));
-        let http_request = praxis_filter::Request {
-            method: http::Method::POST,
-            uri: http::Uri::from_static("/mcp"),
-            headers,
-        };
-        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-        let mut ctx = protocol.build_filter_context(&pipeline, &http_request, None);
-        ctx.extensions.insert(AuditHandle::new(recorder.clone()));
-        ctx.set_metadata(wanaku_filters::MCP_NAME_KEY, "unsafe");
-
+    /// Evaluates a denied `unsafe` tool call and a malformed request with one audit context.
+    fn evaluate_unsafe_and_malformed(audit: Option<&DecisionAuditContext<'_>>) {
         let registry = RuntimeRegistry::new();
         let posture = GovernancePosture::default();
         let id = serde_json::json!(7);
@@ -1670,37 +1587,24 @@ mod tests {
             TOOLS_CALL,
             &serde_json::json!({"name": "unsafe", "arguments": {}}),
         );
-        let input = RequestEvaluation {
-            method: TOOLS_CALL,
-            namespace: DEFAULT_NAMESPACE,
-            body: Some(&body),
-            policy: &policy,
-            posture: &posture,
-            registry: &registry,
-            id: &id,
-            agent: None,
-            concrete_namespace: None,
-            selected_tool: None,
-            selected_resource: None,
-        };
-        let audit = DecisionAuditContext::from_http(&ctx, Some(1));
+        let input = basic_evaluation(TOOLS_CALL, &body, &policy, (&posture, &registry, &id));
         assert_denied(
-            evaluate_request_impl(audit.as_ref(), input),
+            evaluate_request_impl(audit, input),
             DEFAULT_DENY_REASON_CODE,
         );
         let malformed = Bytes::from_static(b"not json");
         let malformed_action = evaluate_request_impl(
-            audit.as_ref(),
+            audit,
             RequestEvaluation {
                 body: Some(&malformed),
                 ..input
             },
         );
         assert!(matches!(malformed_action, FilterAction::Reject(_)));
+    }
 
-        let events = recorder.events.lock().expect("recorded events");
-        assert_eq!(events.len(), 2);
-        let denied = &events[0];
+    /// Checks the block event of the `deny-unsafe` rule for request `request-9`.
+    fn assert_extension_denied_event(denied: &AuditEvent) {
         assert_eq!(denied.category, AuditCategory::Decision);
         assert_eq!(denied.decision, AuditDecision::Block);
         assert_eq!(denied.operation, TOOLS_CALL);
@@ -1716,6 +1620,27 @@ mod tests {
             serde_json::json!(["deny-unsafe"])
         );
         assert_eq!(denied.policy_revision.as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn audited_requests_record_through_extension_handle_without_store_runtime() {
+        let recorder = std::sync::Arc::new(RecordingAuditStore::default());
+        let pipeline = test_pipeline();
+        let mut http_request = mcp_post("/mcp");
+        http_request
+            .headers
+            .insert("x-request-id", http::HeaderValue::from_static("request-9"));
+        let mut protocol = PingoraRequestCtx::default();
+        let mut ctx = protocol.build_filter_context(&pipeline, &http_request, None);
+        ctx.extensions.insert(AuditHandle::new(recorder.clone()));
+        ctx.set_metadata(wanaku_filters::MCP_NAME_KEY, "unsafe");
+
+        let audit = DecisionAuditContext::from_http(&ctx, Some(1));
+        evaluate_unsafe_and_malformed(audit.as_ref());
+
+        let events = recorder.events.lock().expect("recorded events");
+        assert_eq!(events.len(), 2);
+        assert_extension_denied_event(&events[0]);
         assert_eq!(events[1].decision, AuditDecision::RejectMalformed);
         assert_eq!(events[1].reason_code, INVALID_ACTION_REASON_CODE);
         assert_eq!(events[1].policy_revision.as_deref(), Some("1"));
@@ -1739,10 +1664,6 @@ mod tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fixture builds a real request context and checks each snapshot state"
-    )]
     fn captured_snapshot_labels_audit_with_its_own_revision() {
         let state = ActionPolicyState::new();
         let deny_a = activate(
@@ -1759,20 +1680,26 @@ mod tests {
         assert_eq!(state.revision_store().active_revision_id(), Some(allow_b));
 
         let recorder = std::sync::Arc::new(RecordingAuditStore::default());
-        let filters = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &filters).expect("pipeline");
-        let http_request = praxis_filter::Request {
-            method: http::Method::POST,
-            uri: http::Uri::from_static("/mcp"),
-            headers: http::HeaderMap::new(),
-        };
-        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
+        let pipeline = test_pipeline();
+        let http_request = mcp_post("/mcp");
+        let mut protocol = PingoraRequestCtx::default();
         let mut ctx = protocol.build_filter_context(&pipeline, &http_request, None);
         ctx.extensions.insert(AuditHandle::new(recorder.clone()));
         ctx.extensions.insert(state.clone());
         ctx.extensions.insert(RuntimeRegistry::new());
         ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, TOOLS_CALL);
         ctx.set_metadata(wanaku_filters::MCP_NAME_KEY, "safe");
+        evaluate_each_snapshot(&ctx, captured, state.snapshot());
+        let events = recorder.events.lock().expect("recorded events");
+        assert_revision_events(&events, deny_a, allow_b);
+    }
+
+    /// Evaluates a `safe` tool call with the captured, current, unconfigured and invalid snapshots.
+    fn evaluate_each_snapshot(
+        ctx: &HttpFilterContext<'_>,
+        captured: PolicySnapshot,
+        current: PolicySnapshot,
+    ) {
         let posture = GovernancePosture::default();
         let id = serde_json::json!(7);
         let body = request(
@@ -1781,16 +1708,16 @@ mod tests {
         );
 
         assert_denied(
-            evaluate_snapshot(&ctx, Some(&body), captured, &posture, &id),
+            evaluate_snapshot(ctx, Some(&body), captured, &posture, &id),
             DEFAULT_DENY_REASON_CODE,
         );
         assert!(matches!(
-            evaluate_snapshot(&ctx, Some(&body), state.snapshot(), &posture, &id),
+            evaluate_snapshot(ctx, Some(&body), current, &posture, &id),
             FilterAction::Continue
         ));
         assert_denied(
             evaluate_snapshot(
-                &ctx,
+                ctx,
                 Some(&body),
                 PolicySnapshot::Unconfigured,
                 &posture,
@@ -1799,11 +1726,13 @@ mod tests {
             NO_MATCH_REASON_CODE,
         );
         assert_denied(
-            evaluate_snapshot(&ctx, Some(&body), PolicySnapshot::Invalid, &posture, &id),
+            evaluate_snapshot(ctx, Some(&body), PolicySnapshot::Invalid, &posture, &id),
             INVALID_POLICY_REASON_CODE,
         );
+    }
 
-        let events = recorder.events.lock().expect("recorded events");
+    /// Each event carries the revision of the snapshot that the request captured.
+    fn assert_revision_events(events: &[AuditEvent], deny_a: RevisionId, allow_b: RevisionId) {
         assert_eq!(events.len(), 4);
         let deny_a = deny_a.to_string();
         let allow_b = allow_b.to_string();
