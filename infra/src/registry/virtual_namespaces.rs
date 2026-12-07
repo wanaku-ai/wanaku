@@ -85,10 +85,15 @@ impl RuntimeRegistry {
                 namespace.name
             ));
         }
+        self.validate_members(&namespace.name, members)
+    }
+
+    /// Checks that every member of a virtual namespace is a distinct, existing concrete namespace.
+    fn validate_members(&self, name: &str, members: &[String]) -> Result<(), String> {
         let mut unique = HashSet::new();
         for member in members {
             validate_namespace_name(member)?;
-            if member == &namespace.name {
+            if member == name {
                 return Err("a virtual namespace cannot include itself".to_owned());
             }
             if !unique.insert(member) {
@@ -242,19 +247,7 @@ impl RuntimeRegistry {
         &self,
         snapshot: &RegistrySnapshot,
     ) -> Result<(), String> {
-        let mut definitions: HashMap<String, NamespaceEntry> = self
-            .list_namespaces()
-            .into_iter()
-            .map(|entry| (entry.name.clone(), entry))
-            .collect();
-        let mut seen = HashSet::new();
-        for namespace in &snapshot.namespaces {
-            validate_namespace_name(&namespace.name)?;
-            if !seen.insert(&namespace.name) {
-                return Err(format!("duplicate persisted namespace: {}", namespace.name));
-            }
-            definitions.insert(namespace.name.clone(), namespace.clone());
-        }
+        let definitions = self.snapshot_definitions(snapshot)?;
         let probe = Self::new();
         for namespace in definitions.values().filter(|entry| !entry.is_virtual()) {
             probe.try_register_namespace(namespace.clone())?;
@@ -280,34 +273,63 @@ impl RuntimeRegistry {
         for namespace in definitions.values().filter(|entry| entry.is_virtual()) {
             probe.try_register_namespace(namespace.clone())?;
         }
-        for namespace in snapshot
-            .tools
-            .iter()
-            .map(|entry| entry.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE))
-            .chain(
-                snapshot
-                    .resources
-                    .iter()
-                    .map(|entry| entry.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE)),
-            )
-            .chain(
-                snapshot
-                    .prompts
-                    .iter()
-                    .map(|entry| entry.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE)),
-            )
-            .chain(
-                snapshot
-                    .forwards
-                    .iter()
-                    .map(|entry| entry.namespace.as_deref().unwrap_or(DEFAULT_NAMESPACE)),
-            )
-            .chain(snapshot.agents.iter().map(|entry| entry.namespace.as_str()))
-        {
+        for namespace in entry_namespaces(snapshot) {
             probe.validate_concrete_namespace(namespace)?;
         }
         Ok(())
     }
+
+    /// Merges the live namespace definitions with the persisted ones.
+    fn snapshot_definitions(
+        &self,
+        snapshot: &RegistrySnapshot,
+    ) -> Result<HashMap<String, NamespaceEntry>, String> {
+        let mut definitions: HashMap<String, NamespaceEntry> = self
+            .list_namespaces()
+            .into_iter()
+            .map(|entry| (entry.name.clone(), entry))
+            .collect();
+        let mut seen = HashSet::new();
+        for namespace in &snapshot.namespaces {
+            validate_namespace_name(&namespace.name)?;
+            if !seen.insert(&namespace.name) {
+                return Err(format!("duplicate persisted namespace: {}", namespace.name));
+            }
+            definitions.insert(namespace.name.clone(), namespace.clone());
+        }
+        Ok(definitions)
+    }
+}
+
+/// Namespaces of every persisted entry.
+fn entry_namespaces(snapshot: &RegistrySnapshot) -> impl Iterator<Item = &str> {
+    snapshot
+        .tools
+        .iter()
+        .map(|entry| namespace_or_default(&entry.namespace))
+        .chain(
+            snapshot
+                .resources
+                .iter()
+                .map(|entry| namespace_or_default(&entry.namespace)),
+        )
+        .chain(
+            snapshot
+                .prompts
+                .iter()
+                .map(|entry| namespace_or_default(&entry.namespace)),
+        )
+        .chain(
+            snapshot
+                .forwards
+                .iter()
+                .map(|entry| namespace_or_default(&entry.namespace)),
+        )
+        .chain(snapshot.agents.iter().map(|entry| entry.namespace.as_str()))
+}
+
+fn namespace_or_default(value: &Option<String>) -> &str {
+    value.as_deref().unwrap_or(DEFAULT_NAMESPACE)
 }
 
 #[cfg(test)]
@@ -337,9 +359,8 @@ mod tests {
         Ok(registry)
     }
 
-    #[test]
-    fn virtual_inventory_qualifies_collisions_and_preserves_ownership() -> TestResult {
-        let registry = populated()?;
+    /// Registers a `health-check` tool, resource and prompt in the kafka and flink namespaces.
+    fn register_health_checks(registry: &RuntimeRegistry) -> TestResult {
         for name in ["kafka", "flink"] {
             let tool: ToolEntry = serde_json::from_value(serde_json::json!({
                 "name":"health-check", "description":"health", "uri":"http://upstream/mcp",
@@ -356,14 +377,26 @@ mod tests {
             registry.register_resource(resource);
             registry.register_prompt(prompt);
         }
+        Ok(())
+    }
+
+    /// Counts the tools, resources and prompts of the integration virtual namespace.
+    fn virtual_counts(registry: &RuntimeRegistry) -> (usize, usize, usize) {
+        let name = "virtual-ns/integration";
+        (
+            registry.list_tools_in_namespace(name).len(),
+            registry.list_resources_in_namespace(name).len(),
+            registry.list_prompts_in_namespace(name).len(),
+        )
+    }
+
+    #[test]
+    fn virtual_inventory_qualifies_collisions_and_preserves_ownership() -> TestResult {
+        let registry = populated()?;
+        register_health_checks(&registry)?;
         let tools = registry.list_tools_in_namespace("virtual-ns/integration");
-        assert_eq!(
-            tools
-                .iter()
-                .map(|entry| entry.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["flink/health-check", "kafka/health-check"]
-        );
+        let names: Vec<_> = tools.iter().map(|entry| entry.name.as_str()).collect();
+        assert_eq!(names, vec!["flink/health-check", "kafka/health-check"]);
         assert_eq!(tools[0].namespace.as_deref(), Some("flink"));
         assert_eq!(tools[0].forward_id.as_deref(), Some("flink"));
         assert_eq!(
@@ -377,33 +410,19 @@ mod tests {
         assert!(registry.list_tools_in_namespace("integration").is_empty());
         assert!(registry.get_tool("flink", "health-check").is_some());
         assert!(registry.set_tool_enabled("flink", "health-check", false));
-        assert_eq!(
-            registry
-                .list_tools_in_namespace("virtual-ns/integration")
-                .len(),
-            1
-        );
+        assert_eq!(virtual_counts(&registry).0, 1);
         registry.remove_tools_owned_by("kafka");
         registry.remove_resources_owned_by("kafka");
         registry.remove_prompts_owned_by("kafka");
-        assert!(
-            registry
-                .list_tools_in_namespace("virtual-ns/integration")
-                .is_empty()
-        );
-        assert_eq!(
-            registry
-                .list_resources_in_namespace("virtual-ns/integration")
-                .len(),
-            1
-        );
-        assert_eq!(
-            registry
-                .list_prompts_in_namespace("virtual-ns/integration")
-                .len(),
-            1
-        );
+        assert_eq!(virtual_counts(&registry), (0, 1, 1));
         Ok(())
+    }
+
+    /// Returns true when the registry refuses a virtual namespace with these members.
+    fn rejects(registry: &RuntimeRegistry, name: &str, members: &[&str]) -> bool {
+        registry
+            .try_register_namespace(namespace(name, Some(members)))
+            .is_err()
     }
 
     #[test]
@@ -415,27 +434,15 @@ mod tests {
             vec!["integration"],
             vec!["Bad Name"],
         ] {
-            assert!(
-                registry
-                    .try_register_namespace(namespace("integration", Some(&members)))
-                    .is_err()
-            );
+            assert!(rejects(&registry, "integration", &members));
         }
         assert_eq!(
             registry.virtual_members("integration"),
             vec!["kafka", "flink"]
         );
-        assert!(
-            registry
-                .try_register_namespace(namespace("kafka", Some(&[])))
-                .is_err()
-        );
+        assert!(rejects(&registry, "kafka", &[]));
         assert!(registry.try_remove_namespace("kafka").is_err());
-        assert!(
-            registry
-                .try_register_namespace(namespace("outer", Some(&["integration"])))
-                .is_err()
-        );
+        assert!(rejects(&registry, "outer", &["integration"]));
         registry.try_register_namespace(namespace("empty", Some(&[])))?;
         assert!(
             registry
