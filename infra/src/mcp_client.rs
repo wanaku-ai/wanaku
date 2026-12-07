@@ -149,62 +149,80 @@ fn transport_config(
     StreamableHttpClientTransportConfig::with_uri(url).custom_headers(headers)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::large_stack_frames,
-    reason = "MCP paginated client call"
-)]
-pub async fn list_tools(url: &str) -> Result<Vec<Value>, McpClientError> {
-    let url = url.to_owned();
-    let transport = build_transport(&url);
+/// Connect to the MCP server at `url` for a listing call.
+async fn connect(
+    url: &str,
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>, McpClientError> {
+    tokio::time::timeout(
+        TIMEOUT,
+        Box::pin(client_config().serve(build_transport(url))),
+    )
+    .await
+    .map_err(|_| McpClientError::Timeout {
+        url: url.to_owned(),
+    })?
+    .map_err(|e| connect_error(url, &e))
+}
 
-    let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
-        .await
-        .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| connect_error(&url, &e))?;
-
-    tracing::debug!("connected to MCP server for tools/list");
-
-    let mut all_tools = Vec::new();
+/// Read up to `max_items` items of one paginated listing, over at most 100
+/// pages. `error` builds the error for a failed page or an item that does not
+/// serialize.
+async fn collect_pages<T, F, Fut>(
+    url: &str,
+    max_items: usize,
+    error: fn(String, String) -> McpClientError,
+    fetch: F,
+) -> Result<Vec<Value>, McpClientError>
+where
+    T: serde::Serialize,
+    F: Fn(PaginatedRequestParams) -> Fut,
+    Fut: Future<Output = Result<(Vec<T>, Option<String>), ServiceError>>,
+{
+    let mut items = Vec::new();
     let mut cursor = None;
 
     for _ in 0..100 {
         let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = tokio::time::timeout(TIMEOUT, Box::pin(client.list_tools(Some(params))))
+        let (page, next_cursor) = tokio::time::timeout(TIMEOUT, Box::pin(fetch(params)))
             .await
-            .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-            .map_err(|e| McpClientError::ListTools {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
+            .map_err(|_| McpClientError::Timeout {
+                url: url.to_owned(),
+            })?
+            .map_err(|e| error(url.to_owned(), e.to_string()))?;
 
-        all_tools.extend(page.tools);
+        items.extend(page);
 
-        if all_tools.len() >= MAX_TOOLS {
-            all_tools.truncate(MAX_TOOLS);
+        if items.len() >= max_items {
+            items.truncate(max_items);
             break;
         }
 
-        match page.next_cursor {
+        match next_cursor {
             Some(next) if !next.is_empty() => cursor = Some(next),
             _ => break,
         }
     }
 
-    tracing::debug!(
-        tool_count = all_tools.len(),
-        "discovered tools from MCP server"
-    );
-
-    all_tools
+    items
         .into_iter()
-        .map(|t| {
-            serde_json::to_value(t).map_err(|e| McpClientError::ListTools {
-                url: url.clone(),
-                message: e.to_string(),
-            })
-        })
+        .map(|item| serde_json::to_value(item).map_err(|e| error(url.to_owned(), e.to_string())))
         .collect()
+}
+
+pub async fn list_tools(url: &str) -> Result<Vec<Value>, McpClientError> {
+    let client = connect(url).await?;
+    tracing::debug!("connected to MCP server for tools/list");
+
+    let client = &*client;
+    let error = |url, message| McpClientError::ListTools { url, message };
+    let tools = collect_pages(url, MAX_TOOLS, error, |params| async move {
+        let page = Box::pin(client.list_tools(Some(params))).await?;
+        Ok((page.tools, page.next_cursor))
+    })
+    .await?;
+
+    tracing::debug!(tool_count = tools.len(), "discovered tools from MCP server");
+    Ok(tools)
 }
 
 #[derive(Debug, Clone)]
@@ -429,6 +447,26 @@ fn tool_http_client() -> Result<rmcp_http::Client, rmcp_http::Error> {
         .build()
 }
 
+/// The transport of a forwarded tool call. Its HTTP client checks admission
+/// before each request.
+fn tool_transport(
+    url: &str,
+    headers: HashMap<HeaderName, HeaderValue>,
+    admission: &ForwardAdmission,
+) -> Result<StreamableHttpClientTransport<ToolHttpClient>, McpClientError> {
+    let inner = tool_http_client().map_err(|error| McpClientError::Connection {
+        url: url.to_owned(),
+        message: error.to_string(),
+    })?;
+    Ok(StreamableHttpClientTransport::with_client(
+        ToolHttpClient {
+            inner,
+            admission: admission.clone(),
+        },
+        transport_config(url, headers).reinit_on_expired_session(false),
+    ))
+}
+
 #[expect(
     clippy::large_stack_frames,
     reason = "MCP client call with argument mapping"
@@ -443,27 +481,14 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
     } = request;
     admission.admit()?;
     let url = address.to_owned();
-    let transport = StreamableHttpClientTransport::with_client(
-        ToolHttpClient {
-            inner: tool_http_client().map_err(|error| McpClientError::Connection {
-                url: url.clone(),
-                message: error.to_string(),
-            })?,
-            admission: admission.clone(),
-        },
-        transport_config(&url, headers).reinit_on_expired_session(false),
-    );
+    let transport = tool_transport(&url, headers, admission)?;
 
     let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
         .map_err(|e| connect_error(&url, &e))?;
 
-    let mut params = CallToolRequestParams::new(tool_name.to_owned());
-    if let Value::Object(args) = &arguments {
-        params = params.with_arguments(args.clone());
-    }
-
+    let params = tool_params(tool_name, &arguments);
     let result = tokio::time::timeout(TIMEOUT, Box::pin(client.peer().call_tool(params)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?
@@ -476,6 +501,14 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
         message: format!("unsupported MCP tool result: {e}"),
     })?;
     Ok(CallToolResponse { result, is_error })
+}
+
+fn tool_params(tool_name: &str, arguments: &Value) -> CallToolRequestParams {
+    let params = CallToolRequestParams::new(tool_name.to_owned());
+    match arguments {
+        Value::Object(args) => params.with_arguments(args.clone()),
+        _ => params,
+    }
 }
 
 fn tool_dispatch_error(url: &str, tool_name: &str, error: &ServiceError) -> McpClientError {
@@ -510,62 +543,23 @@ fn call_tool_error_message(error: &rmcp::ServiceError) -> String {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::large_stack_frames,
-    reason = "MCP paginated client call"
-)]
 pub async fn list_resources(url: &str) -> Result<Vec<Value>, McpClientError> {
-    let url = url.to_owned();
-    let transport = build_transport(&url);
-
-    let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
-        .await
-        .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| connect_error(&url, &e))?;
-
+    let client = connect(url).await?;
     tracing::debug!("connected to MCP server for resources/list");
 
-    let mut all_resources = Vec::new();
-    let mut cursor = None;
-
-    for _ in 0..100 {
-        let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = tokio::time::timeout(TIMEOUT, Box::pin(client.list_resources(Some(params))))
-            .await
-            .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-            .map_err(|e| McpClientError::ListResources {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        all_resources.extend(page.resources);
-
-        if all_resources.len() >= MAX_RESOURCES {
-            all_resources.truncate(MAX_RESOURCES);
-            break;
-        }
-
-        match page.next_cursor {
-            Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => break,
-        }
-    }
+    let client = &*client;
+    let error = |url, message| McpClientError::ListResources { url, message };
+    let resources = collect_pages(url, MAX_RESOURCES, error, |params| async move {
+        let page = Box::pin(client.list_resources(Some(params))).await?;
+        Ok((page.resources, page.next_cursor))
+    })
+    .await?;
 
     tracing::debug!(
-        resource_count = all_resources.len(),
+        resource_count = resources.len(),
         "discovered resources from MCP server"
     );
-
-    all_resources
-        .into_iter()
-        .map(|r| {
-            serde_json::to_value(r).map_err(|e| McpClientError::ListResources {
-                url: url.clone(),
-                message: e.to_string(),
-            })
-        })
-        .collect()
+    Ok(resources)
 }
 
 #[expect(clippy::large_stack_frames, reason = "MCP client call")]
@@ -600,123 +594,42 @@ pub async fn read_resource(
     })
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::large_stack_frames,
-    reason = "MCP paginated client call"
-)]
 pub async fn list_resource_templates(url: &str) -> Result<Vec<Value>, McpClientError> {
-    let url = url.to_owned();
-    let transport = build_transport(&url);
-
-    let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
-        .await
-        .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| connect_error(&url, &e))?;
-
+    let client = connect(url).await?;
     tracing::debug!("connected to MCP server for resources/templates/list");
 
-    let mut all_templates = Vec::new();
-    let mut cursor = None;
-
-    for _ in 0..100 {
-        let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = tokio::time::timeout(
-            TIMEOUT,
-            Box::pin(client.list_resource_templates(Some(params))),
-        )
-        .await
-        .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| McpClientError::ListResourceTemplates {
-            url: url.clone(),
-            message: e.to_string(),
-        })?;
-
-        all_templates.extend(page.resource_templates);
-
-        if all_templates.len() >= MAX_RESOURCE_TEMPLATES {
-            all_templates.truncate(MAX_RESOURCE_TEMPLATES);
-            break;
-        }
-
-        match page.next_cursor {
-            Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => break,
-        }
-    }
+    let client = &*client;
+    let error = |url, message| McpClientError::ListResourceTemplates { url, message };
+    let templates = collect_pages(url, MAX_RESOURCE_TEMPLATES, error, |params| async move {
+        let page = Box::pin(client.list_resource_templates(Some(params))).await?;
+        Ok((page.resource_templates, page.next_cursor))
+    })
+    .await?;
 
     tracing::debug!(
-        template_count = all_templates.len(),
+        template_count = templates.len(),
         "discovered resource templates from MCP server"
     );
-
-    all_templates
-        .into_iter()
-        .map(|t| {
-            serde_json::to_value(t).map_err(|e| McpClientError::ListResourceTemplates {
-                url: url.clone(),
-                message: e.to_string(),
-            })
-        })
-        .collect()
+    Ok(templates)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::large_stack_frames,
-    reason = "MCP paginated client call"
-)]
 pub async fn list_prompts(url: &str) -> Result<Vec<Value>, McpClientError> {
-    let url = url.to_owned();
-    let transport = build_transport(&url);
-
-    let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
-        .await
-        .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-        .map_err(|e| connect_error(&url, &e))?;
-
+    let client = connect(url).await?;
     tracing::debug!("connected to MCP server for prompts/list");
 
-    let mut all_prompts = Vec::new();
-    let mut cursor = None;
-
-    for _ in 0..100 {
-        let params = PaginatedRequestParams::default().with_cursor(cursor);
-        let page = tokio::time::timeout(TIMEOUT, Box::pin(client.list_prompts(Some(params))))
-            .await
-            .map_err(|_| McpClientError::Timeout { url: url.clone() })?
-            .map_err(|e| McpClientError::ListPrompts {
-                url: url.clone(),
-                message: e.to_string(),
-            })?;
-
-        all_prompts.extend(page.prompts);
-
-        if all_prompts.len() >= MAX_PROMPTS {
-            all_prompts.truncate(MAX_PROMPTS);
-            break;
-        }
-
-        match page.next_cursor {
-            Some(next) if !next.is_empty() => cursor = Some(next),
-            _ => break,
-        }
-    }
+    let client = &*client;
+    let error = |url, message| McpClientError::ListPrompts { url, message };
+    let prompts = collect_pages(url, MAX_PROMPTS, error, |params| async move {
+        let page = Box::pin(client.list_prompts(Some(params))).await?;
+        Ok((page.prompts, page.next_cursor))
+    })
+    .await?;
 
     tracing::debug!(
-        prompt_count = all_prompts.len(),
+        prompt_count = prompts.len(),
         "discovered prompts from MCP server"
     );
-
-    all_prompts
-        .into_iter()
-        .map(|p| {
-            serde_json::to_value(p).map_err(|e| McpClientError::ListPrompts {
-                url: url.clone(),
-                message: e.to_string(),
-            })
-        })
-        .collect()
+    Ok(prompts)
 }
 
 #[expect(clippy::large_stack_frames, reason = "MCP client call")]
@@ -777,18 +690,14 @@ pub struct ForwardDiscovery {
     pub prompts: Listing,
 }
 
-#[expect(
-    clippy::too_many_lines,
-    clippy::large_stack_frames,
-    reason = "MCP forward discovery aggregating multiple calls"
-)]
-pub async fn discover_forward(
+/// Connect to a forward for discovery. Errors name no URL, because the
+/// forward address can carry credentials.
+async fn connect_for_discovery(
     url: &str,
     forward_headers: HashMap<HeaderName, HeaderValue>,
-) -> Result<ForwardDiscovery, McpClientError> {
+) -> Result<rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>, McpClientError> {
     let transport = build_transport_with_headers(url, forward_headers);
-
-    let client = tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
+    tokio::time::timeout(TIMEOUT, Box::pin(client_config().serve(transport)))
         .await
         .map_err(|_| McpClientError::Timeout {
             url: "[redacted]".to_owned(),
@@ -799,54 +708,56 @@ pub async fn discover_forward(
                 *message = "MCP handshake failed".to_owned();
             }
             error
-        })?;
+        })
+}
+
+/// The identity and the capabilities that the server reported at initialization.
+fn server_identity(info: &rmcp::model::ServerPeerInfo) -> Option<McpServerInfo> {
+    let impl_info = info.server_info.as_ref()?;
+
+    let offered = &info.capabilities;
+    let capabilities = [
+        ("tools", offered.tools.is_some()),
+        ("resources", offered.resources.is_some()),
+        ("prompts", offered.prompts.is_some()),
+        ("logging", offered.logging.is_some()),
+        ("completions", offered.completions.is_some()),
+    ]
+    .into_iter()
+    .filter(|(_, present)| *present)
+    .map(|(name, _)| name.to_owned())
+    .collect();
+
+    let extensions = info
+        .capabilities
+        .extensions
+        .as_ref()
+        .map(|ext| ext.keys().cloned().collect())
+        .unwrap_or_default();
+
+    Some(McpServerInfo {
+        server_name: impl_info.name.clone(),
+        version: impl_info.version.clone(),
+        description: impl_info.description.clone(),
+        website_url: impl_info.website_url.clone(),
+        capabilities,
+        extensions,
+        instructions: info.instructions.clone(),
+    })
+}
+
+pub async fn discover_forward(
+    url: &str,
+    forward_headers: HashMap<HeaderName, HeaderValue>,
+) -> Result<ForwardDiscovery, McpClientError> {
+    let client = connect_for_discovery(url, forward_headers).await?;
 
     tracing::debug!("connected to MCP server for forward discovery");
 
-    let server_info = client.peer_info().and_then(|info| {
-        let impl_info = info.server_info.as_ref()?;
+    let server_info = client.peer_info().and_then(|info| server_identity(&info));
 
-        let mut capabilities = Vec::new();
-        if info.capabilities.tools.is_some() {
-            capabilities.push("tools".to_owned());
-        }
-        if info.capabilities.resources.is_some() {
-            capabilities.push("resources".to_owned());
-        }
-        if info.capabilities.prompts.is_some() {
-            capabilities.push("prompts".to_owned());
-        }
-        if info.capabilities.logging.is_some() {
-            capabilities.push("logging".to_owned());
-        }
-        if info.capabilities.completions.is_some() {
-            capabilities.push("completions".to_owned());
-        }
-
-        let extensions = info
-            .capabilities
-            .extensions
-            .as_ref()
-            .map(|ext| ext.keys().cloned().collect())
-            .unwrap_or_default();
-
-        Some(McpServerInfo {
-            server_name: impl_info.name.clone(),
-            version: impl_info.version.clone(),
-            description: impl_info.description.clone(),
-            website_url: impl_info.website_url.clone(),
-            capabilities,
-            extensions,
-            instructions: info.instructions.clone(),
-        })
-    });
-
-    if let Some(ref si) = server_info {
-        tracing::info!(
-            server_name = %si.server_name,
-            version = %si.version,
-            "captured MCP server identity"
-        );
+    if let Some(si) = &server_info {
+        log_server_identity(si);
     }
 
     let client = &*client;
@@ -855,20 +766,7 @@ pub async fn discover_forward(
         Ok((page.tools, page.next_cursor))
     })
     .await;
-    let resources = list_all_pages("resources/list", MAX_RESOURCES, |params| async move {
-        let page = Box::pin(client.list_resources(Some(params))).await?;
-        Ok((page.resources, page.next_cursor))
-    })
-    .await;
-    let resource_templates = list_all_pages(
-        "resources/templates/list",
-        MAX_RESOURCE_TEMPLATES,
-        |params| async move {
-            let page = Box::pin(client.list_resource_templates(Some(params))).await?;
-            Ok((page.resource_templates, page.next_cursor))
-        },
-    )
-    .await;
+    let (resources, resource_templates) = list_resource_capabilities(client).await;
     let prompts = list_all_pages("prompts/list", MAX_PROMPTS, |params| async move {
         let page = Box::pin(client.list_prompts(Some(params))).await?;
         Ok((page.prompts, page.next_cursor))
@@ -884,6 +782,33 @@ pub async fn discover_forward(
     })
 }
 
+fn log_server_identity(server_info: &McpServerInfo) {
+    tracing::info!(
+        server_name = %server_info.server_name,
+        version = %server_info.version,
+        "captured MCP server identity"
+    );
+}
+
+/// List the resources and the resource templates of a forward.
+async fn list_resource_capabilities(client: &rmcp::Peer<rmcp::RoleClient>) -> (Listing, Listing) {
+    let resources = list_all_pages("resources/list", MAX_RESOURCES, |params| async move {
+        let page = Box::pin(client.list_resources(Some(params))).await?;
+        Ok((page.resources, page.next_cursor))
+    })
+    .await;
+    let resource_templates = list_all_pages(
+        "resources/templates/list",
+        MAX_RESOURCE_TEMPLATES,
+        |params| async move {
+            let page = Box::pin(client.list_resource_templates(Some(params))).await?;
+            Ok((page.resource_templates, page.next_cursor))
+        },
+    )
+    .await;
+    (resources, resource_templates)
+}
+
 /// Maximum number of pages read for one listing. A listing that still has a
 /// next cursor after this many pages is incomplete.
 const MAX_PAGES: usize = 100;
@@ -893,10 +818,6 @@ const MAX_PAGES: usize = 100;
 /// A JSON-RPC method-not-found error on the first page means the server does
 /// not offer the capability. Any other error, a timeout, or exceeding the page
 /// or item limit makes the listing incomplete.
-#[expect(
-    clippy::too_many_lines,
-    reason = "paginated listing with error classification"
-)]
 async fn list_all_pages<T, F, Fut>(method: &str, max_items: usize, fetch: F) -> Listing
 where
     T: serde::Serialize,
@@ -911,16 +832,7 @@ where
         let (page, next_cursor) = match tokio::time::timeout(TIMEOUT, Box::pin(fetch(params))).await
         {
             Ok(Ok(page)) => page,
-            Ok(Err(ServiceError::McpError(e)))
-                if page_index == 0 && e.code == ErrorCode::METHOD_NOT_FOUND =>
-            {
-                tracing::debug!(method, "listing not supported by the MCP server");
-                return Listing::Unsupported;
-            }
-            Ok(Err(_)) => {
-                tracing::warn!(method, "listing failed during discovery");
-                return Listing::Incomplete(format!("{method} failed"));
-            }
+            Ok(Err(error)) => return failed_listing(method, page_index, &error),
             Err(_) => {
                 tracing::warn!(method, "listing timed out during discovery");
                 return Listing::Incomplete(format!("{method} timed out"));
@@ -943,6 +855,21 @@ where
 
     tracing::warn!(method, "listing did not end within the page limit");
     Listing::Incomplete(format!("{method} did not end within {MAX_PAGES} pages"))
+}
+
+/// Classify a failed listing page. A JSON-RPC method-not-found error on the
+/// first page means the server does not offer the capability.
+fn failed_listing(method: &str, page_index: usize, error: &ServiceError) -> Listing {
+    match error {
+        ServiceError::McpError(e) if page_index == 0 && e.code == ErrorCode::METHOD_NOT_FOUND => {
+            tracing::debug!(method, "listing not supported by the MCP server");
+            Listing::Unsupported
+        }
+        _ => {
+            tracing::warn!(method, "listing failed during discovery");
+            Listing::Incomplete(format!("{method} failed"))
+        }
+    }
 }
 
 fn to_values<T: serde::Serialize>(items: Vec<T>) -> Vec<Value> {
@@ -1078,42 +1005,50 @@ mod tests {
             .await;
     }
 
-    #[tokio::test]
-    #[expect(clippy::too_many_lines, reason = "mock setup for four listings")]
-    async fn discovery_separates_unsupported_and_incomplete_listings() {
-        let server = initialized_server().await;
-        // The second tools page fails after the first page succeeded.
+    /// Mount a tools listing whose second page fails after the first page
+    /// succeeded.
+    async fn mount_failing_tools_pages(server: &MockServer) {
         mount(
-            &server,
+            server,
             json!({ "method": "tools/list", "params": { "cursor": "page-2" } }),
             error_reply(-32603),
         )
         .await;
         mount(
-            &server,
+            server,
             json!({ "method": "tools/list" }),
             reply(json!({ "tools": [{ "name": "echo", "inputSchema": { "type": "object" } }], "nextCursor": "page-2" })),
         )
         .await;
+    }
+
+    /// Mount the optional listings as not implemented.
+    async fn mount_unsupported_listings(server: &MockServer) {
+        mount(
+            server,
+            json!({ "method": "resources/templates/list" }),
+            error_reply(-32601),
+        )
+        .await;
+        mount(
+            server,
+            json!({ "method": "prompts/list" }),
+            error_reply(-32601),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn discovery_separates_unsupported_and_incomplete_listings() {
+        let server = initialized_server().await;
+        mount_failing_tools_pages(&server).await;
         mount(
             &server,
             json!({ "method": "resources/list" }),
             reply(json!({ "resources": [{ "name": "doc", "uri": "file:///doc" }] })),
         )
         .await;
-        // Optional listings that the server does not implement.
-        mount(
-            &server,
-            json!({ "method": "resources/templates/list" }),
-            error_reply(-32601),
-        )
-        .await;
-        mount(
-            &server,
-            json!({ "method": "prompts/list" }),
-            error_reply(-32601),
-        )
-        .await;
+        mount_unsupported_listings(&server).await;
 
         let discovery = super::discover_forward(&server.uri(), Default::default())
             .await
@@ -1201,17 +1136,50 @@ mod tests {
         (registry, admission.expect("forward admission"))
     }
 
-    #[tokio::test]
-    async fn deletion_before_http_handoff_prevents_pending_post() {
-        use super::{StreamableHttpClient as _, StreamableHttpError, StreamableHttpResponseLimits};
-
-        let server = MockServer::start().await;
+    /// Mount a `tools/call` handler that replies `expected` times.
+    async fn mount_tool_call(server: &MockServer, expected: u64) {
         Mock::given(method("POST"))
             .and(body_partial_json(json!({"method": "tools/call"})))
             .respond_with(reply(json!({"content": []})))
-            .expect(0)
-            .mount(&server)
+            .expect(expected)
+            .mount(server)
             .await;
+    }
+
+    /// Call the `echo` tool through the production adapter.
+    async fn call_echo(
+        address: &str,
+        admission: &super::ForwardAdmission,
+    ) -> Result<super::CallToolResponse, McpClientError> {
+        RmcpInvoker
+            .call_tool(super::ToolInvocation {
+                address,
+                tool_name: "echo",
+                arguments: json!({}),
+                headers: Default::default(),
+                admission,
+            })
+            .await
+    }
+
+    fn is_forward_deleted<T>(
+        result: &Result<T, super::StreamableHttpError<rmcp_http::Error>>,
+    ) -> bool {
+        matches!(
+            result,
+            Err(super::StreamableHttpError::Io(error)) if error
+                .get_ref()
+                .and_then(|source| source.downcast_ref::<McpClientError>())
+                .is_some_and(|source| matches!(source, McpClientError::ForwardDeleted))
+        )
+    }
+
+    #[tokio::test]
+    async fn deletion_before_http_handoff_prevents_pending_post() {
+        use super::{StreamableHttpClient as _, StreamableHttpResponseLimits};
+
+        let server = MockServer::start().await;
+        mount_tool_call(&server, 0).await;
         let address = server.uri();
         let (registry, admission) = registered_tool(&address);
         let client = super::ToolHttpClient {
@@ -1233,13 +1201,7 @@ mod tests {
             StreamableHttpResponseLimits::default(),
         );
         assert!(registry.remove_forward("upstream"));
-        assert!(matches!(
-            pending.await,
-            Err(StreamableHttpError::Io(error)) if error
-                .get_ref()
-                .and_then(|source| source.downcast_ref::<McpClientError>())
-                .is_some_and(|source| matches!(source, McpClientError::ForwardDeleted))
-        ));
+        assert!(is_forward_deleted(&pending.await));
         server.verify().await;
     }
 
@@ -1265,22 +1227,9 @@ mod tests {
             ResponseTemplate::new(202),
         )
         .await;
-        Mock::given(method("POST"))
-            .and(body_partial_json(json!({"method": "tools/call"})))
-            .respond_with(reply(json!({"content": []})))
-            .expect(0)
-            .mount(&server)
-            .await;
+        mount_tool_call(&server, 0).await;
 
-        let result = RmcpInvoker
-            .call_tool(super::ToolInvocation {
-                address: &address,
-                tool_name: "echo",
-                arguments: json!({}),
-                headers: Default::default(),
-                admission: &admission,
-            })
-            .await;
+        let result = call_echo(&address, &admission).await;
         assert!(matches!(result, Err(McpClientError::ForwardDeleted)));
         server.verify().await;
     }
@@ -1315,15 +1264,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let result = RmcpInvoker
-            .call_tool(super::ToolInvocation {
-                address: &server.uri(),
-                tool_name: "echo",
-                arguments: json!({}),
-                headers: Default::default(),
-                admission: &Default::default(),
-            })
-            .await;
+        let result = call_echo(&server.uri(), &Default::default()).await;
         assert!(matches!(result, Err(McpClientError::CallTool { .. })));
         server.verify().await;
     }
