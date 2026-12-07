@@ -342,13 +342,8 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one table covers every result category"
-    )]
-    async fn chat_distinguishes_each_result_category() {
+    async fn chat_distinguishes_timeout_and_http_errors() {
         let cases = [
-            (content(&serde_json::json!("allow")), Ok("allow".to_owned())),
             (
                 content(&serde_json::json!("ok")).set_delay(Duration::from_secs(2)),
                 Err(LlmError::Timeout),
@@ -365,6 +360,16 @@ mod tests {
                 ResponseTemplate::new(503).set_body_string(UPSTREAM_BODY),
                 Err(LlmError::Status(503)),
             ),
+        ];
+        for (response, expected) in cases {
+            assert_eq!(chat_with(response).await, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn chat_distinguishes_successful_response_bodies() {
+        let cases = [
+            (content(&serde_json::json!("allow")), Ok("allow".to_owned())),
             (
                 ResponseTemplate::new(200).set_body_string(UPSTREAM_BODY),
                 Err(LlmError::MalformedJson),
