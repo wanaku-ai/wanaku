@@ -195,12 +195,28 @@ impl CompiledEvaluator {
         }
     }
 
+    /// Instantiates a fresh evaluator component in the store.
+    fn instantiate(
+        &self,
+        store: &mut Store<HostState>,
+    ) -> Result<EvaluatorAction, EvaluatorExecutionError> {
+        match EvaluatorAction::instantiate(&mut *store, &self.component, &self.linker) {
+            Ok(instance) => Ok(instance),
+            Err(e) => {
+                if store.data().mode == ExecutionMode::Production {
+                    tracing::error!(
+                        evaluator = %self.name,
+                        error = %e,
+                        "failed to instantiate WASM evaluator"
+                    );
+                }
+                Err(EvaluatorExecutionError::Instantiation)
+            }
+        }
+    }
+
     /// Execute the evaluator with the given context.
     /// Creates a fresh WASM instance per call — no state sharing.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "WASM instantiation and execution pipeline"
-    )]
     #[expect(
         clippy::needless_pass_by_value,
         reason = "ctx is moved into the WASM store"
@@ -220,20 +236,7 @@ impl CompiledEvaluator {
 
         let _ticker = self.configure_deadline(&mut store, limits)?;
 
-        let instance = match EvaluatorAction::instantiate(&mut store, &self.component, &self.linker)
-        {
-            Ok(i) => i,
-            Err(e) => {
-                if store.data().mode == ExecutionMode::Production {
-                    tracing::error!(
-                        evaluator = %self.name,
-                        error = %e,
-                        "failed to instantiate WASM evaluator"
-                    );
-                }
-                return Err(EvaluatorExecutionError::Instantiation);
-            }
-        };
+        let instance = self.instantiate(&mut store)?;
 
         if let Err(e) = instance.call_evaluate(&mut store, &ctx) {
             if store.data().mode == ExecutionMode::Production {

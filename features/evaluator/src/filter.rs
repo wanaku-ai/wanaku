@@ -49,10 +49,6 @@ impl EvaluatorFilter {
         Ok(outcome)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "request evaluation pipeline resolves one immutable configuration snapshot"
-    )]
     async fn evaluate_scope(
         &self,
         ctx: &mut HttpFilterContext<'_>,
@@ -60,13 +56,7 @@ impl EvaluatorFilter {
         namespace: &str,
         scope: &AuthorizedScope,
     ) -> Result<FilterAction, FilterError> {
-        let Some(method) = ctx
-            .get_metadata(wanaku_filters::MCP_METHOD_KEY)
-            .map(str::to_owned)
-        else {
-            if let Some(metrics) = ctx.extensions.get::<MetricsStore>() {
-                metrics.record_skip(&SkipReason::MissingMethod);
-            }
+        let Some(method) = request_method(ctx) else {
             return Ok(FilterAction::Continue);
         };
         let namespace = namespace.to_owned();
@@ -76,95 +66,223 @@ impl EvaluatorFilter {
             .cloned()
             .unwrap_or_default()
             .resolve(&namespace);
-        let mut audit = RequestAudit {
-            scope,
-            method: &method,
-            namespace: &namespace,
-            posture: &posture,
-            evaluator: None,
-            engine: None,
-            revision: None,
-            start: std::time::Instant::now(),
-            schema_retry: Default::default(),
-        };
+        let mut audit = RequestAudit::new(scope, &method, &namespace, &posture);
         if posture.mode == EnforcementMode::Disabled {
             tracing::warn!(namespace = %namespace, reason = ?posture.disabled_reason, "evaluator governance disabled");
             return finish(ctx, body, &audit, Outcome::Skipped(Skip::Disabled));
         }
-        let state = ctx.extensions.get::<EvaluatorState>().cloned();
-        let config = state
-            .as_ref()
-            .and_then(|state| state.try_active_config().ok());
-        let evaluator = config
-            .as_ref()
-            .and_then(|config| config.find_matching(&method, &namespace));
-        // Discovery and protocol traffic require an explicit evaluator. Only
-        // action methods inherit the fail-closed governance baseline.
-        if !is_governed_method(&method) && evaluator.is_none() {
-            return Ok(FilterAction::Continue);
-        }
-        let (Some(state), Some(config)) = (state, config) else {
-            return finish(
-                ctx,
-                body,
-                &audit,
-                Outcome::Failure(EvaluatorFailure::StateUnavailable),
-            );
+        let selected = match select_evaluator(ctx, &mut audit) {
+            Selection::Ungoverned => return Ok(FilterAction::Continue),
+            Selection::Finished(outcome) => return finish(ctx, body, &audit, outcome),
+            Selection::Selected(selected) => selected,
         };
-        audit.revision = config.revision_id;
-        if let Some(reason) = config.invalid_reason {
-            return finish(ctx, body, &audit, Outcome::Unavailable(reason));
-        }
-        let Some(evaluator) = evaluator else {
-            if let Some(metrics) = ctx.extensions.get::<MetricsStore>() {
-                metrics.record_trigger_match(false);
-                metrics.record_skip(&SkipReason::Unmatched);
-            }
-            return finish(ctx, body, &audit, Outcome::NoMatch);
-        };
-        audit.evaluator = Some(&evaluator.name);
-        audit.engine = Some(&evaluator.engine);
+        audit.evaluator = Some(&selected.evaluator.name);
+        audit.engine = Some(&selected.evaluator.engine);
         if let Some(metrics) = ctx.extensions.get::<MetricsStore>() {
             metrics.record_trigger_match(true);
         }
-        if skip_external(&posture, &evaluator.engine) {
-            return finish(
-                ctx,
-                body,
-                &audit,
-                Outcome::Skipped(Skip::ExternalEvaluationDisabled),
-            );
+        let outcome = Box::pin(run_selected(ctx, body, &audit, &selected)).await;
+        finish(ctx, body, &audit, outcome)
+    }
+}
+
+/// The MCP method of the request. A request without one is counted as a skip.
+fn request_method(ctx: &HttpFilterContext<'_>) -> Option<String> {
+    let method = ctx
+        .get_metadata(wanaku_filters::MCP_METHOD_KEY)
+        .map(str::to_owned);
+    if method.is_none()
+        && let Some(metrics) = ctx.extensions.get::<MetricsStore>()
+    {
+        metrics.record_skip(&SkipReason::MissingMethod);
+    }
+    method
+}
+
+/// The result of evaluator selection for one request scope.
+enum Selection {
+    /// Discovery or protocol traffic with no explicit evaluator.
+    Ungoverned,
+    /// Selection ended with an outcome that the filter records.
+    Finished(Outcome),
+    Selected(Box<SelectedEvaluator>),
+}
+
+/// The evaluator that matched a request, with the configuration snapshot it came from.
+struct SelectedEvaluator {
+    state: EvaluatorState,
+    config: std::sync::Arc<crate::state::ActiveSnapshot>,
+    evaluator: crate::config::EvaluatorDef,
+}
+
+/// Selects the evaluator of a request from one immutable configuration snapshot, and
+/// records the snapshot revision in the audit.
+fn select_evaluator(ctx: &HttpFilterContext<'_>, audit: &mut RequestAudit<'_>) -> Selection {
+    let state = ctx.extensions.get::<EvaluatorState>().cloned();
+    let config = state
+        .as_ref()
+        .and_then(|state| state.try_active_config().ok());
+    let evaluator = config
+        .as_ref()
+        .and_then(|config| config.find_matching(audit.method, audit.namespace));
+    // Discovery and protocol traffic require an explicit evaluator. Only
+    // action methods inherit the fail-closed governance baseline.
+    if !is_governed_method(audit.method) && evaluator.is_none() {
+        return Selection::Ungoverned;
+    }
+    let (Some(state), Some(config)) = (state, config) else {
+        return Selection::Finished(Outcome::Failure(EvaluatorFailure::StateUnavailable));
+    };
+    audit.revision = config.revision_id;
+    if let Some(reason) = config.invalid_reason {
+        return Selection::Finished(Outcome::Unavailable(reason));
+    }
+    let Some(evaluator) = evaluator else {
+        if let Some(metrics) = ctx.extensions.get::<MetricsStore>() {
+            metrics.record_trigger_match(false);
+            metrics.record_skip(&SkipReason::Unmatched);
         }
-        let Some(registry) = ctx.extensions.get::<RuntimeRegistry>().cloned() else {
-            config.record_failure(&evaluator.name);
-            return finish(
-                ctx,
-                body,
-                &audit,
-                Outcome::Failure(EvaluatorFailure::RegistryUnavailable),
-            );
-        };
-        let Some(interactions) = ctx.extensions.get::<InMemoryInteractionStore>().cloned() else {
-            config.record_failure(&evaluator.name);
-            return finish(
-                ctx,
-                body,
-                &audit,
-                Outcome::Failure(EvaluatorFailure::InteractionsUnavailable),
-            );
-        };
-        let Some(compiled) = config.get_compiled(&evaluator.processor.path) else {
-            config.record_failure(&evaluator.name);
-            return finish(
-                ctx,
-                body,
-                &audit,
-                Outcome::Failure(EvaluatorFailure::ProcessorUnavailable),
-            );
-        };
-        let tool_name = ctx
-            .get_metadata(wanaku_filters::MCP_NAME_KEY)
-            .map(str::to_owned);
+        return Selection::Finished(Outcome::NoMatch);
+    };
+    Selection::Selected(Box::new(SelectedEvaluator {
+        state,
+        config,
+        evaluator,
+    }))
+}
+
+/// The request extensions and the compiled processor that an evaluation needs.
+struct ExecutionInputs {
+    registry: RuntimeRegistry,
+    interactions: InMemoryInteractionStore,
+    compiled: std::sync::Arc<crate::engine::CompiledEvaluator>,
+}
+
+fn execution_inputs(
+    ctx: &HttpFilterContext<'_>,
+    selected: &SelectedEvaluator,
+) -> Result<ExecutionInputs, EvaluatorFailure> {
+    let registry = ctx
+        .extensions
+        .get::<RuntimeRegistry>()
+        .cloned()
+        .ok_or(EvaluatorFailure::RegistryUnavailable)?;
+    let interactions = ctx
+        .extensions
+        .get::<InMemoryInteractionStore>()
+        .cloned()
+        .ok_or(EvaluatorFailure::InteractionsUnavailable)?;
+    let compiled = selected
+        .config
+        .get_compiled(&selected.evaluator.processor.path)
+        .ok_or(EvaluatorFailure::ProcessorUnavailable)?;
+    Ok(ExecutionInputs {
+        registry,
+        interactions,
+        compiled,
+    })
+}
+
+/// Skips external evaluation when the posture disables it, and gathers the execution inputs.
+fn prepare_execution(
+    ctx: &HttpFilterContext<'_>,
+    audit: &RequestAudit<'_>,
+    selected: &SelectedEvaluator,
+) -> Result<ExecutionInputs, Outcome> {
+    if skip_external(audit.posture, &selected.evaluator.engine) {
+        return Err(Outcome::Skipped(Skip::ExternalEvaluationDisabled));
+    }
+    execution_inputs(ctx, selected).map_err(|failure| {
+        selected.config.record_failure(&selected.evaluator.name);
+        Outcome::Failure(failure)
+    })
+}
+
+/// Runs the selected evaluator: the engine first, then the action processor.
+async fn run_selected(
+    ctx: &HttpFilterContext<'_>,
+    body: &Option<Bytes>,
+    audit: &RequestAudit<'_>,
+    selected: &SelectedEvaluator,
+) -> Outcome {
+    let inputs = match prepare_execution(ctx, audit, selected) {
+        Ok(inputs) => inputs,
+        Err(outcome) => return outcome,
+    };
+    let request = RequestInputs::new(ctx, body, audit.scope, &selected.evaluator, &inputs);
+    let schema = selected
+        .config
+        .get_compiled_schema(&selected.evaluator.name);
+    let metrics = ctx.extensions.get::<MetricsStore>();
+    let engine = Box::pin(run_engine(
+        selected,
+        audit,
+        &request,
+        schema.as_deref(),
+        metrics,
+    ));
+    let llm_result = match engine.await {
+        Ok(result) => result,
+        Err(outcome) => return outcome,
+    };
+    let eval_ctx = request.into_evaluation_context(audit, llm_result);
+    let processor = ProcessorRun {
+        ctx,
+        selected,
+        inputs,
+        schema,
+    };
+    Box::pin(processor.run(audit, eval_ctx)).await
+}
+
+/// Runs the evaluation engine (for example an LLM) of the selected evaluator. A failure
+/// is counted for the evaluator and becomes the outcome.
+async fn run_engine(
+    selected: &SelectedEvaluator,
+    audit: &RequestAudit<'_>,
+    request: &RequestInputs,
+    schema: Option<&crate::schema::CompiledSchema>,
+    metrics: Option<&MetricsStore>,
+) -> Result<String, Outcome> {
+    let mcp = request.mcp_context(audit.method);
+    crate::evaluation::execute(
+        &selected.evaluator,
+        &selected.evaluator.engine,
+        &crate::evaluation::EvaluationContext {
+            state: &selected.state,
+            mcp: &mcp,
+            namespace: audit.namespace,
+            arguments: &request.raw_arguments,
+            schema_retry: Some(&audit.schema_retry),
+            compiled_schema: schema,
+            metrics,
+        },
+    )
+    .await
+    .map_err(|error| {
+        selected.config.record_failure(&selected.evaluator.name);
+        Outcome::Failure(EvaluatorFailure::Engine(error))
+    })
+}
+
+/// The parsed request data that the engine and the processor read.
+struct RequestInputs {
+    tool_name: Option<String>,
+    raw_arguments: serde_json::Value,
+    arguments: HashMap<String, String>,
+    conversation_id: Option<String>,
+    history: Vec<wanaku_types::interactions::Interaction>,
+    tools: Vec<wanaku_types::registry::ToolEntry>,
+}
+
+impl RequestInputs {
+    fn new(
+        ctx: &HttpFilterContext<'_>,
+        body: &Option<Bytes>,
+        scope: &AuthorizedScope,
+        evaluator: &crate::config::EvaluatorDef,
+        inputs: &ExecutionInputs,
+    ) -> Self {
         let raw_arguments = parse_raw_arguments(body);
         let arguments = string_arguments(&raw_arguments);
         let conversation_id = arguments
@@ -172,93 +290,120 @@ impl EvaluatorFilter {
             .cloned();
         let history = conversation_id
             .as_ref()
-            .map(|id| scope.history(&interactions, id))
+            .map(|id| scope.history(&inputs.interactions, id))
             .unwrap_or_default();
         let tools = if crate::evaluation::requires_tools(&evaluator.engine) {
-            scope.tools(&registry)
+            scope.tools(&inputs.registry)
         } else {
             Vec::new()
         };
-        let mcp = McpContext::new(&method, tool_name.as_deref(), &arguments, &tools, &history);
-        let schema = config.get_compiled_schema(&evaluator.name);
-        let metrics = ctx.extensions.get::<MetricsStore>().cloned();
-        let result = Box::pin(crate::evaluation::execute(
-            &evaluator,
-            &evaluator.engine,
-            &crate::evaluation::EvaluationContext {
-                state: &state,
-                mcp: &mcp,
-                namespace: &namespace,
-                arguments: &raw_arguments,
-                schema_retry: Some(&audit.schema_retry),
-                compiled_schema: schema.as_deref(),
-                metrics: metrics.as_ref(),
-            },
-        ))
-        .await;
-        let llm_result = match result {
-            Ok(result) => result,
-            Err(error) => {
-                config.record_failure(&evaluator.name);
-                return finish(
-                    ctx,
-                    body,
-                    &audit,
-                    Outcome::Failure(EvaluatorFailure::Engine(error)),
-                );
-            }
-        };
-        let eval_ctx = crate::host::types::EvaluationContext {
-            method: method.clone(),
-            namespace: namespace.clone(),
-            tool_name,
-            arguments: arguments.into_iter().collect(),
-            llm_result,
+        Self {
+            tool_name: ctx
+                .get_metadata(wanaku_filters::MCP_NAME_KEY)
+                .map(str::to_owned),
+            raw_arguments,
+            arguments,
             conversation_id,
-        };
+            history,
+            tools,
+        }
+    }
+
+    fn mcp_context<'a>(&'a self, method: &'a str) -> McpContext<'a> {
+        McpContext::new(
+            method,
+            self.tool_name.as_deref(),
+            &self.arguments,
+            &self.tools,
+            &self.history,
+        )
+    }
+
+    fn into_evaluation_context(
+        self,
+        audit: &RequestAudit<'_>,
+        llm_result: String,
+    ) -> crate::host::types::EvaluationContext {
+        crate::host::types::EvaluationContext {
+            method: audit.method.to_owned(),
+            namespace: audit.namespace.to_owned(),
+            tool_name: self.tool_name,
+            arguments: self.arguments.into_iter().collect(),
+            llm_result,
+            conversation_id: self.conversation_id,
+        }
+    }
+}
+
+/// One run of the action processor of the selected evaluator.
+struct ProcessorRun<'a> {
+    ctx: &'a HttpFilterContext<'a>,
+    selected: &'a SelectedEvaluator,
+    inputs: ExecutionInputs,
+    schema: Option<std::sync::Arc<crate::schema::CompiledSchema>>,
+}
+
+impl ProcessorRun<'_> {
+    async fn run(
+        self,
+        audit: &RequestAudit<'_>,
+        eval_ctx: crate::host::types::EvaluationContext,
+    ) -> Outcome {
+        let SelectedEvaluator {
+            state,
+            config,
+            evaluator,
+        } = self.selected;
+        let metrics = self.ctx.extensions.get::<MetricsStore>();
+        let (compiled, execution) = self.into_execution(audit);
         let wasm_start = std::time::Instant::now();
         let result = state
             .processor_runner()
-            .run(
-                compiled,
-                crate::engine::ExecutionContext {
-                    scope: scope.clone(),
-                    copy_grant: ctx
-                        .extensions
-                        .get::<ToolCopyGrant>()
-                        .filter(|grant| grant.evaluator == evaluator.name)
-                        .cloned(),
-                    registry,
-                    interactions,
-                    compiled_schema: schema,
-                    mode: crate::engine::ExecutionMode::Production,
-                    limits: None,
-                    allow_side_effects: posture.mode == EnforcementMode::Enforce,
-                },
-                eval_ctx,
-            )
+            .run(compiled, execution, eval_ctx)
             .await;
-        if let Some(metrics) = &metrics {
+        if let Some(metrics) = metrics {
             metrics.record_wasm_execution(&evaluator.name, wasm_start.elapsed());
         }
         match result {
             Ok(result) => {
                 config.record_success(&evaluator.name);
-                finish(
-                    ctx,
-                    body,
-                    &audit,
-                    Outcome::Evaluated {
-                        action: result.action,
-                        side_effects_suppressed: result.side_effects_suppressed,
-                    },
-                )
+                Outcome::Evaluated {
+                    action: result.action,
+                    side_effects_suppressed: result.side_effects_suppressed,
+                }
             }
             Err(failure) => {
                 config.record_failure(&evaluator.name);
-                finish(ctx, body, &audit, Outcome::Failure(failure))
+                Outcome::Failure(failure)
             }
         }
+    }
+
+    /// The compiled processor and its production execution context.
+    fn into_execution(
+        self,
+        audit: &RequestAudit<'_>,
+    ) -> (
+        std::sync::Arc<crate::engine::CompiledEvaluator>,
+        crate::engine::ExecutionContext,
+    ) {
+        let copy_grant = self
+            .ctx
+            .extensions
+            .get::<ToolCopyGrant>()
+            .filter(|grant| grant.evaluator == self.selected.evaluator.name)
+            .cloned();
+        let execution = crate::engine::ExecutionContext {
+            scope: audit.scope.clone(),
+            copy_grant,
+            registry: self.inputs.registry,
+            interactions: self.inputs.interactions,
+            compiled_schema: self.schema,
+            mode: crate::engine::ExecutionMode::Production,
+            limits: None,
+            allow_side_effects: audit.posture.mode == EnforcementMode::Enforce,
+        };
+        (self.inputs.compiled, execution)
     }
 }
 
@@ -285,6 +430,27 @@ struct RequestAudit<'a> {
     revision: Option<u64>,
     start: std::time::Instant,
     schema_retry: std::sync::atomic::AtomicBool,
+}
+
+impl<'a> RequestAudit<'a> {
+    fn new(
+        scope: &'a AuthorizedScope,
+        method: &'a str,
+        namespace: &'a str,
+        posture: &'a GovernancePosture,
+    ) -> Self {
+        Self {
+            scope,
+            method,
+            namespace,
+            posture,
+            evaluator: None,
+            engine: None,
+            revision: None,
+            start: std::time::Instant::now(),
+            schema_retry: Default::default(),
+        }
+    }
 }
 
 fn finish(
@@ -382,21 +548,44 @@ fn outcome_event(
     audit: &RequestAudit<'_>,
     outcome: &Outcome,
 ) -> AuditEvent {
-    let effective = outcome.effective_action(audit.posture);
-    let decision = match effective {
-        "block" => AuditDecision::Block,
-        "reject_malformed" => AuditDecision::RejectMalformed,
-        "warn" => AuditDecision::Warn,
-        _ => AuditDecision::Allow,
-    };
     let mut event = AuditEvent::new(
         AuditCategory::Decision,
-        decision,
+        audit_decision(outcome.effective_action(audit.posture)),
         audit.method,
         format!("evaluator_{}", outcome.reason()),
         "Evaluator governance decision.",
     );
     event.namespace = Some(audit.namespace.to_owned());
+    add_scope_attributes(&mut event, ctx);
+    event.evaluator = audit.evaluator.map(str::to_owned);
+    event.filter = Some("wanaku_evaluator".to_owned());
+    event.policy_revision = audit.revision.map(|revision| revision.to_string());
+    event.target = wanaku_filters::audit_target(ctx, audit.method).map(str::to_owned);
+    event.target_type = target_type(audit.method).map(str::to_owned);
+    event.duration_ms = u64::try_from(audit.start.elapsed().as_millis()).ok();
+    add_outcome_attributes(&mut event, audit, outcome);
+    wanaku_types::audit::add_mcp_request_context_with_id(
+        &mut event,
+        body.map(bytes::Bytes::as_ref),
+        ctx.request_id(),
+    );
+    if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
+        execution.attach(&mut event, ctx.request_id());
+    }
+    event
+}
+
+fn audit_decision(effective_action: &str) -> AuditDecision {
+    match effective_action {
+        "block" => AuditDecision::Block,
+        "reject_malformed" => AuditDecision::RejectMalformed,
+        "warn" => AuditDecision::Warn,
+        _ => AuditDecision::Allow,
+    }
+}
+
+/// Adds the handler ancestry and the virtual namespace scope to an audit event.
+fn add_scope_attributes(event: &mut AuditEvent, ctx: &HttpFilterContext<'_>) {
     if let Some(invocation) = ctx
         .extensions
         .get::<wanaku_types::wasm::InvocationContext>()
@@ -417,22 +606,6 @@ fn outcome_event(
             serde_json::json!(ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)),
         );
     }
-    event.evaluator = audit.evaluator.map(str::to_owned);
-    event.filter = Some("wanaku_evaluator".to_owned());
-    event.policy_revision = audit.revision.map(|revision| revision.to_string());
-    event.target = wanaku_filters::audit_target(ctx, audit.method).map(str::to_owned);
-    event.target_type = target_type(audit.method).map(str::to_owned);
-    event.duration_ms = u64::try_from(audit.start.elapsed().as_millis()).ok();
-    add_outcome_attributes(&mut event, audit, outcome);
-    wanaku_types::audit::add_mcp_request_context_with_id(
-        &mut event,
-        body.map(bytes::Bytes::as_ref),
-        ctx.request_id(),
-    );
-    if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {
-        execution.attach(&mut event, ctx.request_id());
-    }
-    event
 }
 
 fn target_type(method: &str) -> Option<&'static str> {
@@ -471,13 +644,28 @@ fn processor_outcome(outcome: &Outcome, posture: &GovernancePosture) -> Option<&
     }
 }
 
-fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outcome: &Outcome) {
-    let evaluation_status = match outcome {
+const fn evaluation_status(outcome: &Outcome) -> &'static str {
+    match outcome {
         Outcome::Skipped(_) => "not_evaluated",
         Outcome::Failure(_) | Outcome::Unavailable(_) => "error",
         Outcome::NoMatch => "no_match",
         Outcome::Evaluated { .. } => "evaluated",
-    };
+    }
+}
+
+fn add_engine_attributes(event: &mut AuditEvent, engine: &EvaluationEngine) {
+    event
+        .attributes
+        .insert("engine".to_owned(), serde_json::json!(engine.kind()));
+    if let EvaluationEngine::Opa(opa) = engine {
+        event.attributes.insert(
+            "decision_path".to_owned(),
+            serde_json::json!(opa.decision_path),
+        );
+    }
+}
+
+fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outcome: &Outcome) {
     if let serde_json::Value::Object(attributes) = serde_json::json!({
         "effective_action": outcome.effective_action(audit.posture),
         "would_be_action": outcome.proposed_action(audit.posture),
@@ -487,22 +675,14 @@ fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outc
         "failure": outcome.failure_used(),
         "side_effects_suppressed": suppressed_effects(outcome, audit.posture),
         "no_match": matches!(outcome, Outcome::NoMatch),
-        "evaluation_status": evaluation_status,
+        "evaluation_status": evaluation_status(outcome),
         "schema_retries": u8::from(audit.schema_retry.load(std::sync::atomic::Ordering::Relaxed)),
         "processor_outcome": processor_outcome(outcome, audit.posture),
     }) {
         event.attributes.extend(attributes);
     }
     if let Some(engine) = audit.engine {
-        event
-            .attributes
-            .insert("engine".to_owned(), serde_json::json!(engine.kind()));
-        if let EvaluationEngine::Opa(opa) = engine {
-            event.attributes.insert(
-                "decision_path".to_owned(),
-                serde_json::json!(opa.decision_path),
-            );
-        }
+        add_engine_attributes(event, engine);
     }
     if audit.posture.mode == EnforcementMode::Disabled {
         event.attributes.insert(
@@ -512,10 +692,6 @@ fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outc
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "action dispatch with multiple variants"
-)]
 fn dispatch_action(
     ctx: &mut HttpFilterContext<'_>,
     scope: &AuthorizedScope,
@@ -526,24 +702,45 @@ fn dispatch_action(
     let json_rpc_id = wanaku_filters::response::json_rpc_id_from_metadata(
         ctx.get_metadata(wanaku_filters::MCP_ID_KEY),
     );
-
     match result {
         ActionResult::Pass => Ok(FilterAction::Continue),
+        ActionResult::FilterTools(tool_names) => {
+            if method != wanaku_types::TOOLS_LIST {
+                tracing::warn!(evaluator = %evaluator_name, "filter_tools called on non-tools/list, ignoring");
+                return Ok(FilterAction::Continue);
+            }
+            Ok(filtered_tools(ctx, scope, &tool_names, &json_rpc_id))
+        }
+        ActionResult::SetMetadata(key, value) => {
+            Ok(set_evaluator_metadata(ctx, &key, &value, &json_rpc_id))
+        }
+        signal => Ok(signal_action(ctx, signal, evaluator_name, &json_rpc_id)),
+    }
+}
+
+/// Applies a block, a malformed-input rejection or a warning from an evaluator.
+fn signal_action(
+    ctx: &mut HttpFilterContext<'_>,
+    signal: ActionResult,
+    evaluator_name: &str,
+    json_rpc_id: &serde_json::Value,
+) -> FilterAction {
+    match signal {
         ActionResult::Block(reason) => {
             tracing::warn!(evaluator = %evaluator_name, reason = %reason, "request blocked");
-            Ok(wanaku_filters::response::json_rpc_error(
-                &json_rpc_id,
+            wanaku_filters::response::json_rpc_error(
+                json_rpc_id,
                 -32001,
                 &format!("blocked by evaluator {evaluator_name}: {reason}"),
-            ))
+            )
         }
         ActionResult::RejectMalformed(reason) => {
             tracing::warn!(evaluator = %evaluator_name, reason = %reason, "rejected: malformed input");
-            Ok(wanaku_filters::response::json_rpc_error(
-                &json_rpc_id,
+            wanaku_filters::response::json_rpc_error(
+                json_rpc_id,
                 -32002,
                 &format!("evaluator {evaluator_name}: malformed input — {reason}"),
-            ))
+            )
         }
         ActionResult::Warn(message) => {
             tracing::warn!(evaluator = %evaluator_name, message = %message, "evaluator warning");
@@ -551,42 +748,54 @@ fn dispatch_action(
                 format!("wanaku.evaluator.{evaluator_name}.warning"),
                 &message,
             );
-            Ok(FilterAction::Continue)
+            FilterAction::Continue
         }
-        ActionResult::FilterTools(tool_names) => {
-            if method != wanaku_types::TOOLS_LIST {
-                tracing::warn!(evaluator = %evaluator_name, "filter_tools called on non-tools/list, ignoring");
-                return Ok(FilterAction::Continue);
-            }
-
-            let registry = ctx.extensions.get::<RuntimeRegistry>();
-            let mcp_tools: Vec<_> = tool_names
-                .iter()
-                .filter_map(|name| scope.tool(registry?, name))
-                .map(|tool| tool.mcp_definition())
-                .collect();
-
-            let response = serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": json_rpc_id,
-                "result": { "tools": mcp_tools }
-            });
-            Ok(FilterAction::Reject(
-                wanaku_filters::response::json_response(Bytes::from(response.to_string())),
-            ))
-        }
-        ActionResult::SetMetadata(key, value) => {
-            if protected_routing_metadata(&key) {
-                return Ok(wanaku_filters::response::json_rpc_error(
-                    &json_rpc_id,
-                    -32002,
-                    "evaluator cannot change routing metadata",
-                ));
-            }
-            ctx.set_metadata(&key, &value);
-            Ok(FilterAction::Continue)
+        ActionResult::Pass | ActionResult::FilterTools(_) | ActionResult::SetMetadata(..) => {
+            FilterAction::Continue
         }
     }
+}
+
+/// Sets request metadata for an evaluator. Routing metadata cannot change.
+fn set_evaluator_metadata(
+    ctx: &mut HttpFilterContext<'_>,
+    key: &str,
+    value: &str,
+    json_rpc_id: &serde_json::Value,
+) -> FilterAction {
+    if protected_routing_metadata(key) {
+        return wanaku_filters::response::json_rpc_error(
+            json_rpc_id,
+            -32002,
+            "evaluator cannot change routing metadata",
+        );
+    }
+    ctx.set_metadata(key, value);
+    FilterAction::Continue
+}
+
+/// Answers `tools/list` with only the named tools that the scope can see.
+fn filtered_tools(
+    ctx: &HttpFilterContext<'_>,
+    scope: &AuthorizedScope,
+    tool_names: &[String],
+    json_rpc_id: &serde_json::Value,
+) -> FilterAction {
+    let registry = ctx.extensions.get::<RuntimeRegistry>();
+    let mcp_tools: Vec<_> = tool_names
+        .iter()
+        .filter_map(|name| scope.tool(registry?, name))
+        .map(|tool| tool.mcp_definition())
+        .collect();
+
+    let response = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": json_rpc_id,
+        "result": { "tools": mcp_tools }
+    });
+    FilterAction::Reject(wanaku_filters::response::json_response(Bytes::from(
+        response.to_string(),
+    )))
 }
 
 /// The `params.arguments` object with its JSON types, or an empty object.
