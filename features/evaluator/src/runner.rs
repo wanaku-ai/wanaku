@@ -156,6 +156,8 @@ mod tests {
 
     fn execution() -> ExecutionContext {
         ExecutionContext {
+            scope: Default::default(),
+            copy_grant: None,
             registry: RuntimeRegistry::new(),
             interactions: InMemoryInteractionStore::new(1),
             compiled_schema: None,

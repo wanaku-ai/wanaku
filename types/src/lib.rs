@@ -3,6 +3,7 @@
 pub mod agents;
 pub mod audit;
 pub mod audit_redaction;
+pub mod authorization;
 pub mod config;
 pub mod connectors;
 pub mod correlation;

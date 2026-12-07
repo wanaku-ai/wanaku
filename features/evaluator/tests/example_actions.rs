@@ -19,6 +19,7 @@ use std::sync::Arc;
 use wanaku_feature_evaluator::action::ActionResult;
 use wanaku_feature_evaluator::engine::CompiledEvaluator;
 use wanaku_feature_evaluator::schema::CompiledSchema;
+use wanaku_feature_evaluator::scope::AuthorizedScope;
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::interactions::InMemoryInteractionStore;
 use wanaku_types::registry::ToolRegistry;
@@ -52,7 +53,7 @@ fn eval_context(
 
 #[test]
 #[ignore = "requires actions/dist built with cargo-component"]
-fn audit_capabilities_prevent_real_processor_registry_writes() {
+fn assembly_action_reads_the_catalog_in_audit_mode() {
     let path = action_path("assembly_filter_action.wasm");
     let processor = CompiledEvaluator::from_file("assembly", &path).unwrap();
     let registry = RuntimeRegistry::new();
@@ -67,6 +68,8 @@ fn audit_capabilities_prevent_real_processor_registry_writes() {
     let result = processor
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: AuthorizedScope::new(Some("default"), None),
+                copy_grant: None,
                 registry: registry.clone(),
                 interactions: InMemoryInteractionStore::new(10),
                 compiled_schema: None,
@@ -77,8 +80,8 @@ fn audit_capabilities_prevent_real_processor_registry_writes() {
             eval_context("tools/list", r#"["alpha"]"#),
         )
         .unwrap();
-    assert!(matches!(result.action, ActionResult::FilterTools(_)));
-    assert!(result.side_effects_suppressed);
+    assert!(matches!(result.action, ActionResult::FilterTools(names) if names == ["alpha"]));
+    assert!(!result.side_effects_suppressed);
     assert_eq!(serde_json::to_value(registry.list_tools()).unwrap(), before);
 }
 
@@ -93,6 +96,8 @@ fn safety_action_blocks_on_red() {
     let result = compiled
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: Default::default(),
+                copy_grant: None,
                 registry: RuntimeRegistry::new(),
                 interactions: InMemoryInteractionStore::new(100),
                 compiled_schema: None,
@@ -122,6 +127,8 @@ fn safety_action_warns_on_yellow() {
     let result = compiled
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: Default::default(),
+                copy_grant: None,
                 registry: RuntimeRegistry::new(),
                 interactions: InMemoryInteractionStore::new(100),
                 compiled_schema: None,
@@ -151,6 +158,8 @@ fn safety_action_passes_on_green() {
     let result = compiled
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: Default::default(),
+                copy_grant: None,
                 registry: RuntimeRegistry::new(),
                 interactions: InMemoryInteractionStore::new(100),
                 compiled_schema: None,
@@ -181,6 +190,8 @@ fn block_action_includes_llm_result_in_reason() {
     let result = compiled
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: Default::default(),
+                copy_grant: None,
                 registry: RuntimeRegistry::new(),
                 interactions: InMemoryInteractionStore::new(100),
                 compiled_schema: None,
@@ -224,6 +235,8 @@ fn evaluate_with_schema_passed_to_host() {
     let result = compiled
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: Default::default(),
+                copy_grant: None,
                 registry: RuntimeRegistry::new(),
                 interactions: InMemoryInteractionStore::new(100),
                 compiled_schema,
@@ -248,7 +261,7 @@ fn assembly_action_skips_tools_from_other_namespaces() {
     let path = action_path("assembly_filter_action.wasm");
     let processor = CompiledEvaluator::from_file("assembly", &path).unwrap();
     let registry = RuntimeRegistry::new();
-    for (name, namespace) in [("shared", "default"), ("private", "tenant-b")] {
+    for (name, namespace) in [("shared", "curated"), ("private", "tenant-b")] {
         registry.register_tool(
             serde_json::from_value(serde_json::json!({
                 "name": name, "description": "test", "uri": "test", "type": "mcp-forward",
@@ -262,6 +275,8 @@ fn assembly_action_skips_tools_from_other_namespaces() {
     let result = processor
         .evaluate(
             wanaku_feature_evaluator::engine::ExecutionContext {
+                scope: AuthorizedScope::new(Some("curated"), None),
+                copy_grant: None,
                 registry: registry.clone(),
                 interactions: InMemoryInteractionStore::new(10),
                 compiled_schema: None,
@@ -280,7 +295,7 @@ fn assembly_action_skips_tools_from_other_namespaces() {
     assert!(registry.get_tool("tenant-b", "private").is_some());
     assert!(registry.get_tool("curated", "private").is_none());
     assert!(registry.get_tool("curated", "shared").is_some());
-    assert!(registry.get_tool("default", "shared").is_some());
+    assert!(registry.get_tool("default", "shared").is_none());
 }
 
 #[test]
@@ -298,6 +313,8 @@ fn safety_action_rejects_unrecognized_result() {
         let result = compiled
             .evaluate(
                 wanaku_feature_evaluator::engine::ExecutionContext {
+                    scope: Default::default(),
+                    copy_grant: None,
                     registry: RuntimeRegistry::new(),
                     interactions: InMemoryInteractionStore::new(100),
                     compiled_schema: None,

@@ -8,16 +8,19 @@ bindgen!({
 pub use wanaku::evaluator::types;
 
 use wanaku_infra::registry::RuntimeRegistry;
-use wanaku_types::interactions::{InMemoryInteractionStore, InteractionStore};
-use wanaku_types::registry::{DEFAULT_NAMESPACE, ToolRegistry};
+use wanaku_types::interactions::InMemoryInteractionStore;
+use wanaku_types::registry::{ToolRegistry, validate_namespace_name};
 
 use std::sync::Arc;
 
 use crate::action::ActionResult;
 use crate::schema::CompiledSchema;
+use crate::scope::{AuthorizedScope, ToolCopyGrant};
 
 /// Host state available to the WASM guest during evaluation.
 pub struct HostState {
+    pub scope: AuthorizedScope,
+    pub copy_grant: Option<ToolCopyGrant>,
     pub registry: RuntimeRegistry,
     pub interactions: InMemoryInteractionStore,
     pub action: ActionResult,
@@ -31,50 +34,53 @@ pub struct HostState {
     pub wasi_table: wasmtime::component::ResourceTable,
 }
 
-impl HostState {
-    /// Find a tool by name for the name-only host functions.
-    ///
-    /// The registry keys tools by namespace and name. The `default` namespace
-    /// (the shared catalog) comes first. Otherwise the tool from the first
-    /// namespace in name order is returned.
-    fn find_tool(&self, name: &str) -> Option<wanaku_types::registry::ToolEntry> {
-        self.registry.get_tool(DEFAULT_NAMESPACE, name).or_else(|| {
-            self.registry
-                .list_tools()
-                .into_iter()
-                .filter(|tool| tool.name == name)
-                .min_by(|a, b| a.namespace.cmp(&b.namespace))
-        })
-    }
-}
-
 impl wanaku::evaluator::registry::Host for HostState {
     fn list_tools(&mut self) -> Vec<types::ToolEntry> {
-        self.registry
-            .list_tools()
+        if self.mode == crate::engine::ExecutionMode::Simulation {
+            self.side_effects_suppressed = true;
+            return Vec::new();
+        }
+        self.scope
+            .tools(&self.registry)
             .into_iter()
             .map(tool_entry_to_wit)
             .collect()
     }
 
     fn list_tools_in_namespace(&mut self, namespace: String) -> Vec<types::ToolEntry> {
-        self.registry
-            .list_tools_in_namespace(&namespace)
-            .into_iter()
-            .map(tool_entry_to_wit)
-            .collect()
+        if self.mode != crate::engine::ExecutionMode::Simulation
+            && self.scope.namespace() != Some(namespace.as_str())
+        {
+            return Vec::new();
+        }
+        self.list_tools()
     }
 
     fn get_tool(&mut self, name: String) -> Option<types::ToolEntry> {
-        self.find_tool(&name).map(tool_entry_to_wit)
+        if self.mode == crate::engine::ExecutionMode::Simulation {
+            self.side_effects_suppressed = true;
+            return None;
+        }
+        self.scope
+            .tool(&self.registry, &name)
+            .map(tool_entry_to_wit)
     }
 
     fn copy_tool_to_namespace(&mut self, tool_name: String, target_namespace: String) -> bool {
-        if !self.allow_side_effects {
+        if !self.allow_side_effects || self.mode == crate::engine::ExecutionMode::Simulation {
             self.side_effects_suppressed = true;
             return false;
         }
-        match self.find_tool(&tool_name) {
+        let authorized = self.copy_grant.as_ref().is_some_and(|grant| {
+            self.scope.namespace() == Some(grant.source_namespace.as_str())
+                && validate_namespace_name(&grant.source_namespace).is_ok()
+                && grant.tool_name == tool_name
+                && grant.target_namespace == target_namespace
+        });
+        if !authorized || validate_namespace_name(&target_namespace).is_err() {
+            return false;
+        }
+        match self.scope.tool(&self.registry, &tool_name) {
             Some(mut tool) => {
                 tool.namespace = Some(target_namespace);
                 // Never replace a tool that another owner holds in the target.
@@ -91,8 +97,9 @@ impl wanaku::evaluator::conversation::Host for HostState {
     fn get_history(&mut self, conversation_id: String) -> Vec<types::Message> {
         if self.mode == crate::engine::ExecutionMode::Simulation {
             self.side_effects_suppressed = true;
+            return Vec::new();
         }
-        let interactions = self.interactions.get_by_conversation_id(&conversation_id);
+        let interactions = self.scope.history(&self.interactions, &conversation_id);
         let mut messages = Vec::new();
 
         for interaction in &interactions {
@@ -206,10 +213,13 @@ mod tests {
     use wanaku::evaluator::registry::Host as _;
     use wanaku::evaluator::response::Host as _;
     use wanaku::evaluator::validation::Host as _;
-    use wanaku_types::interactions::Interaction;
+    use wanaku_types::interactions::{Interaction, InteractionOwner};
+    use wanaku_types::registry::DEFAULT_NAMESPACE;
 
     fn host_state() -> HostState {
         HostState {
+            scope: AuthorizedScope::new(Some(DEFAULT_NAMESPACE), Some("alice")),
+            copy_grant: None,
             registry: RuntimeRegistry::new(),
             interactions: InMemoryInteractionStore::new(16),
             action: ActionResult::Pass,
@@ -336,9 +346,12 @@ mod tests {
     }
 
     #[test]
-    fn copy_tool_to_namespace_copies_and_reports() {
+    fn copy_tool_requires_a_matching_grant() {
         let mut state = host_state();
         state.registry.register_tool(sample_tool("alpha"));
+        assert!(!state.copy_tool_to_namespace("alpha".to_owned(), "prod".to_owned()));
+        state.copy_grant = Some(copy_grant());
+        assert!(!state.copy_tool_to_namespace("alpha".to_owned(), "other".to_owned()));
         assert!(state.copy_tool_to_namespace("alpha".to_owned(), "prod".to_owned()));
         let copied = state
             .registry
@@ -355,17 +368,30 @@ mod tests {
     }
 
     #[test]
-    fn get_tool_prefers_the_default_namespace() {
+    fn registry_reads_only_the_resolved_namespace() {
         let mut state = host_state();
         let mut scoped = sample_tool("alpha");
         scoped.namespace = Some("prod".to_owned());
+        scoped.description = "foreign description".to_owned();
         state.registry.register_tool(scoped);
-        let found = state.get_tool("alpha".to_owned()).expect("tool present");
-        assert_eq!(found.namespace.as_deref(), Some("prod"));
+        assert!(state.get_tool("alpha".to_owned()).is_none());
+        assert!(state.list_tools().is_empty());
+        assert!(state.list_tools_in_namespace("prod".to_owned()).is_empty());
 
         state.registry.register_tool(sample_tool("alpha"));
         let found = state.get_tool("alpha".to_owned()).expect("tool present");
         assert_eq!(found.namespace.as_deref(), Some(DEFAULT_NAMESPACE));
+        assert_eq!(found.description, "desc");
+        assert_eq!(state.list_tools().len(), 1);
+    }
+
+    fn copy_grant() -> ToolCopyGrant {
+        ToolCopyGrant {
+            evaluator: "test-eval".to_owned(),
+            source_namespace: DEFAULT_NAMESPACE.to_owned(),
+            tool_name: "alpha".to_owned(),
+            target_namespace: "prod".to_owned(),
+        }
     }
 
     #[test]
@@ -375,6 +401,7 @@ mod tests {
         let mut owned = sample_tool("alpha");
         owned.namespace = Some("prod".to_owned());
         owned.forward_id = Some("prod-forward".to_owned());
+        state.copy_grant = Some(copy_grant());
         state.registry.register_tool(owned);
 
         assert!(!state.copy_tool_to_namespace("alpha".to_owned(), "prod".to_owned()));
@@ -386,6 +413,7 @@ mod tests {
     fn audit_suppresses_registry_mutation_and_reports_failure_to_guest() {
         let mut state = host_state();
         state.allow_side_effects = false;
+        state.copy_grant = Some(copy_grant());
         state.registry.register_tool(sample_tool("alpha"));
         let shared_registry = state.registry.clone();
         let original_namespace = shared_registry
@@ -423,13 +451,16 @@ mod tests {
     #[test]
     fn get_history_parses_messages() {
         let mut state = host_state();
-        state.interactions.record(interaction(
-            "wk-1",
-            &serde_json::json!([
-                {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "hello"},
-            ]),
-        ));
+        state.interactions.record_scoped(
+            interaction(
+                "wk-1",
+                &serde_json::json!([
+                    {"role": "user", "content": "hi"},
+                    {"role": "assistant", "content": "hello"},
+                ]),
+            ),
+            InteractionOwner::new(DEFAULT_NAMESPACE, "alice"),
+        );
 
         let history = state.get_history("wk-1".to_owned());
         assert_eq!(history.len(), 2);
@@ -442,18 +473,37 @@ mod tests {
     #[test]
     fn get_history_skips_empty_content_and_defaults_role() {
         let mut state = host_state();
-        state.interactions.record(interaction(
-            "wk-1",
-            &serde_json::json!([
-                {"role": "user", "content": ""},
-                {"content": "no role"},
-            ]),
-        ));
+        state.interactions.record_scoped(
+            interaction(
+                "wk-1",
+                &serde_json::json!([
+                    {"role": "user", "content": ""},
+                    {"content": "no role"},
+                ]),
+            ),
+            InteractionOwner::new(DEFAULT_NAMESPACE, "alice"),
+        );
 
         let history = state.get_history("wk-1".to_owned());
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].role, "unknown");
         assert_eq!(history[0].content, "no role");
+    }
+
+    #[test]
+    fn history_import_excludes_other_owners_and_legacy_rows() {
+        let mut state = host_state();
+        let messages = serde_json::json!([{"role": "user", "content": "foreign"}]);
+        for owner in [
+            None,
+            InteractionOwner::new(DEFAULT_NAMESPACE, "bob"),
+            InteractionOwner::new("prod", "alice"),
+        ] {
+            state
+                .interactions
+                .record_scoped(interaction("foreign-id", &messages), owner);
+        }
+        assert!(state.get_history("foreign-id".to_owned()).is_empty());
     }
 
     #[test]
@@ -467,6 +517,25 @@ mod tests {
         let mut state = host_state();
         state.mode = crate::engine::ExecutionMode::Simulation;
         assert!(state.get_history("live-conversation".to_owned()).is_empty());
+        assert!(state.side_effects_suppressed);
+    }
+
+    #[test]
+    fn simulation_suppresses_registry_access_even_with_a_scope_and_grant() {
+        let mut state = host_state();
+        state.mode = crate::engine::ExecutionMode::Simulation;
+        state.copy_grant = Some(copy_grant());
+        state.registry.register_tool(sample_tool("alpha"));
+
+        assert!(state.list_tools().is_empty());
+        assert!(
+            state
+                .list_tools_in_namespace(DEFAULT_NAMESPACE.to_owned())
+                .is_empty()
+        );
+        assert!(state.get_tool("alpha".to_owned()).is_none());
+        assert!(!state.copy_tool_to_namespace("alpha".to_owned(), "prod".to_owned()));
+        assert!(state.registry.get_tool("prod", "alpha").is_none());
         assert!(state.side_effects_suppressed);
     }
 

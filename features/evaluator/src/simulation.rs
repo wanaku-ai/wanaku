@@ -247,6 +247,8 @@ impl PreparedEvaluators {
             );
         };
         let execution = ExecutionContext {
+            scope: Default::default(),
+            copy_grant: None,
             registry: registry.clone(),
             interactions: InMemoryInteractionStore::new(1),
             compiled_schema: evaluator.schema.clone(),

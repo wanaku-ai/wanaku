@@ -98,7 +98,7 @@ Wanaku ships three prebuilt action scripts, so you can use evaluators without a 
 | File | Engine input | Behavior | Source |
 |------|--------------|----------|--------|
 | `safety_review_action.wasm` | `{"level": "green\|yellow\|red", "reason": "..."}` from an `llm` engine, or a TypeSafe System One result | Blocks `red`, warns on `yellow`, and passes `green`. For a TypeSafe System One result, blocks a probability below 0.5. Rejects any other result as malformed (`-32002`). | [`actions/safety-review`](https://github.com/wanaku-ai/wanaku/blob/main/actions/safety-review/src/lib.rs) |
-| `assembly_filter_action.wasm` | A JSON array of tool names | Moves the named tools from the `default` namespace into the request namespace and limits the tool list to them. Skips tools from other namespaces. Passes all tools if the input is not a JSON array. | [`actions/assembly-filter`](https://github.com/wanaku-ai/wanaku/blob/main/actions/assembly-filter/src/lib.rs) |
+| `assembly_filter_action.wasm` | A JSON array of tool names | Limits the tool list to the named tools in the request namespace. Passes all tools if the input is not a JSON array. | [`actions/assembly-filter`](https://github.com/wanaku-ai/wanaku/blob/main/actions/assembly-filter/src/lib.rs) |
 | `opa_allow_action.wasm` | A normalized OPA decision from an `opa` engine | Passes only when the decision is `"allow": true`. Blocks all other input. | [`actions/opa-allow`](https://github.com/wanaku-ai/wanaku/blob/main/actions/opa-allow/src/lib.rs) |
 
 The location of the files depends on how you install Wanaku:
@@ -300,11 +300,41 @@ Happens at startup and on `PUT /api/v1/evaluators`. The engine uses **wasmtime**
 
 The engine builds the user prompt from:
 
-- **Conversation history** (last 10 interactions from the intercept filter's in-memory store)
+- **Conversation history** (up to 10 interactions owned by the request's external principal in the authorized namespace)
 - **Request details** (method, namespace, tool name, arguments)
-- **Available tools** (for `tools/list` triggers)
+- **Available tools** (enabled tools in the resolved namespace for the LLM filter operation)
 
 Your system prompt tells the LLM what to extract from that context. The engine sanitizes all user input (truncates long strings, strips control characters) to prevent prompt injection.
+
+### Evaluator data scope
+
+Catalog and history reads require a request-local namespace authorization decision. Route resolution alone supplies no evaluator data. Without a decision, catalog and history reads return empty results. A filtered tool response includes only enabled tools from the authorized catalog. Name matches are exact within the catalog.
+
+Authentication and namespace authorization run in the external identity and gateway integration. Its trusted pipeline adapter inserts a `wanaku_types::authorization::ExternalAuthorization` value into the request extensions. Use a stable principal identifier that includes its issuer or security domain. Supply only the namespaces that the integration has authorized for that request.
+
+Add `wanaku_namespace_authorization` after the integration adapter and `wanaku_namespace` in the MCP pipeline. The filter has no grant configuration. It checks the routed namespace against the external decision and rejects requests that lack permission before evaluator execution.
+
+```yaml
+- filter: wanaku_namespace
+- filter: wanaku_namespace_authorization
+```
+
+The adapter must run before evaluator or intercept body hooks. An embedding integration can register the adapter with `App::build_with_filters`. The adapter is responsible for securing its gateway handoff. Evaluator authorization uses the typed extension. Raw request headers, body fields, and route metadata cannot grant access. The default pipeline supplies no evaluator catalog or history.
+
+A virtual request requires a grant for `virtual-ns/<group>` and the concrete member it selects. Virtual discovery requires grants for the group and all its current members. It exposes member tools through qualified names such as `member/tool`. A WASM processor can read that catalog through `list-tools` or `list-tools-in-namespace("virtual-ns/group")`. The virtual catalog grants neither conversation access nor access to individual member catalogs.
+
+Both LLM context and WASM history imports use the same ownership check. The stored namespace and external principal must match the authorized MCP request. The conversation ID selects a conversation within that scope. Request headers and arguments cannot grant ownership. Wanaku has no namespace-to-conversation fallback.
+
+To enable history, run the external integration adapter in both pipelines. Set `conversation_namespace` on the inference intercept filter to the concrete MCP namespace for that pipeline.
+
+```yaml
+- filter: wanaku_intercept
+  conversation_namespace: finance
+```
+
+Use a separate inference pipeline for each capture namespace. The integration must grant that namespace to the request principal before capture can assign ownership. Both requests must use the same principal identifier. Interactions captured without verified ownership remain unavailable to evaluators.
+
+The WASM registry imports read only the request catalog. `copy-tool-to-namespace` requires a concrete source namespace and enforce mode. Trusted pipeline code must supply a request-local `ToolCopyGrant` for the selected evaluator, source namespace, tool, and target namespace. The built-in pipelines deny copies. No YAML or management API setting grants a copy.
 
 ### Error Handling
 

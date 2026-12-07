@@ -61,20 +61,20 @@ export function evaluate(ctx) {
 ```javascript
 import { listTools, listToolsInNamespace, getTool, copyToolToNamespace } from 'wanaku:evaluator/registry';
 
-// List all tools across all namespaces
+// List enabled tools in the authorized namespace
 const tools = listTools();  // [{name, description, uri, toolType, namespace}, ...]
 
-// List tools in a specific namespace
+// Returns tools only if finance is the authorized namespace
 const financeTools = listToolsInNamespace("finance");
 
 // Get a single tool by name
 const tool = getTool("restart-database");  // {name, description, ...} or undefined
 
-// Copy a tool into a target namespace (for assembly)
-const copied = copyToolToNamespace("read-balance", "finance-team");  // true if copied
+// A registry copy requires a matching request-local grant and enforce mode.
+const copied = copyToolToNamespace("read-balance", "finance-team");
 ```
 
-The registry keys tools by namespace and name. `getTool(name)` and `copyToolToNamespace(name, target)` take only a name. They use the tool in the `default` namespace. If the `default` namespace does not have the tool, they use the tool from the first namespace in name order. `copyToolToNamespace` adds a copy to the target namespace and keeps the source tool. It returns `false` when the tool does not exist, or when a different owner already has a tool with that name in the target namespace.
+See [Evaluator data scope](../govern/evaluators.md#evaluator-data-scope) for the registry and conversation permissions.
 
 ### Response (`wanaku:evaluator/response`)
 
@@ -130,7 +130,7 @@ import { getHistory } from 'wanaku:evaluator/conversation';
 const messages = getHistory(ctx.conversationId);
 // [{role: "user", content: "..."}, {role: "assistant", content: "..."}, ...]
 
-// Empty array if no history or conversation ID is absent
+// An empty array means there is no matching history owned by this request.
 ```
 
 ### Logging (`wanaku:evaluator/log`)
@@ -317,17 +317,17 @@ This example reuses the `local-llama` connection from Example 1.
 **What happens:**
 
 1. User sends `tools/list` to the `curated` namespace (`/curated/mcp`)
-2. Engine sends conversation history + available tools to LLM
+2. The engine sends authorized conversation history and enabled tools from the `curated` namespace to the LLM
 3. LLM returns `["read-balance", "transfer-funds", "generate-report"]`
 4. Engine runs `assembly-filter.wasm` with that JSON in `ctx.llmResult`
-5. WASM script parses JSON. For each tool in the `default` namespace or in `ctx.namespace`, it calls `copyToolToNamespace(name, ctx.namespace)`. It skips tools from other namespaces.
-6. WASM calls `filterTools(assembled)` to return only the assembled tools
+5. The script parses the JSON and keeps names that resolve in the authorized catalog
+6. The script calls `filterTools(selected)` to return only the selected tools
 7. User sees a curated tool list
 
 #### JavaScript action
 
 ```javascript
-import { copyToolToNamespace, getTool } from 'wanaku:evaluator/registry';
+import { getTool } from 'wanaku:evaluator/registry';
 import { filterTools } from 'wanaku:evaluator/response';
 import { info, warn } from 'wanaku:evaluator/log';
 
@@ -345,25 +345,8 @@ export function evaluate(ctx) {
     return;
   }
 
-  // Assemble only from the shared catalog or the request namespace, so the
-  // LLM result cannot pull in tools that belong to other namespaces.
-  const assembled = [];
-  for (const name of approved) {
-    const tool = getTool(name);
-    if (!tool) {
-      continue;
-    }
-    const source = tool.namespace ?? 'default';
-    if (source !== 'default' && source !== ctx.namespace) {
-      warn(`Skipping tool '${name}' from namespace '${source}'`);
-      continue;
-    }
-    copyToolToNamespace(name, ctx.namespace);
-    assembled.push(name);
-  }
-
-  info(`Registered ${assembled.length} tools into namespace '${ctx.namespace}'`);
-  filterTools(assembled);
+  const selected = approved.filter((name) => getTool(name));
+  filterTools(selected);
 }
 ```
 

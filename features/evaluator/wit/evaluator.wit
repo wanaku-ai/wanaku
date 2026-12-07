@@ -56,20 +56,18 @@ interface types {
 interface registry {
     use types.{tool-entry};
 
-    /// List all tools across all namespaces.
+    /// List enabled tools in the authorized namespace.
     list-tools: func() -> list<tool-entry>;
 
-    /// List tools in a specific namespace.
+    /// List enabled tools if the namespace matches the authorized namespace.
     list-tools-in-namespace: func(namespace: string) -> list<tool-entry>;
 
-    /// Get a single tool by name. The `default` namespace comes first;
-    /// otherwise the tool from the first namespace in name order.
-    /// Returns none if not found.
+    /// Get an enabled tool by name in the authorized namespace.
     get-tool: func(name: string) -> option<tool-entry>;
 
     /// Copy a tool, found as `get-tool` finds it, into a target namespace.
-    /// The source tool stays. Returns false if the source tool does not
-    /// exist or another owner holds the name in the target namespace.
+    /// Requires a concrete source namespace, a matching copy grant, and enforce mode.
+    /// The source tool stays. Returns false if the copy is denied.
     copy-tool-to-namespace: func(tool-name: string, target-namespace: string) -> bool;
 }
 
@@ -78,7 +76,7 @@ interface conversation {
     use types.{message};
 
     /// Get conversation messages for a given correlation ID.
-    /// Returns an empty list if no history exists.
+    /// Returns an empty list if the request does not own the history.
     get-history: func(conversation-id: string) -> list<message>;
 }
 

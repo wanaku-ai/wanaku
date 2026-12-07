@@ -1,6 +1,7 @@
 use crate::action::ActionResult;
 use crate::config::EvaluationEngine;
 use crate::outcome::{Allowance, EvaluatorFailure, Outcome, Skip};
+use crate::scope::{AuthorizedScope, ToolCopyGrant};
 use crate::state::EvaluatorState;
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
@@ -9,10 +10,9 @@ use wanaku_infra::metrics::{GovernanceOutcome, MetricsStore, SkipReason};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::audit::{AuditCategory, AuditDecision, AuditEvent, AuditHandle, AuditStore};
 use wanaku_types::governance::{AuditLevel, EnforcementMode, GovernanceConfig, GovernancePosture};
-use wanaku_types::interactions::{InMemoryInteractionStore, InteractionStore};
+use wanaku_types::interactions::InMemoryInteractionStore;
 use wanaku_types::mcp::McpContext;
 use wanaku_types::metadata::VIRTUAL_NAMESPACE_METADATA_KEY;
-use wanaku_types::registry::ToolRegistry;
 
 wanaku_filters::body_filter_boilerplate!(EvaluatorFilter, "wanaku_evaluator");
 
@@ -36,9 +36,10 @@ impl EvaluatorFilter {
             Some(virtual_namespace) => vec![concrete, virtual_namespace],
             None => vec![concrete],
         };
+        let scope = AuthorizedScope::from_request(ctx);
         let mut outcome = FilterAction::Continue;
         for namespace in scopes {
-            let action = self.evaluate_scope(ctx, body, &namespace).await?;
+            let action = self.evaluate_scope(ctx, body, &namespace, &scope).await?;
             if matches!(outcome, FilterAction::Continue)
                 && !matches!(action, FilterAction::Continue)
             {
@@ -57,6 +58,7 @@ impl EvaluatorFilter {
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
         namespace: &str,
+        scope: &AuthorizedScope,
     ) -> Result<FilterAction, FilterError> {
         let Some(method) = ctx
             .get_metadata(wanaku_filters::MCP_METHOD_KEY)
@@ -75,6 +77,7 @@ impl EvaluatorFilter {
             .unwrap_or_default()
             .resolve(&namespace);
         let mut audit = RequestAudit {
+            scope,
             method: &method,
             namespace: &namespace,
             posture: &posture,
@@ -169,21 +172,17 @@ impl EvaluatorFilter {
             .cloned();
         let history = conversation_id
             .as_ref()
-            .map(|id| interactions.get_by_conversation_id(id))
+            .map(|id| scope.history(&interactions, id))
             .unwrap_or_default();
         let tools = if crate::evaluation::requires_tools(&evaluator.engine) {
-            registry
-                .list_tools()
-                .into_iter()
-                .filter(|t| t.enabled)
-                .collect()
+            scope.tools(&registry)
         } else {
             Vec::new()
         };
         let mcp = McpContext::new(&method, tool_name.as_deref(), &arguments, &tools, &history);
         let schema = config.get_compiled_schema(&evaluator.name);
         let metrics = ctx.extensions.get::<MetricsStore>().cloned();
-        let result = crate::evaluation::execute(
+        let result = Box::pin(crate::evaluation::execute(
             &evaluator,
             &evaluator.engine,
             &crate::evaluation::EvaluationContext {
@@ -195,7 +194,7 @@ impl EvaluatorFilter {
                 compiled_schema: schema.as_deref(),
                 metrics: metrics.as_ref(),
             },
-        )
+        ))
         .await;
         let llm_result = match result {
             Ok(result) => result,
@@ -223,6 +222,12 @@ impl EvaluatorFilter {
             .run(
                 compiled,
                 crate::engine::ExecutionContext {
+                    scope: scope.clone(),
+                    copy_grant: ctx
+                        .extensions
+                        .get::<ToolCopyGrant>()
+                        .filter(|grant| grant.evaluator == evaluator.name)
+                        .cloned(),
                     registry,
                     interactions,
                     compiled_schema: schema,
@@ -271,6 +276,7 @@ const fn skip_external(posture: &GovernancePosture, engine: &EvaluationEngine) -
 }
 
 struct RequestAudit<'a> {
+    scope: &'a AuthorizedScope,
     method: &'a str,
     namespace: &'a str,
     posture: &'a GovernancePosture,
@@ -294,7 +300,7 @@ fn finish(
     match outcome {
         Outcome::Evaluated { action, .. } => dispatch_action(
             ctx,
-            body,
+            audit.scope,
             action,
             audit.method,
             audit.evaluator.unwrap_or("evaluator"),
@@ -512,7 +518,7 @@ fn add_outcome_attributes(event: &mut AuditEvent, audit: &RequestAudit<'_>, outc
 )]
 fn dispatch_action(
     ctx: &mut HttpFilterContext<'_>,
-    _body: &mut Option<Bytes>,
+    scope: &AuthorizedScope,
     result: ActionResult,
     method: &str,
     evaluator_name: &str,
@@ -553,26 +559,11 @@ fn dispatch_action(
                 return Ok(FilterAction::Continue);
             }
 
-            // Only tools in the request namespace are listed, so an action
-            // cannot expose another namespace's tools by name.
-            let namespace = ctx
-                .get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
-                .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE)
-                .to_owned();
-            let catalog: HashMap<_, _> = ctx
-                .extensions
-                .get::<RuntimeRegistry>()
-                .map(|registry| registry.list_tools_in_namespace(&namespace))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|tool| (tool.name.clone(), tool))
-                .collect();
-            let mcp_tools: Vec<serde_json::Value> = tool_names
+            let registry = ctx.extensions.get::<RuntimeRegistry>();
+            let mcp_tools: Vec<_> = tool_names
                 .iter()
-                .filter_map(|name| {
-                    let tool = catalog.get(name);
-                    tool.map(wanaku_types::registry::ToolEntry::mcp_definition)
-                })
+                .filter_map(|name| scope.tool(registry?, name))
+                .map(|tool| tool.mcp_definition())
                 .collect();
 
             let response = serde_json::json!({
@@ -642,12 +633,17 @@ fn protected_routing_metadata(key: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[path = "scope_tests.rs"]
+    mod scope_tests;
     use super::*;
     use crate::engine::EvaluatorExecutionError;
     use crate::evaluation::EvaluationError;
     use praxis_filter::Request;
     use wanaku_infra::audit::InMemoryAuditStore;
     use wanaku_types::governance::{FailureBehavior, NoMatchBehavior};
+    use wanaku_types::registry::ToolRegistry;
+    static EMPTY_SCOPE: std::sync::LazyLock<AuthorizedScope> =
+        std::sync::LazyLock::new(AuthorizedScope::default);
     static TEST_ID_GENERATOR: std::sync::LazyLock<praxis_core::id::IdGenerator> =
         std::sync::LazyLock::new(|| praxis_core::id::IdGenerator::with_seed(0));
     #[expect(
@@ -717,6 +713,7 @@ mod tests {
     }
     fn audit(posture: &GovernancePosture) -> RequestAudit<'_> {
         RequestAudit {
+            scope: &EMPTY_SCOPE,
             method: "tools/call",
             namespace: "default",
             posture,
@@ -777,12 +774,16 @@ mod tests {
     }
 
     #[test]
-    fn filter_tools_lists_only_tools_in_the_request_namespace() {
+    fn filter_tools_resolves_duplicate_names_in_the_request_namespace() {
         let registry = RuntimeRegistry::new();
-        for (name, namespace) in [("shared", "curated"), ("private", "tenant-b")] {
+        for (name, namespace) in [
+            ("shared", "curated"),
+            ("shared", "tenant-b"),
+            ("private", "tenant-b"),
+        ] {
             registry.register_tool(
                 serde_json::from_value(serde_json::json!({
-                    "name": name, "description": "test", "uri": "test", "type": "mcp-forward",
+                    "name": name, "description": namespace, "uri": "test", "type": "mcp-forward",
                     "inputSchema": {}, "namespace": namespace
                 }))
                 .unwrap(),
@@ -795,7 +796,7 @@ mod tests {
         let action = ActionResult::FilterTools(vec!["shared".into(), "private".into()]);
         let result = dispatch_action(
             &mut ctx,
-            &mut None,
+            &AuthorizedScope::new(Some("curated"), None),
             action,
             wanaku_types::TOOLS_LIST,
             "assembly",
@@ -813,6 +814,7 @@ mod tests {
             .filter_map(|tool| tool["name"].as_str())
             .collect();
         assert_eq!(names, ["shared"]);
+        assert_eq!(body["result"]["tools"][0]["description"], "curated");
     }
 
     #[tokio::test]
@@ -1170,7 +1172,7 @@ mod tests {
             ctx.set_metadata(key, "original");
             let action = dispatch_action(
                 &mut ctx,
-                &mut None,
+                &AuthorizedScope::default(),
                 ActionResult::SetMetadata(key.to_owned(), "outside".to_owned()),
                 wanaku_types::TOOLS_CALL,
                 "test",
@@ -1194,7 +1196,7 @@ mod tests {
         let mut ctx = make_filter_context(&request);
         let action = dispatch_action(
             &mut ctx,
-            &mut None,
+            &AuthorizedScope::default(),
             ActionResult::SetMetadata("wanaku.risk_level".to_owned(), "high".to_owned()),
             wanaku_types::TOOLS_CALL,
             "test",
@@ -1226,19 +1228,36 @@ mod tests {
         state: &EvaluatorState,
         posture: GovernancePosture,
     ) -> (FilterAction, AuditEvent) {
-        Box::pin(processor_result(state, posture, &RuntimeRegistry::new())).await
+        Box::pin(processor_result(
+            state,
+            posture,
+            &RuntimeRegistry::new(),
+            None,
+        ))
+        .await
     }
 
     async fn processor_result(
         state: &EvaluatorState,
         posture: GovernancePosture,
         registry: &RuntimeRegistry,
+        grant_evaluator: Option<&str>,
     ) -> (FilterAction, AuditEvent) {
         let request = request();
         let mut ctx = make_filter_context(&request);
         ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
         ctx.extensions.insert(state.clone());
         ctx.extensions.insert(registry.clone());
+        ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "default");
+        authorize_test_principal(&mut ctx).await;
+        if let Some(evaluator) = grant_evaluator {
+            ctx.extensions.insert(ToolCopyGrant {
+                evaluator: evaluator.to_owned(),
+                source_namespace: "default".to_owned(),
+                tool_name: "tool".to_owned(),
+                target_namespace: "prod".to_owned(),
+            });
+        }
         ctx.extensions.insert(InMemoryInteractionStore::new(10));
         ctx.extensions.insert(GovernanceConfig {
             default: posture,
@@ -1258,6 +1277,22 @@ mod tests {
             .events
             .remove(0);
         (result, event)
+    }
+
+    async fn authorize_test_principal(ctx: &mut HttpFilterContext<'_>) {
+        let authorization = wanaku_types::authorization::ExternalAuthorization::new(
+            "alice",
+            ["default".to_owned()],
+        )
+        .unwrap();
+        ctx.extensions.insert(authorization);
+        let filter =
+            wanaku_filters::NamespaceAuthorizationFilter::from_config(&serde_yaml::Value::Null)
+                .unwrap();
+        assert!(matches!(
+            filter.on_request_body(ctx, &mut None, true).await.unwrap(),
+            FilterAction::Continue
+        ));
     }
 
     /// Write a processor component that calls one single-string response function.
@@ -1441,12 +1476,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn runner_applies_processor_writes_only_in_enforce_mode() {
-        use wanaku_types::registry::ToolRegistry as _;
+    async fn runner_applies_processor_writes_only_with_an_enforced_grant() {
         let state = fixture_evaluator("side-effects");
-        for (mode, namespace) in [
-            (EnforcementMode::Audit, "default"),
-            (EnforcementMode::Enforce, "prod"),
+        for (mode, grant_evaluator, copied) in [
+            (EnforcementMode::Audit, Some("loop"), false),
+            (EnforcementMode::Enforce, None, false),
+            (EnforcementMode::Enforce, Some("different-evaluator"), false),
+            (EnforcementMode::Enforce, Some("loop"), true),
         ] {
             let registry = RuntimeRegistry::new();
             registry.register_tool(
@@ -1461,14 +1497,17 @@ mod tests {
                 audit_level: AuditLevel::Full,
                 ..GovernancePosture::default()
             };
-            let (result, event) = Box::pin(processor_result(&state, posture, &registry)).await;
+            let (result, event) = Box::pin(processor_result(
+                &state,
+                posture,
+                &registry,
+                grant_evaluator,
+            ))
+            .await;
             assert!(matches!(result, FilterAction::Continue));
             assert_eq!(event.reason_code, "evaluator_evaluated");
             assert!(registry.get_tool("default", "tool").is_some());
-            assert_eq!(
-                registry.get_tool("prod", "tool").is_some(),
-                namespace == "prod"
-            );
+            assert_eq!(registry.get_tool("prod", "tool").is_some(), copied);
         }
     }
 

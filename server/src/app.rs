@@ -101,8 +101,23 @@ impl App {
     /// Returns an error when the bootstrap configuration has an unknown key,
     /// when a feature rejects the startup configuration, or when pipeline
     /// construction fails.
-    #[expect(clippy::too_many_lines, reason = "runtime assembly is sequential")]
     pub fn build(settings: &AppSettings<'_>, resources: AppResources) -> Result<Self, String> {
+        Self::build_with_filters(settings, resources, |_| {})
+    }
+
+    /// Assemble the runtime with additional filters registered by an embedding integration.
+    ///
+    /// Configure the registered filters in the pipeline like the built-in filters.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and assembly errors as [`Self::build`].
+    #[expect(clippy::too_many_lines, reason = "runtime assembly is sequential")]
+    pub fn build_with_filters(
+        settings: &AppSettings<'_>,
+        resources: AppResources,
+        register: impl FnOnce(&mut praxis_filter::FilterRegistry),
+    ) -> Result<Self, String> {
         if let Some(config) = settings.wanaku_config {
             crate::config_keys::reject_unknown_keys(config)?;
         }
@@ -145,6 +160,7 @@ impl App {
         for feature in &features {
             feature.register_filters(&mut filter_registry);
         }
+        register(&mut filter_registry);
 
         let health_registry =
             praxis_core::health::build_health_registry(&settings.pipeline.clusters);
