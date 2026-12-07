@@ -33,6 +33,8 @@ use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::credentials::injection::detect_collisions;
 use wanaku_types::registry::{BindingRegistry, ForwardEntry};
 
+use crate::routing_audit::RoutingAudit;
+
 pub(crate) fn require_available_forward<'a>(
     invocation: Option<&'a ForwardInvocation>,
     kind: &str,
@@ -51,6 +53,92 @@ pub(crate) fn require_available_forward<'a>(
         wanaku_types::wasm::HostErrorKind::Unavailable,
         &format!("forward {status} for {kind}: {target}"),
     ))
+}
+
+/// The governed item that a forwarded MCP call targets.
+pub(crate) struct ForwardTarget<'a> {
+    /// The MCP operation, for example `tools/call`.
+    pub operation: &'static str,
+    /// The item kind named in availability errors, for example `tool`.
+    pub kind: &'static str,
+    /// The item name recorded in the routing audit.
+    pub audit_name: &'a str,
+    /// The governed item, checked against binding restrictions and named in errors.
+    pub item: &'a str,
+    /// The namespace checked against binding restrictions.
+    pub namespace: &'a str,
+    /// The forward that serves the item.
+    pub forward_id: Option<&'a str>,
+}
+
+/// The forward, invocation adapter and routing audit of a forwarded call.
+pub(crate) struct ForwardCall<'a> {
+    pub invocation: &'a ForwardInvocation,
+    pub invoker: Arc<dyn McpInvoker>,
+    pub audit: Option<RoutingAudit>,
+}
+
+/// Start the routing audit of a forwarded call, check that its forward can
+/// serve it and take the invocation adapter.
+pub(crate) fn start_forward_call<'a>(
+    ctx: &HttpFilterContext<'_>,
+    target: &ForwardTarget<'_>,
+    invocation: Option<&'a ForwardInvocation>,
+    id: &serde_json::Value,
+) -> Result<ForwardCall<'a>, FilterAction> {
+    let audit = RoutingAudit::start(
+        ctx,
+        target.operation,
+        Some(target.audit_name),
+        target.forward_id,
+        "mcp_forward",
+    );
+    let invocation = match require_available_forward(invocation, target.kind, target.item, id) {
+        Ok(invocation) => invocation,
+        Err(action) => return Err(RoutingAudit::reject(audit, action, "forward_unavailable")),
+    };
+    match crate::invoker::invoker_from_extensions(ctx, id) {
+        Ok(invoker) => Ok(ForwardCall {
+            invocation,
+            invoker,
+            audit,
+        }),
+        Err(action) => Err(RoutingAudit::reject(audit, action, "invoker_unavailable")),
+    }
+}
+
+/// Inject the brokered credentials and prepare the upstream exchange of a
+/// forwarded call. Returns the exchange and the routing audit, or the response
+/// that ends the call.
+pub(crate) async fn open_forward_exchange(
+    ctx: &HttpFilterContext<'_>,
+    target: &ForwardTarget<'_>,
+    call: ForwardCall<'_>,
+    id: &serde_json::Value,
+    headers: HashMap<HeaderName, HeaderValue>,
+) -> Result<(ForwardExchange, Option<RoutingAudit>), FilterAction> {
+    let forward = &call.invocation.forward;
+    let request = ForwardCredentialRequest {
+        forward,
+        admission: Some(&call.invocation.admission),
+        address: &forward.address,
+        purpose: CredentialPurpose::Invocation,
+        scope: UseScope {
+            namespace: Some(target.namespace),
+            governed_item: Some(target.item),
+            operation: Some(target.operation),
+            identity: None,
+        },
+        json_rpc_id: id,
+    };
+    match prepare_forward_exchange(ctx, call.invocation, &request, headers, call.invoker).await {
+        Ok(exchange) => Ok((exchange, call.audit)),
+        Err(action) => Err(RoutingAudit::reject(
+            call.audit,
+            action,
+            "forward_preflight_failed",
+        )),
+    }
 }
 
 /// Prepare credentials first, then admit the request immediately before invocation.
