@@ -92,63 +92,45 @@ fn context<'a>(
     HttpContext::new(method, path, None, body, headers)
 }
 
+/// Sends one management request to the feature and returns its status.
+async fn route_status(
+    feature: &ActionPolicyFeature,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> StatusCode {
+    let headers = HeaderMap::new();
+    feature
+        .handle_route(&context(method, path, body, &headers))
+        .await
+        .expect("owned route")
+        .status()
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one management lifecycle must retain state across all requests"
-)]
 async fn management_activation_conflict_rollback_and_restart_cross_public_boundary() {
     let directory =
         std::env::temp_dir().join(format!("wanaku-policy-integration-{}", std::process::id()));
     let path = directory.join("action-policy-revisions.json");
     let persistence = Arc::new(FileRevisionPersistence::new(&path));
     let feature = ActionPolicyFeature::new().with_revision_persistence(persistence.clone());
-    let headers = HeaderMap::new();
+    let policies = "/api/v1/action-policies";
     let body = json!({"policy": yaml_policy()}).to_string();
-    let response = feature
-        .handle_route(&context(
-            "PUT",
-            "/api/v1/action-policies",
-            Some(&body),
-            &headers,
-        ))
-        .await
-        .expect("owned route");
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = route_status(&feature, "PUT", policies, Some(&body)).await;
+    assert_eq!(status, StatusCode::OK);
 
     let stale = json!({"policy": yaml_policy(), "expected_revision": 99}).to_string();
-    let response = feature
-        .handle_route(&context(
-            "PUT",
-            "/api/v1/action-policies",
-            Some(&stale),
-            &headers,
-        ))
-        .await
-        .expect("owned route");
-    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let status = route_status(&feature, "PUT", policies, Some(&stale)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 
-    let response = feature
-        .handle_route(&context(
-            "POST",
-            "/api/v1/action-policies/revisions/1/activate",
-            Some(r#"{"expected_revision":1}"#),
-            &headers,
-        ))
-        .await
-        .expect("owned route");
-    assert_eq!(response.status(), StatusCode::OK);
+    let activate = "/api/v1/action-policies/revisions/1/activate";
+    let expected = Some(r#"{"expected_revision":1}"#);
+    let status = route_status(&feature, "POST", activate, expected).await;
+    assert_eq!(status, StatusCode::OK);
 
     let restarted = ActionPolicyFeature::new().with_revision_persistence(persistence);
-    let response = restarted
-        .handle_route(&context(
-            "GET",
-            "/api/v1/action-policies/revisions/active",
-            None,
-            &headers,
-        ))
-        .await
-        .expect("owned route");
-    assert_eq!(response.status(), StatusCode::OK);
+    let active = "/api/v1/action-policies/revisions/active";
+    let status = route_status(&restarted, "GET", active, None).await;
+    assert_eq!(status, StatusCode::OK);
     let _ = std::fs::remove_dir_all(directory);
 }
