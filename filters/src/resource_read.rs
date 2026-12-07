@@ -3,30 +3,33 @@ use std::collections::HashMap;
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
+use wanaku_infra::mcp_client::McpClientError;
 use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
-use wanaku_types::credentials::CredentialPurpose;
-use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::wasm::HostErrorKind;
 
+use crate::credentials::{ForwardTarget, open_forward_exchange, start_forward_call};
 use crate::routing_audit::RoutingAudit;
 
 crate::body_filter_boilerplate!(ResourceReadFilter, "wanaku_resource_read");
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "URI template matching with segment iteration"
-)]
-fn matches_uri_template(template: &str, uri: &str) -> bool {
+/// Split a URI template into the literal text around its `{...}` variables.
+/// Returns `None` when a variable is not closed.
+fn template_literals(template: &str) -> Option<Vec<&str>> {
     let mut parts = Vec::new();
     let mut rest = template;
     while let Some(start) = rest.find('{') {
         parts.push(&rest[..start]);
-        match rest[start..].find('}') {
-            Some(end) => rest = &rest[start + end + 1..],
-            None => return false,
-        }
+        let end = rest[start..].find('}')?;
+        rest = &rest[start + end + 1..];
     }
     parts.push(rest);
+    Some(parts)
+}
+
+fn matches_uri_template(template: &str, uri: &str) -> bool {
+    let Some(parts) = template_literals(template) else {
+        return false;
+    };
 
     if parts.len() == 1 {
         return template == uri;
@@ -158,222 +161,217 @@ fn parse_body(body: &Option<Bytes>, json_rpc_id: serde_json::Value) -> ParsedBod
     }
 }
 
+/// Parse the `resources/read` body and read the resource URI. Returns the
+/// response that ends the call when the URI is missing.
+fn parse_request(
+    ctx: &HttpFilterContext<'_>,
+    body: &Option<Bytes>,
+    namespace: &str,
+) -> Result<(ParsedBody, String), FilterAction> {
+    let json_rpc_id =
+        crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+    let mut parsed = parse_body(body, json_rpc_id);
+
+    let Some(resource_uri) = parsed.uri.clone() else {
+        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "missing_target");
+        return Err(crate::response::json_rpc_error(
+            &parsed.id,
+            crate::response::JSONRPC_INVALID_PARAMS,
+            "missing uri in resources/read",
+        ));
+    };
+
+    parsed.virtual_owner = ctx
+        .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
+        .map(|_| namespace.to_owned());
+    trace!(uri = %resource_uri, namespace = %namespace, "handling MCP resources/read request");
+    Ok((parsed, resource_uri))
+}
+
+/// Find the resource that the request reads, recording a terminal audit when
+/// the lookup fails.
+fn lookup_resource(
+    ctx: &HttpFilterContext<'_>,
+    namespace: &str,
+    resource_uri: &str,
+    id: &serde_json::Value,
+) -> Result<ResourceSelection, FilterAction> {
+    let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
+        tracing::error!("RuntimeRegistry not found in request extensions");
+        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "registry_unavailable");
+        return Err(crate::response::json_rpc_error(
+            id,
+            crate::response::JSONRPC_INTERNAL_ERROR,
+            "internal error: registry unavailable",
+        ));
+    };
+
+    let selection = match ctx.extensions.get::<ResourceResolution>() {
+        Some(pinned) => pinned.selection(namespace, resource_uri).cloned(),
+        None => resolve_resource(registry, namespace, resource_uri),
+    };
+    selection.ok_or_else(|| {
+        warn!(uri = %resource_uri, namespace = %namespace, "resource not found in registry");
+        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "target_not_found");
+        crate::response::json_rpc_host_error(
+            id,
+            crate::response::JSONRPC_INVALID_PARAMS,
+            HostErrorKind::NotFound,
+            &format!("resource not found: {resource_uri}"),
+        )
+    })
+}
+
+/// Reject a resource that is not an MCP-forwarded resource with `forwardId`
+/// provenance.
+fn require_forwarded(
+    ctx: &HttpFilterContext<'_>,
+    resource: &wanaku_types::registry::ResourceEntry,
+    resource_uri: &str,
+    id: &serde_json::Value,
+) -> Result<(), FilterAction> {
+    if !resource.is_mcp_forward() {
+        return Err(unsupported_resource(ctx, resource, resource_uri, id));
+    }
+    if resource.forward_id.is_some() {
+        return Ok(());
+    }
+    warn!(uri = %resource_uri, "forwarded resource missing forwardId provenance");
+    RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "missing_forward_provenance");
+    Err(crate::response::json_rpc_host_error(
+        id,
+        crate::response::JSONRPC_INTERNAL_ERROR,
+        HostErrorKind::Unavailable,
+        "forwarded resource has no forwardId provenance",
+    ))
+}
+
+/// Reject a resource whose type has no handler.
+fn unsupported_resource(
+    ctx: &HttpFilterContext<'_>,
+    resource: &wanaku_types::registry::ResourceEntry,
+    resource_uri: &str,
+    id: &serde_json::Value,
+) -> FilterAction {
+    warn!(uri = %resource_uri, resource_type = %resource.type_, "unsupported resource type — only MCP-forwarded resources are supported");
+    RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "unsupported_target_type");
+    crate::response::json_rpc_error(
+        id,
+        crate::response::JSONRPC_INTERNAL_ERROR,
+        &format!(
+            "unsupported resource type '{}': only MCP-forwarded resources are supported",
+            resource.type_
+        ),
+    )
+}
+
 impl ResourceReadFilter {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "MCP protocol handler with JSON-RPC response construction"
-    )]
     async fn handle_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        let Some(method) = ctx.get_metadata(crate::MCP_METHOD_KEY) else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if method != crate::RESOURCES_READ {
+        if ctx.get_metadata(crate::MCP_METHOD_KEY) != Some(crate::RESOURCES_READ) {
             return Ok(FilterAction::Continue);
         }
-
-        let json_rpc_id =
-            crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
-        let mut parsed = parse_body(body, json_rpc_id);
-
-        let Some(resource_uri) = parsed.uri.as_deref() else {
-            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "missing_target");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                "missing uri in resources/read",
-            ));
-        };
 
         let namespace = ctx
             .get_metadata(crate::namespace::NAMESPACE_METADATA_KEY)
             .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
-
-        parsed.virtual_owner = ctx
-            .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
-            .map(|_| namespace.to_owned());
-
-        trace!(uri = %resource_uri, namespace = %namespace, "handling MCP resources/read request");
-
-        let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
-            tracing::error!("RuntimeRegistry not found in request extensions");
-            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "registry_unavailable");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INTERNAL_ERROR,
-                "internal error: registry unavailable",
-            ));
+        let (parsed, resource_uri) = match parse_request(ctx, body, namespace) {
+            Ok(request) => request,
+            Err(action) => return Ok(action),
         };
 
-        let selection = match ctx.extensions.get::<ResourceResolution>() {
-            Some(pinned) => pinned.selection(namespace, resource_uri).cloned(),
-            None => resolve_resource(registry, namespace, resource_uri),
-        };
-        let Some((resource, invocation)) = selection else {
-            warn!(uri = %resource_uri, namespace = %namespace, "resource not found in registry");
-            RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "target_not_found");
-            return Ok(crate::response::json_rpc_host_error(
-                &parsed.id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                HostErrorKind::NotFound,
-                &format!("resource not found: {resource_uri}"),
-            ));
-        };
-
-        if resource.is_mcp_forward() {
-            if resource.forward_id.is_none() {
-                warn!(uri = %resource_uri, "forwarded resource missing forwardId provenance");
-                RoutingAudit::record_terminal(
-                    ctx,
-                    crate::RESOURCES_READ,
-                    "missing_forward_provenance",
-                );
-                return Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    HostErrorKind::Unavailable,
-                    "forwarded resource has no forwardId provenance",
-                ));
-            }
-            let audit = RoutingAudit::start(
-                ctx,
-                crate::RESOURCES_READ,
-                Some(&resource.name),
-                resource.forward_id.as_deref(),
-                "mcp_forward",
-            );
-            let invocation = match crate::credentials::require_available_forward(
-                invocation.as_ref(),
-                "resource",
-                resource_uri,
-                &parsed.id,
-            ) {
-                Ok(invocation) => invocation,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(audit, action, "forward_unavailable"));
-                }
-            };
-            let forward = &invocation.forward;
-            let address = forward.address.clone();
-            let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
-                Ok(invoker) => invoker,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(audit, action, "invoker_unavailable"));
-                }
+        let (resource, invocation) =
+            match lookup_resource(ctx, namespace, &resource_uri, &parsed.id) {
+                Ok(selection) => selection,
+                Err(action) => return Ok(action),
             };
 
-            let forward_headers = HashMap::new();
-            let request = crate::credentials::ForwardCredentialRequest {
-                forward,
-                admission: Some(&invocation.admission),
-                address: &address,
-                purpose: CredentialPurpose::Invocation,
-                scope: UseScope {
-                    namespace: Some(namespace),
-                    governed_item: Some(resource_uri),
-                    operation: Some(crate::RESOURCES_READ),
-                    identity: None,
-                },
-                json_rpc_id: &parsed.id,
-            };
-            let exchange = match crate::credentials::prepare_forward_exchange(
-                ctx,
-                invocation,
-                &request,
-                forward_headers,
-                invoker,
-            )
-            .await
-            {
-                Ok(exchange) => exchange,
-                Err(action) => {
-                    return Ok(RoutingAudit::reject(
-                        audit,
-                        action,
-                        "forward_preflight_failed",
-                    ));
-                }
-            };
-
-            let response = self
-                .handle_forwarded_read((&address, audit), resource_uri, &parsed, exchange)
-                .await?;
-            return Ok(crate::integrity::inspect_response(
-                ctx,
-                wanaku_types::integrity::ContentKind::ResourceContents,
-                response,
-            )
-            .await);
+        if let Err(action) = require_forwarded(ctx, &resource, &resource_uri, &parsed.id) {
+            return Ok(action);
         }
-
-        warn!(uri = %resource_uri, resource_type = %resource.type_, "unsupported resource type — only MCP-forwarded resources are supported");
-        RoutingAudit::record_terminal(ctx, crate::RESOURCES_READ, "unsupported_target_type");
-        Ok(crate::response::json_rpc_error(
-            &parsed.id,
-            crate::response::JSONRPC_INTERNAL_ERROR,
-            &format!(
-                "unsupported resource type '{}': only MCP-forwarded resources are supported",
-                resource.type_
-            ),
-        ))
+        let target = ForwardTarget {
+            operation: crate::RESOURCES_READ,
+            kind: "resource",
+            audit_name: &resource.name,
+            item: &resource_uri,
+            namespace,
+            forward_id: resource.forward_id.as_deref(),
+        };
+        let read = self.forward_read(ctx, &target, invocation.as_ref(), &parsed);
+        Box::pin(read).await
     }
 
-    async fn handle_forwarded_read(
+    /// Open the upstream exchange of a forwarded resource and read it.
+    async fn forward_read(
         &self,
-        (forward_address, audit): (&str, Option<RoutingAudit>),
-        resource_uri: &str,
+        ctx: &HttpFilterContext<'_>,
+        target: &ForwardTarget<'_>,
+        invocation: Option<&ForwardInvocation>,
         parsed: &ParsedBody,
-        exchange: crate::credentials::ForwardExchange,
     ) -> Result<FilterAction, FilterError> {
-        let crate::credentials::ForwardExchange {
-            invoker,
-            headers: forward_headers,
-            redactor,
-        } = exchange;
-        trace!(uri = %resource_uri, forward = %forward_address, "forwarding resources/read to remote MCP server");
+        let call = match start_forward_call(ctx, target, invocation, &parsed.id) {
+            Ok(call) => call,
+            Err(action) => return Ok(action),
+        };
+        let address = call.invocation.forward.address.clone();
+        let exchange = open_forward_exchange(ctx, target, call, &parsed.id, HashMap::new()).await;
+        let (exchange, audit) = match exchange {
+            Ok(exchange) => exchange,
+            Err(action) => return Ok(action),
+        };
+        let resource_uri = target.item;
+        trace!(uri = %resource_uri, forward = %address, "forwarding resources/read to remote MCP server");
 
-        let result = invoker
-            .read_resource(forward_address, resource_uri, forward_headers)
+        let result = exchange
+            .invoker
+            .read_resource(&address, resource_uri, exchange.headers)
             .await;
-        RoutingAudit::finish(
-            audit,
-            result
-                .as_ref()
-                .err()
-                .map(wanaku_infra::mcp_client::McpClientError::host_kind),
-            false,
-        );
-        match result {
-            Ok(result) => {
-                let mut response = build_read_response(&parsed.id, &result, &redactor);
-                if let Some(namespace) = &parsed.virtual_owner {
-                    crate::namespace::qualify_resource_result(
-                        &mut response["result"],
-                        namespace,
-                        crate::RESOURCES_READ,
-                    );
-                }
-                let response_body = Bytes::from(response.to_string());
-                Ok(FilterAction::Reject(crate::response::json_response(
-                    response_body,
-                )))
+        let error_kind = result.as_ref().err().map(McpClientError::host_kind);
+        RoutingAudit::finish(audit, error_kind, false);
+        let response = forwarded_response(resource_uri, parsed, result, &exchange.redactor);
+        Ok(crate::integrity::inspect_response(
+            ctx,
+            wanaku_types::integrity::ContentKind::ResourceContents,
+            response,
+        )
+        .await)
+    }
+}
+
+/// Build the response for a forwarded resource read result.
+fn forwarded_response(
+    resource_uri: &str,
+    parsed: &ParsedBody,
+    result: Result<serde_json::Value, McpClientError>,
+    redactor: &crate::credentials::CredentialRedactor,
+) -> FilterAction {
+    match result {
+        Ok(result) => {
+            let mut response = build_read_response(&parsed.id, &result, redactor);
+            if let Some(namespace) = &parsed.virtual_owner {
+                crate::namespace::qualify_resource_result(
+                    &mut response["result"],
+                    namespace,
+                    crate::RESOURCES_READ,
+                );
             }
-            Err(e) => {
-                // Redact any injected secret the upstream may have echoed into its
-                // error text before it reaches the logs or the agent.
-                let message = redactor.redact(&e.to_string());
-                warn!(uri = %resource_uri, "MCP forward resource read failed");
-                Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    e.host_kind(),
-                    &format!("forwarded resource read failed: {message}"),
-                ))
-            }
+            let response_body = Bytes::from(response.to_string());
+            FilterAction::Reject(crate::response::json_response(response_body))
+        }
+        Err(e) => {
+            // Redact any injected secret the upstream may have echoed into its
+            // error text before it reaches the logs or the agent.
+            let message = redactor.redact(&e.to_string());
+            warn!(uri = %resource_uri, "MCP forward resource read failed");
+            crate::response::json_rpc_host_error(
+                &parsed.id,
+                crate::response::JSONRPC_INTERNAL_ERROR,
+                e.host_kind(),
+                &format!("forwarded resource read failed: {message}"),
+            )
         }
     }
 }
@@ -589,15 +587,31 @@ mod filter_tests {
         assert_eq!(response["result"]["contents"][0]["text"], "key <redacted>");
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "resolve before replacing the complete inventory"
-    )]
-    async fn pinned_resource_uses_its_previous_registration_after_replacement() {
+    /// Replace the forward with a new address and an empty inventory.
+    fn publish_empty_replacement(registry: &RuntimeRegistry) {
         use wanaku_infra::registry::{DiscoveredForward, ForwardCapabilities};
         use wanaku_types::registry::ForwardRegistry as _;
 
+        let mut forward = registry.get_forward(FORWARD_ID).unwrap();
+        forward.address = "https://replacement.example.com/mcp".to_owned();
+        let request = registry.begin_forward_registration(forward, true).unwrap();
+        registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools: vec![],
+                        resources: vec![],
+                        prompts: vec![],
+                    },
+                }),
+            )
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn pinned_resource_uses_its_previous_registration_after_replacement() {
         let registry = registry(None, None);
         registry.register_resource(resource(Some(FORWARD_ID), true));
         let invoker = RecordingInvoker::succeeding(json!({"uri": URI, "text": "notes"}));
@@ -619,22 +633,7 @@ mod filter_tests {
             FilterAction::Continue
         ));
 
-        let mut forward = registry.get_forward(FORWARD_ID).unwrap();
-        forward.address = "https://replacement.example.com/mcp".to_owned();
-        let request = registry.begin_forward_registration(forward, true).unwrap();
-        registry
-            .publish_forward_discovery(
-                request,
-                Ok(DiscoveredForward {
-                    server_info: None,
-                    capabilities: ForwardCapabilities {
-                        tools: vec![],
-                        resources: vec![],
-                        prompts: vec![],
-                    },
-                }),
-            )
-            .unwrap();
+        publish_empty_replacement(&registry);
 
         let filter = ResourceReadFilter {
             max_body_bytes: 1024,
