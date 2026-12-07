@@ -33,33 +33,48 @@ pub(super) fn rewrite_card(
     let interfaces = proxy_interfaces(card, public_url, upstream_url, fallback)?;
     let legacy = !card.contains_key("supportedInterfaces") && fallback == CardVersion::Legacy;
     if legacy {
-        card.insert(
-            "protocolVersion".to_owned(),
-            Value::String("0.3.0".to_owned()),
-        );
-        card.insert("url".to_owned(), Value::String(public_url.to_owned()));
-        card.insert(
-            "preferredTransport".to_owned(),
-            Value::String("JSONRPC".to_owned()),
-        );
-        card.insert(
-            "supportsAuthenticatedExtendedCard".to_owned(),
-            Value::Bool(false),
-        );
-        card.remove("supportedInterfaces");
+        advertise_legacy_endpoint(card, public_url);
     } else {
-        card.insert("supportedInterfaces".to_owned(), Value::Array(interfaces));
-        for field in [
-            "protocolVersion",
-            "url",
-            "preferredTransport",
-            "supportsAuthenticatedExtendedCard",
-        ] {
-            card.remove(field);
-        }
+        advertise_interfaces(card, interfaces);
     }
     card.remove("additionalInterfaces");
     card.remove("signatures");
+    disable_capabilities(card, legacy)
+}
+
+/// Advertises the proxy as a single legacy (0.3) JSON-RPC endpoint.
+fn advertise_legacy_endpoint(card: &mut Map<String, Value>, public_url: &str) {
+    card.insert(
+        "protocolVersion".to_owned(),
+        Value::String("0.3.0".to_owned()),
+    );
+    card.insert("url".to_owned(), Value::String(public_url.to_owned()));
+    card.insert(
+        "preferredTransport".to_owned(),
+        Value::String("JSONRPC".to_owned()),
+    );
+    card.insert(
+        "supportsAuthenticatedExtendedCard".to_owned(),
+        Value::Bool(false),
+    );
+    card.remove("supportedInterfaces");
+}
+
+/// Advertises the proxy interfaces and removes the legacy endpoint fields.
+fn advertise_interfaces(card: &mut Map<String, Value>, interfaces: Vec<Value>) {
+    card.insert("supportedInterfaces".to_owned(), Value::Array(interfaces));
+    for field in [
+        "protocolVersion",
+        "url",
+        "preferredTransport",
+        "supportsAuthenticatedExtendedCard",
+    ] {
+        card.remove(field);
+    }
+}
+
+/// Turns off the capabilities that the proxy does not serve.
+fn disable_capabilities(card: &mut Map<String, Value>, legacy: bool) -> Result<(), FilterError> {
     let capabilities = card
         .entry("capabilities")
         .or_insert_with(|| serde_json::json!({}));
@@ -96,34 +111,10 @@ fn proxy_interfaces(
         .ok_or_else(|| FilterError::from("selected A2A upstream endpoint is unavailable"))?;
     let mut selected = Vec::new();
     for interface in interfaces {
-        if interface["protocolBinding"] != "JSONRPC"
-            || !interface
-                .get("url")
-                .and_then(Value::as_str)
-                .zip(Some(selected_url))
-                .is_some_and(|(url, selected)| same_endpoint(url, selected))
-        {
+        if !is_selected_interface(interface, selected_url) {
             continue;
         }
-        let url = interface
-            .get("url")
-            .and_then(Value::as_str)
-            .ok_or_else(|| FilterError::from("agent interface URL is required"))?;
-        let uri: http::Uri = url
-            .parse()
-            .map_err(|_| FilterError::from("invalid agent interface URL"))?;
-        if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
-            return Err("agent interface must use an HTTP(S) URL".into());
-        }
-        let version = match interface.get("protocolVersion") {
-            Some(version) => declared_version(Some(version))?,
-            None => fallback,
-        };
-        let tenant = interface.get("tenant");
-        if tenant.is_some_and(|tenant| !tenant.is_string()) {
-            return Err("invalid agent interface tenant".into());
-        }
-        selected.push(proxy_interface(public_url, version, tenant));
+        selected.push(proxy_selected_interface(interface, public_url, fallback)?);
     }
     if selected.is_empty() {
         return Err(
@@ -132,6 +123,42 @@ fn proxy_interfaces(
         );
     }
     Ok(selected)
+}
+
+/// True for a JSON-RPC interface at the selected upstream endpoint.
+fn is_selected_interface(interface: &Value, selected_url: &str) -> bool {
+    interface["protocolBinding"] == "JSONRPC"
+        && interface
+            .get("url")
+            .and_then(Value::as_str)
+            .is_some_and(|url| same_endpoint(url, selected_url))
+}
+
+/// Validates a selected upstream interface and builds its proxy interface.
+fn proxy_selected_interface(
+    interface: &Value,
+    public_url: &str,
+    fallback: CardVersion,
+) -> Result<Value, FilterError> {
+    let url = interface
+        .get("url")
+        .and_then(Value::as_str)
+        .ok_or_else(|| FilterError::from("agent interface URL is required"))?;
+    let uri: http::Uri = url
+        .parse()
+        .map_err(|_| FilterError::from("invalid agent interface URL"))?;
+    if !matches!(uri.scheme_str(), Some("http" | "https")) || uri.authority().is_none() {
+        return Err("agent interface must use an HTTP(S) URL".into());
+    }
+    let version = match interface.get("protocolVersion") {
+        Some(version) => declared_version(Some(version))?,
+        None => fallback,
+    };
+    let tenant = interface.get("tenant");
+    if tenant.is_some_and(|tenant| !tenant.is_string()) {
+        return Err("invalid agent interface tenant".into());
+    }
+    Ok(proxy_interface(public_url, version, tenant))
 }
 
 fn same_endpoint(left: &str, right: &str) -> bool {

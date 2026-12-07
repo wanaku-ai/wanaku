@@ -51,6 +51,71 @@ fn is_cors_preflight(request: &praxis_filter::Request) -> bool {
             .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD)
 }
 
+fn is_discovery_request(ctx: &HttpFilterContext<'_>) -> bool {
+    ctx.request.method == http::Method::GET
+        && (ctx.request.uri.path() == "/.well-known/agent-card.json"
+            || ctx.get_metadata("wanaku.a2a.discovery") == Some("true"))
+}
+
+/// A managed agent route: namespace, agent name, card request, and virtual namespace.
+type AgentRoute<'a> = (&'a str, &'a str, bool, Option<&'a str>);
+
+/// Resolves a managed agent route and checks its HTTP method: GET for a card, POST for JSON-RPC.
+fn agent_route<'a>(
+    ctx: &HttpFilterContext<'_>,
+    path: &'a str,
+) -> Result<AgentRoute<'a>, FilterAction> {
+    let route = matched_agent_route(ctx, path)?;
+    let method = if route.2 {
+        http::Method::GET
+    } else {
+        http::Method::POST
+    };
+    if ctx.request.method != method {
+        return Err(route_error(405, "unsupported A2A HTTP method"));
+    }
+    Ok(route)
+}
+
+/// Matches a managed agent path. A virtual namespace route must name one of its members.
+fn matched_agent_route<'a>(
+    ctx: &HttpFilterContext<'_>,
+    path: &'a str,
+) -> Result<AgentRoute<'a>, FilterAction> {
+    match virtual_namespace::route(path) {
+        Some((group, namespace, name, card)) => {
+            let allowed = ctx
+                .extensions
+                .get::<wanaku_infra::registry::RuntimeRegistry>()
+                .is_some_and(|registry| registry.resolve_virtual_member(group, namespace));
+            if !allowed {
+                return Err(route_error(404, "A2A agent not found in virtual namespace"));
+            }
+            Ok((namespace, name, card, Some(group)))
+        }
+        None => match managed_route(path) {
+            Some((namespace, name, card)) => Ok((namespace, name, card, None)),
+            None => Err(route_error(404, "A2A agent route not found")),
+        },
+    }
+}
+
+/// The JSON-RPC ID of a request, or null when it is missing or invalid.
+fn rpc_id(request: &Value) -> Value {
+    request
+        .get("id")
+        .filter(|id| id.is_string() || id.is_number())
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+const fn streaming_error_code(version: request::Version) -> i32 {
+    match version {
+        request::Version::V1 => -32004,
+        request::Version::Legacy => -32602,
+    }
+}
+
 impl A2aFilter {
     fn handle_request(
         &self,
@@ -72,10 +137,7 @@ impl A2aFilter {
         {
             return action;
         }
-        if ctx.request.method == http::Method::GET
-            && (ctx.request.uri.path() == "/.well-known/agent-card.json"
-                || ctx.get_metadata("wanaku.a2a.discovery") == Some("true"))
-        {
+        if is_discovery_request(ctx) {
             ctx.set_metadata("wanaku.a2a.discovery", "true");
             ctx.set_metadata("wanaku.a2a.validated", "true");
             return FilterAction::Continue;
@@ -94,27 +156,7 @@ impl A2aFilter {
 
     fn select_agent(&self, ctx: &mut HttpFilterContext<'_>) -> Result<(), FilterAction> {
         let path = ctx.request.uri.path().to_owned();
-        let (namespace, name, card, virtual_name) = match virtual_namespace::route(&path) {
-            Some((group, namespace, name, card)) => {
-                let allowed = ctx
-                    .extensions
-                    .get::<wanaku_infra::registry::RuntimeRegistry>()
-                    .is_some_and(|registry| registry.resolve_virtual_member(group, namespace));
-                if !allowed {
-                    return Err(route_error(404, "A2A agent not found in virtual namespace"));
-                }
-                (namespace, name, card, Some(group))
-            }
-            None => match managed_route(&path) {
-                Some((namespace, name, card)) => (namespace, name, card, None),
-                None => return Err(route_error(404, "A2A agent route not found")),
-            },
-        };
-        if (card && ctx.request.method != http::Method::GET)
-            || (!card && ctx.request.method != http::Method::POST)
-        {
-            return Err(route_error(405, "unsupported A2A HTTP method"));
-        }
+        let (namespace, name, card, virtual_name) = agent_route(ctx, &path)?;
         let Some(endpoint) = ctx
             .extensions
             .get::<wanaku_infra::registry::RuntimeRegistry>()
@@ -122,31 +164,41 @@ impl A2aFilter {
         else {
             return Err(route_error(404, "A2A agent not found"));
         };
-        let public_origin = self.config.public_url.trim_end_matches('/');
-        let public_url = match virtual_name {
-            Some(group) => {
-                ctx.set_metadata(VIRTUAL_NAMESPACE_METADATA_KEY, group);
-                format!("{public_origin}/virtual-ns/{group}/a2a/{namespace}/{name}")
-            }
-            None => format!("{public_origin}/{namespace}/a2a/{name}"),
-        };
+        let public_url = self.agent_public_url(ctx, virtual_name, namespace, name);
         ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, namespace);
         ctx.set_metadata("wanaku.a2a.agent", name);
         ctx.set_metadata("wanaku.a2a.public_url", public_url);
         if card {
             ctx.set_metadata("wanaku.a2a.discovery", "true");
         }
-        let address = ctx
+        if let Some(entry) = ctx
             .extensions
             .get::<wanaku_infra::registry::RuntimeRegistry>()
             .and_then(|registry| registry.get_agent(namespace, name))
-            .map(|entry| entry.address);
-        if let Some(address) = address {
-            ctx.set_metadata("wanaku.a2a.upstream_url", address);
+        {
+            ctx.set_metadata("wanaku.a2a.upstream_url", entry.address);
         }
         ctx.upstream = Some(endpoint.upstream);
         ctx.rewritten_path = Some(endpoint.path);
         Ok(())
+    }
+
+    /// The public URL of a managed agent. A virtual namespace route also records the group.
+    fn agent_public_url(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        virtual_name: Option<&str>,
+        namespace: &str,
+        name: &str,
+    ) -> String {
+        let public_origin = self.config.public_url.trim_end_matches('/');
+        match virtual_name {
+            Some(group) => {
+                ctx.set_metadata(VIRTUAL_NAMESPACE_METADATA_KEY, group);
+                format!("{public_origin}/virtual-ns/{group}/a2a/{namespace}/{name}")
+            }
+            None => format!("{public_origin}/{namespace}/a2a/{name}"),
+        }
     }
 
     fn handle_rpc_request(
@@ -157,11 +209,7 @@ impl A2aFilter {
         let Some(request) = body.and_then(|body| serde_json::from_slice::<Value>(body).ok()) else {
             return rpc_error(&Value::Null, -32700, "Invalid JSON.");
         };
-        let id = request
-            .get("id")
-            .filter(|id| id.is_string() || id.is_number())
-            .cloned()
-            .unwrap_or(Value::Null);
+        let id = rpc_id(&request);
         let version = match request::Version::from_headers(&ctx.request.headers) {
             Ok(version) => version,
             Err((code, message)) => return rpc_error(&id, code, message),
@@ -174,11 +222,7 @@ impl A2aFilter {
         if ctx.get_metadata("a2a.streaming") == Some("true") {
             return rpc_error(
                 &id,
-                if version == request::Version::V1 {
-                    -32004
-                } else {
-                    -32602
-                },
+                streaming_error_code(version),
                 "Streaming is not supported.",
             );
         }
@@ -217,6 +261,34 @@ impl A2aFilter {
                 format!("{scheme}://{authority}/"),
             );
         }
+    }
+
+    /// Rewrites a buffered upstream agent card so that it advertises the proxy.
+    fn proxy_card(
+        &self,
+        ctx: &HttpFilterContext<'_>,
+        buffered: &[u8],
+    ) -> Result<Bytes, FilterError> {
+        let mut card: Value = serde_json::from_slice(buffered)
+            .map_err(|error| FilterError::from(error.to_string()))?;
+        rewrite_card(
+            &mut card,
+            ctx.get_metadata("wanaku.a2a.public_url")
+                .unwrap_or(&self.config.public_url),
+            ctx.get_metadata("wanaku.a2a.upstream_url"),
+        )?;
+        if let (Some(_), Some(namespace), Some(agent), Some(object)) = (
+            ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
+            ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
+            ctx.get_metadata("wanaku.a2a.agent"),
+            card.as_object_mut(),
+        ) {
+            object.insert(
+                "name".to_owned(),
+                Value::String(format!("{namespace}/{agent}")),
+            );
+        }
+        Ok(Bytes::from(card.to_string()))
     }
 
     pub fn from_config(config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
@@ -394,26 +466,8 @@ impl HttpFilter for A2aFilter {
         if !end_of_stream {
             return Ok(FilterAction::Continue);
         }
-        let mut card: Value = serde_json::from_slice(&state.0)
-            .map_err(|error| FilterError::from(error.to_string()))?;
-        rewrite_card(
-            &mut card,
-            ctx.get_metadata("wanaku.a2a.public_url")
-                .unwrap_or(&self.config.public_url),
-            ctx.get_metadata("wanaku.a2a.upstream_url"),
-        )?;
-        if let (Some(_), Some(namespace), Some(agent), Some(object)) = (
-            ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
-            ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
-            ctx.get_metadata("wanaku.a2a.agent"),
-            card.as_object_mut(),
-        ) {
-            object.insert(
-                "name".to_owned(),
-                Value::String(format!("{namespace}/{agent}")),
-            );
-        }
-        *body = Some(Bytes::from(card.to_string()));
+        let buffered = state.0.split().freeze();
+        *body = Some(self.proxy_card(ctx, &buffered)?);
         Ok(FilterAction::Continue)
     }
 }
@@ -421,6 +475,7 @@ impl HttpFilter for A2aFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use praxis_protocol::http::pingora::context::PingoraRequestCtx;
 
     #[test]
     fn managed_route_requires_namespace_first_and_exact_agent_path() {
@@ -443,6 +498,73 @@ mod tests {
         }
     }
 
+    fn test_pipeline() -> praxis_filter::FilterPipeline {
+        let registry = praxis_filter::FilterRegistry::with_builtins();
+        praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline")
+    }
+
+    fn http_request(method: http::Method, uri: &str) -> praxis_filter::Request {
+        praxis_filter::Request {
+            method,
+            uri: uri.parse().expect("uri"),
+            headers: http::HeaderMap::new(),
+        }
+    }
+
+    fn ok_response() -> praxis_filter::Response {
+        praxis_filter::Response {
+            status: http::StatusCode::OK,
+            headers: http::HeaderMap::new(),
+        }
+    }
+
+    /// The rewritten card in a response body.
+    fn card(body: Option<&Bytes>) -> Value {
+        serde_json::from_slice(body.expect("rewritten card")).expect("JSON card")
+    }
+
+    fn cors_filter() -> Box<dyn HttpFilter> {
+        praxis_filter::builtins::http::CorsFilter::from_config(
+            &serde_yaml::from_str(
+                r#"allow_origins: ["https://ui.example"]
+allow_methods: ["POST"]
+allow_headers: ["Content-Type"]
+disallowed_origin_mode: reject"#,
+            )
+            .expect("CORS config"),
+        )
+        .expect("CORS filter")
+    }
+
+    /// A CORS preflight for a POST with a content type from an origin.
+    fn preflight_request(origin: &str) -> praxis_filter::Request {
+        let mut request = http_request(http::Method::OPTIONS, "/blue/a2a/worker");
+        let headers = &mut request.headers;
+        headers.insert(http::header::ORIGIN, origin.parse().expect("origin"));
+        headers.insert(
+            http::header::ACCESS_CONTROL_REQUEST_METHOD,
+            "POST".parse().expect("method"),
+        );
+        headers.insert(
+            http::header::ACCESS_CONTROL_REQUEST_HEADERS,
+            "content-type".parse().expect("headers"),
+        );
+        request
+    }
+
+    /// The allowed origin of a CORS preflight answer, or `None` when CORS lets it through.
+    fn preflight_answer(action: FilterAction) -> Option<(u16, Option<String>)> {
+        let FilterAction::Reject(response) = action else {
+            return None;
+        };
+        let allowed_origin = response
+            .headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
+            .map(|(_, value)| value.clone());
+        Some((response.status, allowed_origin))
+    }
+
     fn test_filter(managed: bool) -> A2aFilter {
         A2aFilter {
             config: Config {
@@ -456,40 +578,12 @@ mod tests {
     }
 
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "real callback contexts cover managed and unmanaged CORS allow and reject"
-    )]
     async fn preflight_body_callbacks_defer_to_cors_validation() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline");
-        let cors = praxis_filter::builtins::http::CorsFilter::from_config(
-            &serde_yaml::from_str(
-                r#"allow_origins: ["https://ui.example"]
-allow_methods: ["POST"]
-allow_headers: ["Content-Type"]
-disallowed_origin_mode: reject"#,
-            )
-            .expect("CORS config"),
-        )
-        .expect("CORS filter");
+        let pipeline = test_pipeline();
+        let cors = cors_filter();
         for managed in [false, true] {
             for (origin, status) in [("https://ui.example", 204), ("https://other.example", 403)] {
-                let mut headers = http::HeaderMap::new();
-                headers.insert(http::header::ORIGIN, origin.parse().expect("origin"));
-                headers.insert(
-                    http::header::ACCESS_CONTROL_REQUEST_METHOD,
-                    "POST".parse().expect("method"),
-                );
-                headers.insert(
-                    http::header::ACCESS_CONTROL_REQUEST_HEADERS,
-                    "content-type".parse().expect("headers"),
-                );
-                let request = praxis_filter::Request {
-                    method: http::Method::OPTIONS,
-                    uri: http::Uri::from_static("/blue/a2a/worker"),
-                    headers,
-                };
+                let request = preflight_request(origin);
                 let mut protocol =
                     praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
                 let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
@@ -509,26 +603,17 @@ disallowed_origin_mode: reject"#,
                 assert!(ctx.upstream.is_none());
                 assert_eq!(ctx.get_metadata("wanaku.a2a.validated"), None);
                 let action = cors.on_request(&mut ctx).await.expect("preflight");
-                let response = match action {
-                    FilterAction::Reject(response) => Some(response),
-                    _ => None,
-                }
-                .expect("CORS must answer the preflight");
-                assert_eq!(response.status, status);
-                let allowed_origin = response
-                    .headers
-                    .iter()
-                    .find(|(name, _)| name.eq_ignore_ascii_case("access-control-allow-origin"))
-                    .map(|(_, value)| value.as_str());
-                assert_eq!(allowed_origin, (status == 204).then_some(origin));
+                let (answer_status, allowed_origin) =
+                    preflight_answer(action).expect("CORS must answer the preflight");
+                assert_eq!(answer_status, status);
+                assert_eq!(allowed_origin.as_deref(), (status == 204).then_some(origin));
             }
         }
     }
 
     #[tokio::test]
     async fn ordinary_options_requests_still_fail_a2a_validation() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline");
+        let pipeline = test_pipeline();
         for managed in [false, true] {
             for header in [
                 None,
@@ -560,13 +645,8 @@ disallowed_origin_mode: reject"#,
 
     #[tokio::test]
     async fn rpc_redirects_are_rejected_before_a_client_can_follow_them() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline");
-        let request = praxis_filter::Request {
-            method: http::Method::POST,
-            uri: http::Uri::from_static("/"),
-            headers: http::HeaderMap::new(),
-        };
+        let pipeline = test_pipeline();
+        let request = http_request(http::Method::POST, "/");
         let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
         let mut response = praxis_filter::Response {
             status: http::StatusCode::TEMPORARY_REDIRECT,
@@ -580,9 +660,23 @@ disallowed_origin_mode: reject"#,
         assert!(test_filter(false).on_response(&mut ctx).await.is_err());
     }
 
-    #[tokio::test]
-    async fn virtual_agents_are_qualified_and_dispatch_only_to_members() -> Result<(), FilterError>
-    {
+    /// Runs `check` on a filter context for a request, with the agent registry installed.
+    fn with_agent_context<T>(
+        method: http::Method,
+        path: &str,
+        registry: &wanaku_infra::registry::RuntimeRegistry,
+        check: impl FnOnce(&mut HttpFilterContext<'_>) -> T,
+    ) -> T {
+        let pipeline = test_pipeline();
+        let request = http_request(method, path);
+        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
+        let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
+        ctx.extensions.insert(registry.clone());
+        check(&mut ctx)
+    }
+
+    /// Workers in kafka, flink and outside; the integration namespace groups kafka and flink.
+    fn virtual_registry() -> Result<wanaku_infra::registry::RuntimeRegistry, FilterError> {
         let registry = wanaku_infra::registry::RuntimeRegistry::new();
         for namespace in ["kafka", "flink", "outside"] {
             let agent = serde_json::from_value(
@@ -593,18 +687,71 @@ disallowed_origin_mode: reject"#,
         registry.try_register_namespace(serde_json::from_value(
             serde_json::json!({"name":"integration", "members":["kafka", "flink"]}),
         )?)?;
-        let filters = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &filters)?;
-        let request = praxis_filter::Request {
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/virtual-ns/integration/a2a"),
-            headers: http::HeaderMap::new(),
-        };
-        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-        let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
-        ctx.extensions.insert(registry.clone());
+        Ok(registry)
+    }
+
+    fn assert_virtual_dispatch(
+        filter: &A2aFilter,
+        registry: &wanaku_infra::registry::RuntimeRegistry,
+    ) {
+        for (path, allowed) in [
+            ("/virtual-ns/integration/a2a/kafka/worker", true),
+            ("/virtual-ns/integration/a2a/outside/worker", false),
+            ("/virtual-ns/missing/a2a/kafka/worker", false),
+        ] {
+            with_agent_context(http::Method::POST, path, registry, |ctx| {
+                assert_eq!(filter.select_agent(ctx).is_ok(), allowed);
+                if allowed {
+                    assert_eq!(
+                        ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
+                        Some("kafka")
+                    );
+                    assert_eq!(
+                        ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
+                        Some("integration")
+                    );
+                    assert_eq!(ctx.rewritten_path.as_deref(), Some("/rpc"));
+                    assert_eq!(
+                        ctx.upstream.as_ref().map(|upstream| &*upstream.address),
+                        Some("kafka.example:80")
+                    );
+                }
+            });
+        }
+    }
+
+    /// The card of the kafka worker served through the integration virtual namespace.
+    fn virtual_card(
+        filter: &A2aFilter,
+        registry: &wanaku_infra::registry::RuntimeRegistry,
+    ) -> Result<Value, FilterError> {
+        let path = "/virtual-ns/integration/a2a/kafka/worker/.well-known/agent-card.json";
+        with_agent_context(http::Method::GET, path, registry, |ctx| {
+            assert!(filter.select_agent(ctx).is_ok());
+            ctx.current_filter_id = Some(0);
+            ctx.insert_filter_state(DiscoveryBody(BytesMut::new()));
+            let mut body = Some(Bytes::from_static(
+                br#"{"name":"worker","protocolVersion":"0.3.0","url":"http://kafka.example/rpc"}"#,
+            ));
+            assert!(matches!(
+                filter.on_response_body(ctx, &mut body, true)?,
+                FilterAction::Continue
+            ));
+            Ok(serde_json::from_slice(&body.unwrap_or_default())?)
+        })
+    }
+
+    #[tokio::test]
+    async fn virtual_agents_are_qualified_and_dispatch_only_to_members() -> Result<(), FilterError>
+    {
+        let registry = virtual_registry()?;
         let filter = test_filter(true);
-        let action = filter.handle_request(&mut ctx, None);
+        let action = with_agent_context(
+            http::Method::GET,
+            "/virtual-ns/integration/a2a",
+            &registry,
+            |ctx| filter.handle_request(ctx, None),
+        );
         assert!(matches!(action, FilterAction::Reject(_)));
         if let FilterAction::Reject(response) = action {
             let data: Value = serde_json::from_slice(&response.body.unwrap_or_default())?;
@@ -615,58 +762,8 @@ disallowed_origin_mode: reject"#,
                 "https://proxy.example/virtual-ns/integration/a2a/kafka/worker"
             );
         }
-        for (path, allowed) in [
-            ("/virtual-ns/integration/a2a/kafka/worker", true),
-            ("/virtual-ns/integration/a2a/outside/worker", false),
-            ("/virtual-ns/missing/a2a/kafka/worker", false),
-        ] {
-            let request = praxis_filter::Request {
-                method: http::Method::POST,
-                uri: path.parse()?,
-                headers: http::HeaderMap::new(),
-            };
-            let mut protocol =
-                praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-            let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
-            ctx.extensions.insert(registry.clone());
-            assert_eq!(filter.select_agent(&mut ctx).is_ok(), allowed);
-            if allowed {
-                assert_eq!(
-                    ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
-                    Some("kafka")
-                );
-                assert_eq!(
-                    ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY),
-                    Some("integration")
-                );
-                assert_eq!(ctx.rewritten_path.as_deref(), Some("/rpc"));
-                assert_eq!(
-                    ctx.upstream.as_ref().map(|upstream| &*upstream.address),
-                    Some("kafka.example:80")
-                );
-            }
-        }
-        let request = praxis_filter::Request {
-            method: http::Method::GET,
-            uri: http::Uri::from_static(
-                "/virtual-ns/integration/a2a/kafka/worker/.well-known/agent-card.json",
-            ),
-            headers: http::HeaderMap::new(),
-        };
-        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-        let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
-        ctx.extensions.insert(registry.clone());
-        assert!(filter.select_agent(&mut ctx).is_ok());
-        ctx.current_filter_id = Some(0);
-        ctx.insert_filter_state(DiscoveryBody(BytesMut::new()));
-        let mut body = Some(Bytes::from_static(
-            br#"{"name":"worker","protocolVersion":"0.3.0","url":"http://kafka.example/rpc"}"#,
-        ));
-        assert!(matches!(
-            filter.on_response_body(&mut ctx, &mut body, true)?,
-            FilterAction::Continue
-        ));
-        let card: Value = serde_json::from_slice(&body.unwrap_or_default())?;
+        assert_virtual_dispatch(&filter, &registry);
+        let card = virtual_card(&filter, &registry)?;
         assert_eq!(card["name"], "kafka/worker");
         assert_eq!(
             card["url"],
@@ -677,11 +774,13 @@ disallowed_origin_mode: reject"#,
         Ok(())
     }
 
+    /// The upstream address and rewritten path that a context selected.
+    fn selected_upstream(ctx: &HttpFilterContext<'_>) -> (String, Option<String>) {
+        let address = ctx.upstream.as_ref().expect("upstream").address.to_string();
+        (address, ctx.rewritten_path.clone())
+    }
+
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "managed selection and live update fixtures use real protocol contexts"
-    )]
     async fn managed_routes_select_the_current_agent_with_namespace_isolation() {
         let registry = wanaku_infra::registry::RuntimeRegistry::new();
         let default: wanaku_types::agents::AgentEntry =
@@ -689,137 +788,86 @@ disallowed_origin_mode: reject"#,
                 .expect("default agent");
         assert!(registry.save_agent(default, false).expect("create default"));
         let mut blue: wanaku_types::agents::AgentEntry = serde_json::from_str(r#"{"name":"worker","namespace":"blue","address":"http://blue.example/rpc","cardAddress":"https://cards.example/blue.json"}"#).expect("blue agent");
-        assert!(
-            registry
-                .save_agent(blue.clone(), false)
-                .expect("create blue")
-        );
-        let filters = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &filters).expect("pipeline");
-        let request = praxis_filter::Request {
-            method: http::Method::POST,
-            uri: http::Uri::from_static("/blue/a2a/worker"),
-            headers: http::HeaderMap::new(),
-        };
-        let mut protocol = praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-        let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
-        ctx.extensions.insert(registry.clone());
+        let saved = registry.save_agent(blue.clone(), false);
+        assert!(saved.expect("create blue"));
         let filter = test_filter(true);
-        assert!(filter.select_agent(&mut ctx).is_ok());
-        assert_eq!(
-            &*ctx.upstream.as_ref().expect("upstream").address,
-            "blue.example:80"
-        );
-        assert_eq!(ctx.rewritten_path.as_deref(), Some("/rpc"));
-        assert_eq!(
-            ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
-            Some("blue")
-        );
-        assert_eq!(
-            ctx.get_metadata("wanaku.a2a.public_url"),
-            Some("https://proxy.example/blue/a2a/worker")
-        );
-        blue.address = "http://updated.example/new-rpc".to_owned();
-        assert!(registry.save_agent(blue, true).expect("update"));
-        assert!(filter.select_agent(&mut ctx).is_ok());
-        assert_eq!(
-            &*ctx.upstream.as_ref().expect("updated upstream").address,
-            "updated.example:80"
-        );
-        assert_eq!(ctx.rewritten_path.as_deref(), Some("/new-rpc"));
-        assert!(registry.remove_agent("blue", "worker"));
-        assert!(filter.select_agent(&mut ctx).is_err());
+        with_agent_context(http::Method::POST, "/blue/a2a/worker", &registry, |ctx| {
+            assert!(filter.select_agent(ctx).is_ok());
+            let expected = ("blue.example:80".to_owned(), Some("/rpc".to_owned()));
+            assert_eq!(selected_upstream(ctx), expected);
+            let namespace = ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY);
+            assert_eq!(namespace, Some("blue"));
+            assert_eq!(
+                ctx.get_metadata("wanaku.a2a.public_url"),
+                Some("https://proxy.example/blue/a2a/worker")
+            );
+            blue.address = "http://updated.example/new-rpc".to_owned();
+            assert!(registry.save_agent(blue, true).expect("update"));
+            assert!(filter.select_agent(ctx).is_ok());
+            let expected = ("updated.example:80".to_owned(), Some("/new-rpc".to_owned()));
+            assert_eq!(selected_upstream(ctx), expected);
+            assert!(registry.remove_agent("blue", "worker"));
+            assert!(filter.select_agent(ctx).is_err());
+        });
         assert!(registry.get_agent("default", "worker").is_some());
     }
 
+    fn assert_continues(result: Result<FilterAction, FilterError>) {
+        assert!(matches!(
+            result.expect("filter callback"),
+            FilterAction::Continue
+        ));
+    }
+
+    /// Feeds one response body chunk and returns what the filter sends on.
+    fn feed_chunk(
+        filter: &A2aFilter,
+        ctx: &mut HttpFilterContext<'_>,
+        chunk: impl Into<Bytes>,
+        end_of_stream: bool,
+    ) -> Option<Bytes> {
+        let mut body = Some(chunk.into());
+        assert_continues(filter.on_response_body(ctx, &mut body, end_of_stream));
+        body
+    }
+
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "protocol callback regression includes a split response fixture"
-    )]
     async fn discovery_rewrites_split_body_without_response_headers_in_body_context() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline =
-            praxis_filter::FilterPipeline::build(&mut [], &registry).expect("test pipeline");
-        let request = praxis_filter::Request {
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/.well-known/agent-card.json"),
-            headers: http::HeaderMap::new(),
-        };
+        let pipeline = test_pipeline();
+        let request = http_request(http::Method::GET, "/.well-known/agent-card.json");
         let mut protocol_ctx =
             praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-        let mut response = praxis_filter::Response {
-            status: http::StatusCode::OK,
-            headers: http::HeaderMap::new(),
-        };
+        let mut response = ok_response();
         response.headers.insert(
             http::header::CONTENT_LENGTH,
             http::HeaderValue::from_static("999"),
         );
         let mut ctx = protocol_ctx.build_filter_context(&pipeline, &request, Some(&mut response));
         ctx.current_filter_id = Some(0);
-        let filter = A2aFilter {
-            config: Config {
-                managed: false,
-                public_url: "https://proxy.example/".to_owned(),
-                agent: default_agent(),
-                namespace: default_namespace(),
-                max_body_bytes: default_limit(),
-            },
-        };
-        assert!(matches!(
-            filter
-                .on_request(&mut ctx)
-                .await
-                .expect("GET without body hook"),
-            FilterAction::Continue
-        ));
-        assert!(matches!(
-            filter
-                .on_response(&mut ctx)
-                .await
-                .expect("successful upstream response"),
-            FilterAction::Continue
-        ));
-        assert!(
-            ctx.response_header
-                .as_ref()
-                .expect("header phase")
-                .headers
-                .get(http::header::CONTENT_LENGTH)
-                .is_none()
-        );
+        let filter = test_filter(false);
+        assert_continues(filter.on_request(&mut ctx).await);
+        assert_continues(filter.on_response(&mut ctx).await);
+        let header = ctx.response_header.as_ref().expect("header phase");
+        assert!(header.headers.get(http::header::CONTENT_LENGTH).is_none());
         // Praxis body callbacks have no response header; state must carry eligibility.
         ctx.response_header = None;
-        let mut first = Some(Bytes::from_static(
-            b"{\"protocolVersion\":\"0.3.0\",\"url\":",
-        ));
-        assert!(matches!(
-            filter
-                .on_response_body(&mut ctx, &mut first, false)
-                .expect("partial card"),
-            FilterAction::Continue
-        ));
+        let first = feed_chunk(
+            &filter,
+            &mut ctx,
+            r#"{"protocolVersion":"0.3.0","url":"#,
+            false,
+        );
         assert!(first.is_none(), "do not send the unmodified partial card");
-        let mut second = Some(Bytes::from_static(
-            b"\"http://backend/\",\"capabilities\":{\"streaming\":true}}",
-        ));
-        assert!(matches!(
-            filter
-                .on_response_body(&mut ctx, &mut second, true)
-                .expect("complete card"),
-            FilterAction::Continue
-        ));
-        let card: Value =
-            serde_json::from_slice(second.as_ref().expect("rewritten card")).expect("JSON card");
+        let rest = r#""http://backend/","capabilities":{"streaming":true}}"#;
+        let second = feed_chunk(&filter, &mut ctx, rest, true);
+        let card = card(second.as_ref());
         assert_eq!(card["url"], "https://proxy.example/");
         assert_eq!(card["capabilities"]["streaming"], false);
     }
 
     #[tokio::test]
     async fn v1_request_keeps_original_body_and_sets_effective_version() {
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline");
+        let pipeline = test_pipeline();
         let mut headers = http::HeaderMap::new();
         headers.insert("a2a-version", http::HeaderValue::from_static("1.0"));
         let request = praxis_filter::Request {
@@ -843,21 +891,71 @@ disallowed_origin_mode: reject"#,
         assert_eq!(ctx.get_metadata("wanaku.a2a.agent"), Some("a2a"));
     }
 
-    #[tokio::test]
-    async fn static_v1_discovery_uses_selected_upstream_root_for_interface_matching() {
+    fn backend_agents() -> wanaku_infra::registry::RuntimeRegistry {
         let agents = wanaku_infra::registry::RuntimeRegistry::new();
         let entry: wanaku_types::agents::AgentEntry = serde_json::from_value(
             serde_json::json!({"name":"backend", "address":"https://backend.example/"}),
         )
         .expect("entry");
         agents.save_agent(entry, false).expect("save agent");
-        let registry = praxis_filter::FilterRegistry::with_builtins();
-        let pipeline = praxis_filter::FilterPipeline::build(&mut [], &registry).expect("pipeline");
-        let request = praxis_filter::Request {
-            method: http::Method::GET,
-            uri: http::Uri::from_static("/.well-known/agent-card.json"),
-            headers: http::HeaderMap::new(),
-        };
+        agents
+    }
+
+    /// Selects the backend upstream, with or without its authority override, for the A2A filter.
+    fn select_backend(
+        ctx: &mut HttpFilterContext<'_>,
+        agents: &wanaku_infra::registry::RuntimeRegistry,
+        authority_override: bool,
+    ) {
+        let mut upstream = agents
+            .agent_endpoint("default", "backend", false)
+            .expect("endpoint")
+            .upstream;
+        if !authority_override {
+            upstream.authority = None;
+        }
+        ctx.upstream = Some(upstream);
+        ctx.current_filter_id = Some(0);
+    }
+
+    /// The upstream URL that a static discovery request records.
+    const fn expected_upstream_url(
+        authority_override: bool,
+        rewrite_discovery: bool,
+    ) -> Option<&'static str> {
+        match (rewrite_discovery, authority_override) {
+            (true, _) => None,
+            (false, true) => Some("https://backend.example/"),
+            (false, false) => Some("https://backend.example:443/"),
+        }
+    }
+
+    /// Checks the end of a 1.0 card: a compatible interface is proxied, others fail.
+    fn assert_v1_card_end(filter: &A2aFilter, ctx: &mut HttpFilterContext<'_>, compatible: bool) {
+        let mut last = Some(Bytes::from_static(br#""extendedAgentCard":true}}"#));
+        let action = filter.on_response_body(ctx, &mut last, true);
+        if compatible {
+            assert_continues(action);
+            let card = card(last.as_ref());
+            assert_eq!(
+                card["supportedInterfaces"][0]["url"],
+                "https://proxy.example/"
+            );
+            assert_eq!(card["supportedInterfaces"][0]["tenant"], "blue");
+            assert_eq!(card["capabilities"]["extendedAgentCard"], false);
+        } else {
+            assert!(
+                action.is_err(),
+                "do not advertise a JSON-RPC path this pipeline cannot serve"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn static_v1_discovery_uses_selected_upstream_root_for_interface_matching() {
+        let agents = backend_agents();
+        let pipeline = test_pipeline();
+        let request = http_request(http::Method::GET, "/.well-known/agent-card.json");
         let filter = test_filter(false);
         for (upstream_path, compatible, authority_override, rewrite_discovery) in [
             ("/", true, true, false),
@@ -865,84 +963,25 @@ disallowed_origin_mode: reject"#,
             ("/rpc", false, true, false),
             ("/", false, true, true),
         ] {
-            let mut protocol =
-                praxis_protocol::http::pingora::context::PingoraRequestCtx::default();
-            let mut response = praxis_filter::Response {
-                status: http::StatusCode::OK,
-                headers: http::HeaderMap::new(),
-            };
+            let mut protocol = PingoraRequestCtx::default();
+            let mut response = ok_response();
             let mut ctx = protocol.build_filter_context(&pipeline, &request, Some(&mut response));
-            let mut upstream = agents
-                .agent_endpoint("default", "backend", false)
-                .expect("endpoint")
-                .upstream;
-            if !authority_override {
-                upstream.authority = None;
-            }
-            ctx.upstream = Some(upstream);
+            select_backend(&mut ctx, &agents, authority_override);
             if rewrite_discovery {
                 ctx.rewritten_path = Some("/rpc/.well-known/agent-card.json".to_owned());
             }
-            ctx.current_filter_id = Some(0);
-            assert!(matches!(
-                filter
-                    .on_request(&mut ctx)
-                    .await
-                    .expect("discovery request"),
-                FilterAction::Continue
-            ));
-            assert!(matches!(
-                filter
-                    .on_response(&mut ctx)
-                    .await
-                    .expect("response headers"),
-                FilterAction::Continue
-            ));
+            assert_continues(filter.on_request(&mut ctx).await);
+            assert_continues(filter.on_response(&mut ctx).await);
             assert_eq!(
                 ctx.get_metadata("wanaku.a2a.upstream_url"),
-                if rewrite_discovery {
-                    None
-                } else {
-                    Some(if authority_override {
-                        "https://backend.example/"
-                    } else {
-                        "https://backend.example:443/"
-                    })
-                }
+                expected_upstream_url(authority_override, rewrite_discovery)
             );
             ctx.response_header = None;
             let first = format!(
                 r#"{{"supportedInterfaces":[{{"url":"https://backend.example{upstream_path}","protocolBinding":"JSONRPC","protocolVersion":"1.0","tenant":"blue"}}],"capabilities":{{"#
             );
-            let mut first = Some(Bytes::from(first));
-            assert!(matches!(
-                filter
-                    .on_response_body(&mut ctx, &mut first, false)
-                    .expect("first chunk"),
-                FilterAction::Continue
-            ));
-            assert!(first.is_none());
-            let mut last = Some(Bytes::from_static(br#""extendedAgentCard":true}}"#));
-            let action = filter.on_response_body(&mut ctx, &mut last, true);
-            if compatible {
-                assert!(matches!(
-                    action.expect("compatible card"),
-                    FilterAction::Continue
-                ));
-                let card: Value =
-                    serde_json::from_slice(last.as_ref().expect("card")).expect("JSON");
-                assert_eq!(
-                    card["supportedInterfaces"][0]["url"],
-                    "https://proxy.example/"
-                );
-                assert_eq!(card["supportedInterfaces"][0]["tenant"], "blue");
-                assert_eq!(card["capabilities"]["extendedAgentCard"], false);
-            } else {
-                assert!(
-                    action.is_err(),
-                    "do not advertise a JSON-RPC path this pipeline cannot serve"
-                );
-            }
+            assert!(feed_chunk(&filter, &mut ctx, first, false).is_none());
+            assert_v1_card_end(&filter, &mut ctx, compatible);
         }
     }
 
