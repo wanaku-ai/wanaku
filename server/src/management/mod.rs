@@ -132,10 +132,6 @@ impl ServeHttp for WanakuManagementService {
     }
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "route dispatch requires sequential matching"
-)]
 pub(crate) async fn dispatch(
     ctx: &HttpContext<'_>,
     registry: &RuntimeRegistry,
@@ -143,118 +139,22 @@ pub(crate) async fn dispatch(
     audit_sink: Option<&dyn CredentialAuditSink>,
     features: &[Box<dyn Feature>],
 ) -> Response<Vec<u8>> {
-    if let Some(response) = agents::dispatch(ctx, registry) {
+    if let Some(response) = dispatch_service(ctx, registry) {
         return response;
-    }
-    if ctx.path == "/healthz" || ctx.path == "/health" {
-        return json_ok(&serde_json::json!({"status": "ok"}));
-    }
-
-    if ctx.path == "/openapi.json" {
-        let openapi_body = crate::openapi::openapi_json();
-        return raw_json_response(openapi_body);
-    }
-
-    match resolve_management_route(ctx.method, ctx.path) {
-        ManagementRoute::Info => return handle_info(),
-        ManagementRoute::Statistics => return handle_statistics(registry),
-        ManagementRoute::NotFound => {}
     }
 
     tracing::debug!(method = %ctx.method, path = %ctx.path, "management API request");
 
-    match resolve_tool_route(ctx.method, ctx.path) {
-        ToolRoute::List => return handle_tool_list(registry),
-        ToolRoute::GetByName(name) => {
-            return handle_tool_get(registry, &namespace_param(ctx.query), &name);
-        }
-        ToolRoute::Delete(name) => {
-            return handle_tool_delete(registry, &namespace_param(ctx.query), &name);
-        }
-        ToolRoute::SetEnabled(name, enabled) => {
-            let namespace = namespace_param(ctx.query);
-            return handle_tool_set_enabled(registry, &namespace, &name, enabled);
-        }
-        ToolRoute::NotFound => {}
+    let response = dispatch_tool(ctx, registry)
+        .or_else(|| dispatch_resource(ctx, registry))
+        .or_else(|| dispatch_prompt(ctx, registry))
+        .or_else(|| dispatch_namespace(ctx, registry))
+        .or_else(|| dispatch_binding(ctx, registry));
+    if let Some(response) = response {
+        return response;
     }
-
-    match resolve_resource_route(ctx.method, ctx.path) {
-        ResourceRoute::List => return handle_resource_list(registry),
-        ResourceRoute::GetByName(name) => {
-            return handle_resource_get(registry, &namespace_param(ctx.query), &name);
-        }
-        ResourceRoute::Delete(name) => {
-            return handle_resource_delete(registry, &namespace_param(ctx.query), &name);
-        }
-        ResourceRoute::SetEnabled(name, enabled) => {
-            let namespace = namespace_param(ctx.query);
-            return handle_resource_set_enabled(registry, &namespace, &name, enabled);
-        }
-        ResourceRoute::NotFound => {}
-    }
-
-    match resolve_prompt_route(ctx.method, ctx.path) {
-        PromptRoute::List => return handle_prompt_list(registry),
-        PromptRoute::GetByName(name) => {
-            return handle_prompt_get(registry, &namespace_param(ctx.query), &name);
-        }
-        PromptRoute::Delete(name) => {
-            return handle_prompt_delete(registry, &namespace_param(ctx.query), &name);
-        }
-        PromptRoute::SetEnabled(name, enabled) => {
-            let namespace = namespace_param(ctx.query);
-            return handle_prompt_set_enabled(registry, &namespace, &name, enabled);
-        }
-        PromptRoute::NotFound => {}
-    }
-
-    match resolve_namespace_route(ctx.method, ctx.path) {
-        NamespaceRoute::List => return handle_namespace_list(registry),
-        NamespaceRoute::GetByName(name) => return handle_namespace_get(registry, &name),
-        NamespaceRoute::Create => {
-            return match ctx.body {
-                Some(b) => handle_namespace_create(registry, b),
-                None => json_err(StatusCode::BAD_REQUEST, "request body required"),
-            };
-        }
-        NamespaceRoute::Update(id) => {
-            return match ctx.body {
-                Some(b) => handle_namespace_update(registry, &id, b),
-                None => json_err(StatusCode::BAD_REQUEST, "request body required"),
-            };
-        }
-        NamespaceRoute::Delete(name) => return handle_namespace_delete(registry, &name),
-        NamespaceRoute::NotFound => {}
-    }
-
-    match resolve_binding_route(ctx.method, ctx.path) {
-        BindingRoute::List => return handle_binding_list(registry),
-        BindingRoute::GetById(id) => return handle_binding_get(registry, &id),
-        BindingRoute::Create => return handle_binding_write(registry, None, ctx.body),
-        BindingRoute::Update(id) => return handle_binding_write(registry, Some(&id), ctx.body),
-        BindingRoute::Delete(id) => return handle_binding_delete(registry, &id),
-        BindingRoute::NotFound => {}
-    }
-
-    match resolve_forward_route(ctx.method, ctx.path) {
-        ForwardRoute::List => return handle_forward_list(registry),
-        ForwardRoute::GetByName(name) => return handle_forward_get(registry, &name),
-        ForwardRoute::Create => {
-            return match ctx.body {
-                Some(b) => {
-                    let replace = replace_requested(ctx.query);
-                    handle_forward_create(registry, broker, audit_sink, b, replace).await
-                }
-                None => json_err(StatusCode::BAD_REQUEST, "request body required"),
-            };
-        }
-        ForwardRoute::Delete(name) => {
-            return handle_forward_delete(registry, broker, &name, ctx.query);
-        }
-        ForwardRoute::Refresh(name) => {
-            return handle_forward_refresh(registry, broker, audit_sink, &name).await;
-        }
-        ForwardRoute::NotFound => {}
+    if let Some(response) = dispatch_forward(ctx, registry, broker, audit_sink).await {
+        return response;
     }
 
     for feature in features {
@@ -267,6 +167,162 @@ pub(crate) async fn dispatch(
         StatusCode::NOT_FOUND,
         StatusCode::NOT_FOUND.canonical_reason().unwrap_or_default(),
     )
+}
+
+/// Agent, health, OpenAPI, info, and statistics routes.
+fn dispatch_service(
+    ctx: &HttpContext<'_>,
+    registry: &RuntimeRegistry,
+) -> Option<Response<Vec<u8>>> {
+    if let Some(response) = agents::dispatch(ctx, registry) {
+        return Some(response);
+    }
+    if ctx.path == "/healthz" || ctx.path == "/health" {
+        return Some(json_ok(&serde_json::json!({"status": "ok"})));
+    }
+
+    if ctx.path == "/openapi.json" {
+        let openapi_body = crate::openapi::openapi_json();
+        return Some(raw_json_response(openapi_body));
+    }
+
+    match resolve_management_route(ctx.method, ctx.path) {
+        ManagementRoute::Info => Some(handle_info()),
+        ManagementRoute::Statistics => Some(handle_statistics(registry)),
+        ManagementRoute::NotFound => None,
+    }
+}
+
+fn dispatch_tool(ctx: &HttpContext<'_>, registry: &RuntimeRegistry) -> Option<Response<Vec<u8>>> {
+    match resolve_tool_route(ctx.method, ctx.path) {
+        ToolRoute::List => Some(handle_tool_list(registry)),
+        ToolRoute::GetByName(name) => Some(handle_tool_get(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        ToolRoute::Delete(name) => Some(handle_tool_delete(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        ToolRoute::SetEnabled(name, enabled) => {
+            let namespace = namespace_param(ctx.query);
+            Some(handle_tool_set_enabled(
+                registry, &namespace, &name, enabled,
+            ))
+        }
+        ToolRoute::NotFound => None,
+    }
+}
+
+fn dispatch_resource(
+    ctx: &HttpContext<'_>,
+    registry: &RuntimeRegistry,
+) -> Option<Response<Vec<u8>>> {
+    match resolve_resource_route(ctx.method, ctx.path) {
+        ResourceRoute::List => Some(handle_resource_list(registry)),
+        ResourceRoute::GetByName(name) => Some(handle_resource_get(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        ResourceRoute::Delete(name) => Some(handle_resource_delete(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        ResourceRoute::SetEnabled(name, enabled) => {
+            let namespace = namespace_param(ctx.query);
+            Some(handle_resource_set_enabled(
+                registry, &namespace, &name, enabled,
+            ))
+        }
+        ResourceRoute::NotFound => None,
+    }
+}
+
+fn dispatch_prompt(ctx: &HttpContext<'_>, registry: &RuntimeRegistry) -> Option<Response<Vec<u8>>> {
+    match resolve_prompt_route(ctx.method, ctx.path) {
+        PromptRoute::List => Some(handle_prompt_list(registry)),
+        PromptRoute::GetByName(name) => Some(handle_prompt_get(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        PromptRoute::Delete(name) => Some(handle_prompt_delete(
+            registry,
+            &namespace_param(ctx.query),
+            &name,
+        )),
+        PromptRoute::SetEnabled(name, enabled) => {
+            let namespace = namespace_param(ctx.query);
+            Some(handle_prompt_set_enabled(
+                registry, &namespace, &name, enabled,
+            ))
+        }
+        PromptRoute::NotFound => None,
+    }
+}
+
+fn dispatch_namespace(
+    ctx: &HttpContext<'_>,
+    registry: &RuntimeRegistry,
+) -> Option<Response<Vec<u8>>> {
+    match resolve_namespace_route(ctx.method, ctx.path) {
+        NamespaceRoute::List => Some(handle_namespace_list(registry)),
+        NamespaceRoute::GetByName(name) => Some(handle_namespace_get(registry, &name)),
+        NamespaceRoute::Create => Some(match ctx.body {
+            Some(b) => handle_namespace_create(registry, b),
+            None => json_err(StatusCode::BAD_REQUEST, "request body required"),
+        }),
+        NamespaceRoute::Update(id) => Some(match ctx.body {
+            Some(b) => handle_namespace_update(registry, &id, b),
+            None => json_err(StatusCode::BAD_REQUEST, "request body required"),
+        }),
+        NamespaceRoute::Delete(name) => Some(handle_namespace_delete(registry, &name)),
+        NamespaceRoute::NotFound => None,
+    }
+}
+
+fn dispatch_binding(
+    ctx: &HttpContext<'_>,
+    registry: &RuntimeRegistry,
+) -> Option<Response<Vec<u8>>> {
+    match resolve_binding_route(ctx.method, ctx.path) {
+        BindingRoute::List => Some(handle_binding_list(registry)),
+        BindingRoute::GetById(id) => Some(handle_binding_get(registry, &id)),
+        BindingRoute::Create => Some(handle_binding_write(registry, None, ctx.body)),
+        BindingRoute::Update(id) => Some(handle_binding_write(registry, Some(&id), ctx.body)),
+        BindingRoute::Delete(id) => Some(handle_binding_delete(registry, &id)),
+        BindingRoute::NotFound => None,
+    }
+}
+
+async fn dispatch_forward(
+    ctx: &HttpContext<'_>,
+    registry: &RuntimeRegistry,
+    broker: &CredentialBroker,
+    audit_sink: Option<&dyn CredentialAuditSink>,
+) -> Option<Response<Vec<u8>>> {
+    match resolve_forward_route(ctx.method, ctx.path) {
+        ForwardRoute::List => Some(handle_forward_list(registry)),
+        ForwardRoute::GetByName(name) => Some(handle_forward_get(registry, &name)),
+        ForwardRoute::Create => Some(match ctx.body {
+            Some(b) => {
+                let replace = replace_requested(ctx.query);
+                handle_forward_create(registry, broker, audit_sink, b, replace).await
+            }
+            None => json_err(StatusCode::BAD_REQUEST, "request body required"),
+        }),
+        ForwardRoute::Delete(name) => {
+            Some(handle_forward_delete(registry, broker, &name, ctx.query))
+        }
+        ForwardRoute::Refresh(name) => {
+            Some(handle_forward_refresh(registry, broker, audit_sink, &name).await)
+        }
+        ForwardRoute::NotFound => None,
+    }
 }
 
 #[cfg(test)]

@@ -112,7 +112,6 @@ impl App {
     /// # Errors
     ///
     /// Returns the same configuration and assembly errors as [`Self::build`].
-    #[expect(clippy::too_many_lines, reason = "runtime assembly is sequential")]
     pub fn build_with_filters(
         settings: &AppSettings<'_>,
         resources: AppResources,
@@ -125,79 +124,142 @@ impl App {
             persistence,
             broker,
         } = resources;
-        let registry = build_registry(persistence.registry);
-        // Paired with InterceptFeature: adds x-request-id to tool schemas for conversation tracking
-        registry.enable_request_id_injection();
-
-        let metrics_store = MetricsStore::new();
-        let audit = build_audit(&metrics_store, settings.wanaku_config, persistence.audit);
-        let audit_store = audit.store();
-        let audit_sink = audit.credential_audit_sink();
-        let features = build_features(
-            audit,
-            &metrics_store,
-            settings,
-            &registry,
-            FeaturePersistence {
-                action_policy: persistence.action_policy,
-                evaluator: persistence.evaluator,
-                tool_handlers: persistence.tool_handlers,
-            },
-        )?;
-
-        load_config(
-            settings.wanaku_config,
-            &registry,
-            &broker,
-            Some(audit_sink.clone()),
-            &features,
-        )?;
-        for feature in &features {
-            feature.validate_startup()?;
-        }
-
-        let mut filter_registry = crate::build_full_registry();
-        for feature in &features {
-            feature.register_filters(&mut filter_registry);
-        }
-        register(&mut filter_registry);
-
-        let health_registry =
-            praxis_core::health::build_health_registry(&settings.pipeline.clusters);
-        let kv_stores = praxis_core::kv::KvStoreRegistry::new();
-        info!("building wanaku pipelines");
-        let pipelines = resolve_pipelines(
-            settings.pipeline,
-            &PipelineDeps::new(
-                &filter_registry,
-                &health_registry,
-                &kv_stores,
-                &registry,
-                &settings.governance,
-                &broker,
-                &features,
-            ),
-        )
-        .map_err(|error| error.to_string())?;
+        let core = build_core(settings, persistence, &broker)?;
+        let filter_registry = build_filter_registry(&core.features, register);
+        let (health_registry, kv_stores, pipelines) =
+            build_pipelines(settings, &filter_registry, &core, &broker)?;
 
         let management = WanakuManagementService::new(
-            registry.clone(),
+            core.registry.clone(),
             broker.clone(),
-            Some(audit_sink.clone()),
-            features,
+            Some(core.audit_sink.clone()),
+            core.features,
         );
 
         Ok(Self {
-            registry,
+            registry: core.registry,
             broker,
-            audit_sink,
-            audit_store,
+            audit_sink: core.audit_sink,
+            audit_store: core.audit_store,
             health_registry,
             kv_stores,
             pipelines,
             management,
         })
     }
+}
+
+/// The registry, the audit trail, and the configured features.
+struct CoreRuntime {
+    registry: RuntimeRegistry,
+    audit_store: InMemoryAuditStore,
+    audit_sink: Arc<dyn CredentialAuditSink>,
+    features: Vec<Box<dyn Feature>>,
+}
+
+fn build_core(
+    settings: &AppSettings<'_>,
+    persistence: AppPersistence,
+    broker: &Arc<CredentialBroker>,
+) -> Result<CoreRuntime, String> {
+    let registry = build_registry(persistence.registry);
+    // Paired with InterceptFeature: adds x-request-id to tool schemas for conversation tracking
+    registry.enable_request_id_injection();
+
+    let metrics_store = MetricsStore::new();
+    let audit = build_audit(&metrics_store, settings.wanaku_config, persistence.audit);
+    let audit_store = audit.store();
+    let audit_sink = audit.credential_audit_sink();
+    let features = build_features(
+        audit,
+        &metrics_store,
+        settings,
+        &registry,
+        FeaturePersistence {
+            action_policy: persistence.action_policy,
+            evaluator: persistence.evaluator,
+            tool_handlers: persistence.tool_handlers,
+        },
+    )?;
+
+    configure_features(
+        settings.wanaku_config,
+        &registry,
+        broker,
+        &audit_sink,
+        &features,
+    )?;
+    Ok(CoreRuntime {
+        registry,
+        audit_store,
+        audit_sink,
+        features,
+    })
+}
+
+/// Load the bootstrap configuration, then let each feature validate it.
+fn configure_features(
+    wanaku_config: Option<&serde_yaml::Value>,
+    registry: &RuntimeRegistry,
+    broker: &Arc<CredentialBroker>,
+    audit_sink: &Arc<dyn CredentialAuditSink>,
+    features: &[Box<dyn Feature>],
+) -> Result<(), String> {
+    load_config(
+        wanaku_config,
+        registry,
+        broker,
+        Some(audit_sink.clone()),
+        features,
+    )?;
+    for feature in features {
+        feature.validate_startup()?;
+    }
+    Ok(())
+}
+
+fn build_filter_registry(
+    features: &[Box<dyn Feature>],
+    register: impl FnOnce(&mut praxis_filter::FilterRegistry),
+) -> praxis_filter::FilterRegistry {
+    let mut filter_registry = crate::build_full_registry();
+    for feature in features {
+        feature.register_filters(&mut filter_registry);
+    }
+    register(&mut filter_registry);
+    filter_registry
+}
+
+fn build_pipelines(
+    settings: &AppSettings<'_>,
+    filter_registry: &praxis_filter::FilterRegistry,
+    core: &CoreRuntime,
+    broker: &Arc<CredentialBroker>,
+) -> Result<
+    (
+        praxis_core::health::HealthRegistry,
+        praxis_core::kv::KvStoreRegistry,
+        ListenerPipelines,
+    ),
+    String,
+> {
+    let health_registry = praxis_core::health::build_health_registry(&settings.pipeline.clusters);
+    let kv_stores = praxis_core::kv::KvStoreRegistry::new();
+    info!("building wanaku pipelines");
+    let pipelines = resolve_pipelines(
+        settings.pipeline,
+        &PipelineDeps::new(
+            filter_registry,
+            &health_registry,
+            &kv_stores,
+            &core.registry,
+            &settings.governance,
+            broker,
+            &core.features,
+        ),
+    )
+    .map_err(|error| error.to_string())?;
+    Ok((health_registry, kv_stores, pipelines))
 }
 
 fn build_registry(backend: Option<Arc<dyn PersistenceBackend>>) -> RuntimeRegistry {
@@ -237,21 +299,8 @@ fn build_features(
         &settings.governance,
         persistence.evaluator,
     );
-    let simulation = wanaku_feature_simulation::SimulationFeature::new(
-        wanaku_feature_simulation::SimulationDeps {
-            policy: action_policy.state(),
-            evaluators: evaluator.state(),
-            registry: registry.clone(),
-            governance: settings.governance.clone(),
-            audit: audit.audit_handle(),
-        },
-    );
-
-    let handlers = wanaku_feature_tool_handler::ToolHandlerFeature::new(registry.clone());
-    let handlers = match persistence.tool_handlers {
-        Some(path) => handlers.with_persistence(path)?,
-        None => handlers,
-    };
+    let simulation = build_simulation(&action_policy, &evaluator, registry, settings, &audit);
+    let handlers = build_tool_handlers(registry, persistence.tool_handlers)?;
 
     Ok(vec![
         Box::new(audit),
@@ -268,6 +317,34 @@ fn build_features(
             settings.plugins_dir.clone(),
         )),
     ])
+}
+
+/// The simulation feature shares the policy, evaluator, and audit state.
+fn build_simulation(
+    action_policy: &wanaku_feature_action_policy::ActionPolicyFeature,
+    evaluator: &wanaku_feature_evaluator::EvaluatorFeature,
+    registry: &RuntimeRegistry,
+    settings: &AppSettings<'_>,
+    audit: &wanaku_feature_audit::AuditFeature,
+) -> wanaku_feature_simulation::SimulationFeature {
+    wanaku_feature_simulation::SimulationFeature::new(wanaku_feature_simulation::SimulationDeps {
+        policy: action_policy.state(),
+        evaluators: evaluator.state(),
+        registry: registry.clone(),
+        governance: settings.governance.clone(),
+        audit: audit.audit_handle(),
+    })
+}
+
+fn build_tool_handlers(
+    registry: &RuntimeRegistry,
+    path: Option<PathBuf>,
+) -> Result<wanaku_feature_tool_handler::ToolHandlerFeature, String> {
+    let handlers = wanaku_feature_tool_handler::ToolHandlerFeature::new(registry.clone());
+    match path {
+        Some(path) => handlers.with_persistence(path),
+        None => Ok(handlers),
+    }
 }
 
 fn build_audit(
@@ -554,23 +631,7 @@ bindings:
         assert_eq!(binding.origin.as_str(), "https://api.example.com:443");
     }
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "checks configuration precedence across successive restarts"
-    )]
-    fn startup_config_overlays_persisted_binding_updates_and_restores_deleted_ids()
-    -> Result<(), Box<dyn std::error::Error>> {
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        use wanaku_infra::persistence::FilePersistence;
-        use wanaku_infra::registry::BindingWrite;
-
-        let dir = tempfile::tempdir()?;
-        let backend = Arc::new(FilePersistence::new(dir.path().join("registry.json")));
-        let config = serde_yaml::from_str(
-            r"
+    const B1_BINDING: &str = r"
 bindings:
   - id: b1
     forward_id: upstream
@@ -578,18 +639,58 @@ bindings:
     mechanism: { type: bearer }
     secret_refs: [env:CONFIG_TOKEN]
     allowed_purposes: [discovery]
-",
-        )?;
+";
+
+    /// First start: load `b1` from the configuration, then persist a runtime
+    /// update of its secret references. Returns the original and the update.
+    fn persist_runtime_update(
+        backend: &std::sync::Arc<wanaku_infra::persistence::FilePersistence>,
+        config: &serde_yaml::Value,
+    ) -> Result<(super::CredentialBinding, super::CredentialBinding), Box<dyn std::error::Error>>
+    {
+        use wanaku_infra::registry::BindingWrite;
+
         let registry = super::build_registry(Some(backend.clone()));
-        load_bindings(&config, &registry);
+        load_bindings(config, &registry);
         let original = registry
             .get_binding("b1")
             .ok_or("missing startup binding")?;
         let mut update = original.clone();
         update.secret_refs = vec!["env:RUNTIME_TOKEN".to_owned().try_into()?];
         let updated = registry.save_binding(update, BindingWrite::Update)?;
-        registry.flush_persistence(Duration::from_secs(5))?;
-        drop(registry);
+        registry.flush_persistence(std::time::Duration::from_secs(5))?;
+        Ok((original, updated))
+    }
+
+    /// Third start: the deleted id stays deleted until the configuration loads it again.
+    fn assert_deleted_id_is_restored(
+        backend: std::sync::Arc<wanaku_infra::persistence::FilePersistence>,
+        config: &serde_yaml::Value,
+        original: &super::CredentialBinding,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let registry = super::build_registry(Some(backend));
+        load_bindings(&serde_yaml::Value::Null, &registry);
+        assert!(registry.get_binding("b1").is_none());
+        load_bindings(config, &registry);
+        let recreated = registry
+            .get_binding("b1")
+            .ok_or("missing recreated binding")?;
+        assert_eq!(recreated.secret_refs, original.secret_refs);
+        Ok(())
+    }
+
+    #[test]
+    fn startup_config_overlays_persisted_binding_updates_and_restores_deleted_ids()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use wanaku_infra::persistence::FilePersistence;
+
+        let dir = tempfile::tempdir()?;
+        let backend = Arc::new(FilePersistence::new(dir.path().join("registry.json")));
+        let config = serde_yaml::from_str(B1_BINDING)?;
+        let (original, updated) = persist_runtime_update(&backend, &config)?;
 
         let registry = super::build_registry(Some(backend.clone()));
         load_bindings(&serde_yaml::Value::Null, &registry);
@@ -612,15 +713,7 @@ bindings:
         registry.flush_persistence(Duration::from_secs(5))?;
         drop(registry);
 
-        let registry = super::build_registry(Some(backend));
-        load_bindings(&serde_yaml::Value::Null, &registry);
-        assert!(registry.get_binding("b1").is_none());
-        load_bindings(&config, &registry);
-        let recreated = registry
-            .get_binding("b1")
-            .ok_or("missing recreated binding")?;
-        assert_eq!(recreated.secret_refs, original.secret_refs);
-        Ok(())
+        assert_deleted_id_is_restored(backend, &config, &original)
     }
 
     #[test]
