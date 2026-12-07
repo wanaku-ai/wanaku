@@ -345,11 +345,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "posture matrix checks allowance and action labels together"
-    )]
-    fn resolver_matches_fixture_table_for_every_posture() {
+    fn resolver_matches_expected_allowances_for_every_posture() {
         for posture in postures() {
             for case in cases() {
                 let proposed = (case.proposed)(&posture);
@@ -369,9 +365,24 @@ mod tests {
                     effective,
                     "{context}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn resolver_matches_expected_actions_for_every_posture() {
+        for posture in postures() {
+            for case in cases() {
+                let proposed = (case.proposed)(&posture);
+                let effective = if posture.mode == EnforcementMode::Enforce {
+                    proposed
+                } else {
+                    Allowance::Allow
+                };
+                let context = format!("{} {posture:?}", case.name);
+                let effective_action = case.outcome.effective_action(&posture);
                 assert_eq!(
-                    case.outcome.effective_action(&posture) == "block"
-                        || case.outcome.effective_action(&posture) == "reject_malformed",
+                    matches!(effective_action, "block" | "reject_malformed"),
                     effective == Allowance::Deny,
                     "{context}"
                 );
