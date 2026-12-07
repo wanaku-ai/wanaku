@@ -1,7 +1,6 @@
 use std::path::Path;
 use std::process::Command;
 
-#[expect(clippy::too_many_lines, reason = "build script entry point")]
 fn main() {
     let ui_dir = Path::new("../ui/admin");
     let dist_index = ui_dir.join("dist/index.html");
@@ -24,36 +23,25 @@ fn main() {
 
     let yarn = which_yarn();
 
-    let install = Command::new(&yarn)
-        .args(["install", "--frozen-lockfile"])
+    run_yarn(&yarn, ui_dir, "install", &["--frozen-lockfile"]);
+    run_yarn(&yarn, ui_dir, "build", &[]);
+}
+
+fn run_yarn(yarn: &str, ui_dir: &Path, subcommand: &str, args: &[&str]) {
+    let status = Command::new(yarn)
+        .arg(subcommand)
+        .args(args)
         .current_dir(ui_dir)
         .status();
 
-    match install {
+    match status {
         Ok(s) if s.success() => {}
         Ok(s) => {
-            eprintln!("yarn install failed with {s}");
+            eprintln!("yarn {subcommand} failed with {s}");
             std::process::exit(1);
         }
         Err(e) => {
-            eprintln!("failed to run yarn install: {e}");
-            std::process::exit(1);
-        }
-    }
-
-    let build = Command::new(&yarn)
-        .arg("build")
-        .current_dir(ui_dir)
-        .status();
-
-    match build {
-        Ok(s) if s.success() => {}
-        Ok(s) => {
-            eprintln!("yarn build failed with {s}");
-            std::process::exit(1);
-        }
-        Err(e) => {
-            eprintln!("failed to run yarn build: {e}");
+            eprintln!("failed to run yarn {subcommand}: {e}");
             std::process::exit(1);
         }
     }
