@@ -1,5 +1,5 @@
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 use crate::manifest::PluginManifest;
 
@@ -62,23 +62,42 @@ pub fn extract_plugin_archive(
     let mut zip = zip::ZipArchive::new(reader)
         .map_err(|e| InstallError::InvalidArchive(e.to_string()))?;
 
-    // Find the prefix containing plugin.json (either root or a single root subdirectory like `wanaku-barn-plugin-0.3.0/`)
-    let mut manifest_prefix: Option<std::path::PathBuf> = None;
+    let manifest_prefix = find_manifest_prefix(&mut zip)?;
+
+    let target_dir = plugins_path.join(plugin_id);
+    std::fs::create_dir_all(&target_dir)?;
+
+    for i in 0..zip.len() {
+        let mut file = zip
+            .by_index(i)
+            .map_err(|e| InstallError::InvalidArchive(e.to_string()))?;
+        let enclosed_path = safe_entry_path(&file)?;
+
+        // Strip the root prefix so files are extracted directly into target_dir
+        let Ok(relative_path) = enclosed_path.strip_prefix(&manifest_prefix) else {
+            continue;
+        };
+
+        if relative_path.as_os_str().is_empty() {
+            continue;
+        }
+
+        extract_entry(&mut file, &target_dir.join(relative_path))?;
+    }
+
+    read_installed_manifest(&target_dir, plugin_id)
+}
+
+/// Find the prefix containing plugin.json (either root or a single root subdirectory like `wanaku-barn-plugin-0.3.0/`)
+fn find_manifest_prefix<R: Read + std::io::Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> Result<PathBuf, InstallError> {
+    let mut manifest_prefix: Option<PathBuf> = None;
     for i in 0..zip.len() {
         let file = zip
             .by_index(i)
             .map_err(|e| InstallError::InvalidArchive(e.to_string()))?;
-        let file_name = file
-            .name()
-            .map_err(|e| InstallError::InvalidArchive(e.to_string()))?
-            .into_owned();
-        let Some(enclosed_path) = file.enclosed_name() else {
-            return Err(InstallError::InsecurePath(file_name));
-        };
-        let enclosed_path = enclosed_path.to_path_buf();
-        if has_parent_components(&enclosed_path) {
-            return Err(InstallError::InsecurePath(file_name));
-        }
+        let enclosed_path = safe_entry_path(&file)?;
 
         if enclosed_path.file_name().and_then(|n| n.to_str()) == Some("plugin.json") {
             let parent = enclosed_path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
@@ -92,60 +111,53 @@ pub fn extract_plugin_archive(
         }
     }
 
-    let manifest_prefix = manifest_prefix.ok_or_else(|| {
+    manifest_prefix.ok_or_else(|| {
         InstallError::ManifestError("missing plugin.json in archive".to_owned())
-    })?;
+    })
+}
 
-    let target_dir = plugins_path.join(plugin_id);
-    std::fs::create_dir_all(&target_dir)?;
-
-    for i in 0..zip.len() {
-        let mut file = zip
-            .by_index(i)
-            .map_err(|e| InstallError::InvalidArchive(e.to_string()))?;
-
-        let file_name = file
-            .name()
-            .map_err(|e| InstallError::InvalidArchive(e.to_string()))?
-            .into_owned();
-        let Some(enclosed_path) = file.enclosed_name() else {
-            return Err(InstallError::InsecurePath(file_name));
-        };
-        let enclosed_path = enclosed_path.to_path_buf();
-
-        if has_parent_components(&enclosed_path) {
-            return Err(InstallError::InsecurePath(file_name));
-        }
-
-        // Strip the root prefix so files are extracted directly into target_dir
-        let Ok(relative_path) = enclosed_path.strip_prefix(&manifest_prefix) else {
-            continue;
-        };
-
-        if relative_path.as_os_str().is_empty() {
-            continue;
-        }
-
-        let outpath = target_dir.join(relative_path);
-
-        if file.is_dir() {
-            std::fs::create_dir_all(&outpath)?;
-        } else {
-            if let Some(p) = outpath.parent() {
-                if !p.exists() {
-                    std::fs::create_dir_all(p)?;
-                }
-            }
-            let mut outfile = std::fs::File::create(&outpath)?;
-            let mut buf = Vec::new();
-            file.read_to_end(&mut buf)?;
-            use std::io::Write;
-            outfile.write_all(&buf)?;
-            outfile.sync_all()?;
-        }
+/// The enclosed path of an archive entry; paths that can leave the target directory are rejected.
+fn safe_entry_path<R: Read + ?Sized>(
+    file: &zip::read::ZipFile<'_, R>,
+) -> Result<PathBuf, InstallError> {
+    let file_name = file
+        .name()
+        .map_err(|e| InstallError::InvalidArchive(e.to_string()))?
+        .into_owned();
+    let Some(enclosed_path) = file.enclosed_name() else {
+        return Err(InstallError::InsecurePath(file_name));
+    };
+    let enclosed_path = enclosed_path.to_path_buf();
+    if has_parent_components(&enclosed_path) {
+        return Err(InstallError::InsecurePath(file_name));
     }
+    Ok(enclosed_path)
+}
 
-    // Verify and parse plugin.json
+fn extract_entry<R: Read + ?Sized>(
+    file: &mut zip::read::ZipFile<'_, R>,
+    outpath: &Path,
+) -> Result<(), InstallError> {
+    if file.is_dir() {
+        std::fs::create_dir_all(outpath)?;
+    } else {
+        if let Some(p) = outpath.parent() {
+            if !p.exists() {
+                std::fs::create_dir_all(p)?;
+            }
+        }
+        let mut outfile = std::fs::File::create(outpath)?;
+        let mut buf = Vec::new();
+        file.read_to_end(&mut buf)?;
+        use std::io::Write;
+        outfile.write_all(&buf)?;
+        outfile.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Verify and parse plugin.json
+fn read_installed_manifest(target_dir: &Path, plugin_id: &str) -> Result<PluginManifest, InstallError> {
     let manifest_path = target_dir.join("plugin.json");
     let manifest_content = std::fs::read_to_string(&manifest_path).map_err(|e| {
         InstallError::ManifestError(format!("missing plugin.json in extracted directory: {e}"))

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use http::{Response, StatusCode};
@@ -51,16 +51,19 @@ pub(crate) async fn handle_install_plugin(
         }
         Err(e) => {
             warn!(plugin = %req.id, error = %e, "plugin installation failed");
-            let status = match e {
-                InstallError::PluginsPathNotConfigured | InstallError::InsecurePath(_) | InstallError::InvalidManifest | InstallError::IdMismatch(_, _) => {
-                    StatusCode::BAD_REQUEST
-                }
-                InstallError::DownloadFailed(_) => StatusCode::BAD_GATEWAY,
-                InstallError::InvalidArchive(_) | InstallError::ManifestError(_) | InstallError::Io(_) => {
-                    StatusCode::UNPROCESSABLE_ENTITY
-                }
-            };
-            json_err(status, &e.to_string())
+            json_err(install_error_status(&e), &e.to_string())
+        }
+    }
+}
+
+const fn install_error_status(error: &InstallError) -> StatusCode {
+    match error {
+        InstallError::PluginsPathNotConfigured | InstallError::InsecurePath(_) | InstallError::InvalidManifest | InstallError::IdMismatch(_, _) => {
+            StatusCode::BAD_REQUEST
+        }
+        InstallError::DownloadFailed(_) => StatusCode::BAD_GATEWAY,
+        InstallError::InvalidArchive(_) | InstallError::ManifestError(_) | InstallError::Io(_) => {
+            StatusCode::UNPROCESSABLE_ENTITY
         }
     }
 }
@@ -115,23 +118,7 @@ pub(crate) fn handle_serve_file(
     file_path: &str,
 ) -> Response<Vec<u8>> {
     let plugin_root = plugins_path.join(plugin_id);
-
-    // Locate effective root (either plugin_root itself or nested directory if plugin.json is nested)
-    let effective_root = if plugin_root.join("plugin.json").exists() {
-        plugin_root.clone()
-    } else if let Ok(sub_entries) = std::fs::read_dir(&plugin_root) {
-        let mut found = plugin_root.clone();
-        for sub_entry in sub_entries.flatten() {
-            let sub_path = sub_entry.path();
-            if sub_path.is_dir() && sub_path.join("plugin.json").exists() {
-                found = sub_path;
-                break;
-            }
-        }
-        found
-    } else {
-        plugin_root.clone()
-    };
+    let effective_root = effective_plugin_root(&plugin_root);
 
     let target = if file_path.is_empty() {
         effective_root.join("index.html")
@@ -165,13 +152,28 @@ pub(crate) fn handle_serve_file(
         .expect("valid static response")
 }
 
+/// Locate effective root (either plugin_root itself or nested directory if plugin.json is nested)
+fn effective_plugin_root(plugin_root: &Path) -> PathBuf {
+    if plugin_root.join("plugin.json").exists() {
+        plugin_root.to_path_buf()
+    } else if let Ok(sub_entries) = std::fs::read_dir(plugin_root) {
+        let mut found = plugin_root.to_path_buf();
+        for sub_entry in sub_entries.flatten() {
+            let sub_path = sub_entry.path();
+            if sub_path.is_dir() && sub_path.join("plugin.json").exists() {
+                found = sub_path;
+                break;
+            }
+        }
+        found
+    } else {
+        plugin_root.to_path_buf()
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "proxy handler requires full HTTP context"
-)]
-#[expect(
-    clippy::too_many_lines,
-    reason = "HTTP proxy with request/response handling"
 )]
 pub(crate) async fn handle_proxy_service(
     client: &reqwest::Client,
@@ -196,11 +198,7 @@ pub(crate) async fn handle_proxy_service(
 
     let mut request = client.request(req_method, &url);
 
-    let accept = headers
-        .get(http::header::ACCEPT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("application/json");
-    request = request.header(http::header::ACCEPT, accept);
+    request = request.header(http::header::ACCEPT, accept_header(headers));
 
     if let Some(b) = body {
         request = request
@@ -208,14 +206,23 @@ pub(crate) async fn handle_proxy_service(
             .body(b.to_owned());
     }
 
-    let response = match request.send().await {
-        Ok(r) => r,
+    match request.send().await {
+        Ok(response) => read_proxy_response(response).await,
         Err(e) => {
             warn!(url = %url, error = %e, "plugin proxy request failed");
-            return json_err(StatusCode::BAD_GATEWAY, "upstream request failed");
+            json_err(StatusCode::BAD_GATEWAY, "upstream request failed")
         }
-    };
+    }
+}
 
+fn accept_header(headers: &http::HeaderMap) -> &str {
+    headers
+        .get(http::header::ACCEPT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+}
+
+async fn read_proxy_response(response: reqwest::Response) -> Response<Vec<u8>> {
     let status = response.status().as_u16();
     let content_type = response
         .headers()

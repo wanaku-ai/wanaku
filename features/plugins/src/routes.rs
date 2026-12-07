@@ -13,60 +13,68 @@ pub(crate) fn is_valid_segment(s: &str) -> bool {
     !s.is_empty() && s != "." && s != ".." && !s.contains('/') && !s.contains('\\')
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "route resolution with multiple path prefix checks"
-)]
 pub(crate) fn resolve_plugin_route(method: &str, path: &str) -> PluginRoute {
     if let Some(suffix) = path.strip_prefix("/api/v1/plugins") {
-        return match (method, suffix) {
-            ("GET", "/catalog" | "/catalog/") => PluginRoute::Catalog,
-            ("GET", "" | "/") => PluginRoute::ListPlugins,
-            ("POST", "/install" | "/install/") => PluginRoute::InstallPlugin,
-            ("PUT", rest) => {
-                let rest = rest.strip_prefix('/').unwrap_or(rest);
-                if let Some(plugin_id) = rest.strip_suffix("/config").or_else(|| rest.strip_suffix("/config/")) {
-                    if is_valid_segment(plugin_id) {
-                        return PluginRoute::ConfigurePlugin(plugin_id.to_owned());
-                    }
-                }
-                PluginRoute::NotFound
-            }
-            _ => PluginRoute::NotFound,
-        };
+        return management_route(method, suffix);
     }
 
     if method == "GET"
         && let Some(rest) = path.strip_prefix("/plugins/")
     {
-        let (id, file_path) = match rest.split_once('/') {
-            Some((id, p)) => (id, p),
-            None => (rest, ""),
-        };
-        if !is_valid_segment(id) {
-            return PluginRoute::NotFound;
-        }
-        return PluginRoute::ServeFile(id.to_owned(), file_path.to_owned());
+        return serve_file_route(rest);
     }
 
     if let Some(rest) = path.strip_prefix("/api/plugins/") {
-        let Some((id, remainder)) = rest.split_once('/') else {
-            return PluginRoute::NotFound;
-        };
-        if !is_valid_segment(id) {
-            return PluginRoute::NotFound;
-        }
-        let (service, proxy_path) = match remainder.split_once('/') {
-            Some((svc, p)) => (svc, format!("/{p}")),
-            None => (remainder, String::new()),
-        };
-        if !is_valid_segment(service) {
-            return PluginRoute::NotFound;
-        }
-        return PluginRoute::ProxyService(id.to_owned(), service.to_owned(), proxy_path);
+        return proxy_route(rest);
     }
 
     PluginRoute::NotFound
+}
+
+fn management_route(method: &str, suffix: &str) -> PluginRoute {
+    match (method, suffix) {
+        ("GET", "/catalog" | "/catalog/") => PluginRoute::Catalog,
+        ("GET", "" | "/") => PluginRoute::ListPlugins,
+        ("POST", "/install" | "/install/") => PluginRoute::InstallPlugin,
+        ("PUT", rest) => {
+            let rest = rest.strip_prefix('/').unwrap_or(rest);
+            if let Some(plugin_id) = rest.strip_suffix("/config").or_else(|| rest.strip_suffix("/config/")) {
+                if is_valid_segment(plugin_id) {
+                    return PluginRoute::ConfigurePlugin(plugin_id.to_owned());
+                }
+            }
+            PluginRoute::NotFound
+        }
+        _ => PluginRoute::NotFound,
+    }
+}
+
+fn serve_file_route(rest: &str) -> PluginRoute {
+    let (id, file_path) = match rest.split_once('/') {
+        Some((id, p)) => (id, p),
+        None => (rest, ""),
+    };
+    if !is_valid_segment(id) {
+        return PluginRoute::NotFound;
+    }
+    PluginRoute::ServeFile(id.to_owned(), file_path.to_owned())
+}
+
+fn proxy_route(rest: &str) -> PluginRoute {
+    let Some((id, remainder)) = rest.split_once('/') else {
+        return PluginRoute::NotFound;
+    };
+    if !is_valid_segment(id) {
+        return PluginRoute::NotFound;
+    }
+    let (service, proxy_path) = match remainder.split_once('/') {
+        Some((svc, p)) => (svc, format!("/{p}")),
+        None => (remainder, String::new()),
+    };
+    if !is_valid_segment(service) {
+        return PluginRoute::NotFound;
+    }
+    PluginRoute::ProxyService(id.to_owned(), service.to_owned(), proxy_path)
 }
 
 
