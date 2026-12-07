@@ -113,6 +113,8 @@ pub struct Timeline {
     pub requests_with_remote_parent: usize,
     pub requests_with_retained_parent: usize,
     pub correlation_incomplete: bool,
+    /// Trace IDs whose earlier spans may have been evicted, before pagination.
+    pub possibly_partial_trace_ids: Vec<String>,
     pub category_totals: BTreeMap<SpanCategory, CategoryTime>,
     pub retention: Retention,
 }

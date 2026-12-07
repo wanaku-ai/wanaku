@@ -30,6 +30,8 @@ export type WanakuResponseTimelineData = {
   incomplete_requests: number;
   /** @minimum 0 */
   observed_us: number;
+  /** Trace IDs whose earlier spans may have been evicted, before pagination. */
+  possibly_partial_trace_ids: string[];
   /** @minimum 0 */
   requests: number;
   /** @minimum 0 */

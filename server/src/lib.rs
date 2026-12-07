@@ -275,6 +275,10 @@ fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
     );
     praxis_filter::register_filters!(
         @register registry,
+        http "wanaku_mcp_unsupported" => wanaku_filters::trace::UnsupportedMcpFilter::from_config
+    );
+    praxis_filter::register_filters!(
+        @register registry,
         http "mcp" => praxis_ai_filters::McpFilter::from_config
     );
     praxis_filter::register_filters!(

@@ -1002,6 +1002,7 @@ mod tests {
             "observed_us",
             "unobserved_us",
             "correlation_incomplete",
+            "possibly_partial_trace_ids",
             "retention",
         ] {
             assert!(schemas["Timeline"]["properties"].get(property).is_some());

@@ -1,6 +1,7 @@
 //! Bounded in-memory trace retention and request-scoped recording.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,9 +28,43 @@ pub struct TraceStore {
 struct StoreState {
     traces: VecDeque<Vec<SpanRecord>>,
     retired: VecDeque<String>,
+    retirement_history: RetirementHistory,
     span_count: usize,
     retention: Retention,
     generation: u64,
+}
+
+/// Preserve evidence of retired IDs after the exact queue rolls over.
+#[derive(Default)]
+struct RetirementHistory {
+    hash: RandomState,
+    words: Vec<u64>,
+}
+
+impl RetirementHistory {
+    fn positions(&self, id: &str) -> [usize; 3] {
+        let hash = self.hash.hash_one(id);
+        let bits = self.words.len() * u64::BITS as usize;
+        [0, 21, 42]
+            .map(|shift| usize::try_from((hash >> shift) & 0x1f_ffff).unwrap_or_default() % bits)
+    }
+
+    fn remember(&mut self, id: &str) {
+        if self.words.is_empty() {
+            self.words.resize(32_768, 0);
+        }
+        for bit in self.positions(id) {
+            self.words[bit / 64] |= 1 << (bit % 64);
+        }
+    }
+
+    fn may_contain(&self, id: &str) -> bool {
+        !self.words.is_empty()
+            && self
+                .positions(id)
+                .into_iter()
+                .all(|bit| self.words[bit / 64] & (1 << (bit % 64)) != 0)
+    }
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -134,7 +169,7 @@ impl TraceStore {
     }
 
     pub fn timeline(&self, query: TimelineQuery<'_>, page: TracePage) -> Option<Timeline> {
-        let (spans, retention) = {
+        let (spans, retention, possibly_partial_trace_ids) = {
             let state = lock(&self.state);
             let spans: Vec<_> = state
                 .traces
@@ -152,9 +187,21 @@ impl TraceStore {
                 })
                 .cloned()
                 .collect();
-            (spans, state.retention)
+            let possibly_partial_trace_ids = spans
+                .iter()
+                .map(|span| span.trace_id.as_str())
+                .filter(|id| state.retirement_history.may_contain(id))
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
+            (spans, state.retention, possibly_partial_trace_ids)
         };
-        (!spans.is_empty()).then(|| summarize(spans, page, retention))
+        (!spans.is_empty()).then(|| {
+            let mut timeline = summarize(spans, page, retention);
+            timeline.possibly_partial_trace_ids = possibly_partial_trace_ids;
+            timeline
+        })
     }
 }
 
@@ -172,8 +219,10 @@ impl StoreState {
         if capacity == 0 || self.retired.contains(&id) {
             return;
         }
-        if self.retired.len() == capacity {
-            self.retired.pop_front();
+        if self.retired.len() == capacity
+            && let Some(forgotten) = self.retired.pop_front()
+        {
+            self.retirement_history.remember(&forgotten);
         }
         self.retired.push_back(id);
     }
@@ -423,40 +472,59 @@ impl<'a> Incoming<'a> {
         }
     }
 
+    fn apply(&self, root: &mut SpanRecord) {
+        if let Some(parent) = self.parent {
+            root.trace_id = parent.trace_id.to_owned();
+        }
+        root.conversation_id = self.conversation.unwrap_or(&root.trace_id).to_owned();
+        root.parent_span_id = self.parent.map(|parent| parent.span_id.to_owned());
+        root.links = self
+            .link
+            .map(|remote| SpanLink {
+                trace_id: remote.trace_id.to_owned(),
+                span_id: remote.span_id.to_owned(),
+            })
+            .into_iter()
+            .collect();
+        root.attributes.remote_parent_supplied = self.remote;
+    }
+
+    fn propagation_for(self, root: &SpanRecord) -> Map<String, Value> {
+        let flags = self.parent.map_or(0, |parent| parent.flags);
+        let mut propagation = self.propagation;
+        propagation.insert(
+            "traceparent".into(),
+            Value::String(format!("00-{}-{}-{flags:02x}", root.trace_id, root.span_id)),
+        );
+        propagation
+    }
+
     fn record(&self, category: SpanCategory, start: Instant) -> SpanRecord {
-        let trace_id = self
-            .parent
-            .map_or_else(new_trace_id, |parent| parent.trace_id.to_owned());
-        SpanRecord {
-            conversation_id: self.conversation.unwrap_or(&trace_id).to_owned(),
-            trace_id,
+        let mut root = SpanRecord {
+            conversation_id: String::new(),
+            trace_id: self
+                .parent
+                .map_or_else(new_trace_id, |parent| parent.trace_id.to_owned()),
             request_id: new_span_id(),
             span_id: new_span_id(),
-            parent_span_id: self.parent.map(|parent| parent.span_id.to_owned()),
-            links: self
-                .link
-                .map(|remote| SpanLink {
-                    trace_id: remote.trace_id.to_owned(),
-                    span_id: remote.span_id.to_owned(),
-                })
-                .into_iter()
-                .collect(),
+            parent_span_id: None,
+            links: Vec::new(),
             name: category.name().to_owned(),
             category,
             start_unix_us: wall_us().saturating_sub(micros(start.elapsed())),
             inclusive_us: 0,
             exclusive_us: 0,
             status: SpanStatus::Incomplete,
-            attributes: SpanAttributes {
-                remote_parent_supplied: self.remote,
-                ..SpanAttributes::default()
-            },
-        }
+            attributes: SpanAttributes::default(),
+        };
+        self.apply(&mut root);
+        root
     }
 }
 
 pub struct RequestTrace {
     store: TraceStore,
+    local: bool,
     generation: u64,
     spans: Arc<Mutex<RequestSpans>>,
     propagation: Map<String, Value>,
@@ -472,7 +540,13 @@ impl RequestTrace {
         let Some(store) = ctx.extensions.get::<TraceStore>().cloned() else {
             return;
         };
-        if ctx.extensions.get::<Self>().is_some() {
+        if let Some(trace) = ctx.extensions.get_mut::<Self>() {
+            if !trace.local && (mcp.is_some() || fallback.is_some()) {
+                let incoming = Incoming::resolve(&ctx.request.headers, mcp, fallback, None);
+                let mut state = lock(&trace.spans);
+                incoming.apply(&mut state.root);
+                trace.propagation = incoming.propagation_for(&state.root);
+            }
             return;
         }
         let local = ctx.extensions.remove::<LocalParent>();
@@ -483,12 +557,7 @@ impl RequestTrace {
         );
         let start = ctx.request_start;
         let root = incoming.record(category, start);
-        let flags = incoming.parent.map_or(0, |parent| parent.flags);
-        let mut propagation = incoming.propagation;
-        propagation.insert(
-            "traceparent".into(),
-            Value::String(format!("00-{}-{}-{flags:02x}", root.trace_id, root.span_id,)),
-        );
+        let propagation = incoming.propagation_for(&root);
         let spans = Arc::new(Mutex::new(RequestSpans {
             root,
             start,
@@ -505,6 +574,7 @@ impl RequestTrace {
         }
         ctx.extensions.insert(Self {
             store,
+            local: local.is_some(),
             generation,
             spans,
             propagation,
@@ -541,6 +611,13 @@ impl RequestTrace {
 
     fn propagation(&self) -> Map<String, Value> {
         self.propagation.clone()
+    }
+
+    /// Record a transport-level failure delivered outside the response filters.
+    pub fn deferred_status(&self, status: u16) {
+        if (400..=599).contains(&status) {
+            self.status(http_status(status), Some(status));
+        }
     }
 
     pub fn response_status(&self, status: u16) {
@@ -604,7 +681,7 @@ fn action_status(action: &Result<FilterAction, FilterError>) -> Option<SpanStatu
                         Some("denied") => SpanStatus::Rejected,
                         _ if matches!(
                             value.pointer("/error/code").and_then(Value::as_i64),
-                            Some(-32001 | -32003 | -32004)
+                            Some(-32001 | -32002 | -32003 | -32004)
                         ) =>
                         {
                             SpanStatus::Rejected
@@ -872,6 +949,42 @@ mod tests {
     }
 
     #[test]
+    fn resurrected_trace_is_flagged_after_exact_retirement_rollover() {
+        let store = TraceStore::new(1);
+        let mut span = record("a", None, SpanCategory::McpRequest, 0, 10);
+        for id in ["trace", "newer", "newest", "trace"] {
+            span.trace_id = id.to_owned();
+            store.retain(0, vec![span.clone()], 0);
+        }
+        for query in [
+            TimelineQuery::Trace("trace"),
+            TimelineQuery::Conversation("conversation"),
+        ] {
+            let timeline = store
+                .timeline(
+                    query,
+                    TracePage {
+                        offset: 1,
+                        limit: 1,
+                    },
+                )
+                .unwrap();
+            assert!(timeline.spans.is_empty());
+            assert_eq!(timeline.possibly_partial_trace_ids, ["trace"]);
+        }
+
+        store.clear();
+        store.retain(1, vec![span], 0);
+        assert!(
+            store
+                .timeline(TimelineQuery::Trace("trace"), PAGE)
+                .unwrap()
+                .possibly_partial_trace_ids
+                .is_empty()
+        );
+    }
+
+    #[test]
     fn trace_retention_is_atomic_and_clear_discards_in_flight_requests() {
         let store = TraceStore::new(3);
         let parent = record("a", None, SpanCategory::McpRequest, 10, 10);
@@ -914,6 +1027,14 @@ mod tests {
         assert_eq!(page.total, 0);
         assert_eq!(page.retention.evicted_traces, 1);
         assert_eq!(page.retention.dropped_spans, 4);
+    }
+
+    #[test]
+    fn evaluator_reject_malformed_is_a_rejection() {
+        let response = praxis_filter::Rejection::status(200)
+            .with_body(r#"{"jsonrpc":"2.0","error":{"code":-32002,"message":"malformed"},"id":1}"#);
+        let action = Ok(praxis_filter::FilterAction::Reject(response));
+        assert_eq!(super::action_status(&action), Some(SpanStatus::Rejected));
     }
 
     #[test]

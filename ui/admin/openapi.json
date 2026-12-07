@@ -6786,6 +6786,7 @@
           "requests_with_remote_parent",
           "requests_with_retained_parent",
           "correlation_incomplete",
+          "possibly_partial_trace_ids",
           "category_totals",
           "retention"
         ],
@@ -6822,6 +6823,13 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          },
+          "possibly_partial_trace_ids": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Trace IDs whose earlier spans may have been evicted, before pagination."
           },
           "requests": {
             "type": "integer",
@@ -7943,6 +7951,7 @@
               "requests_with_remote_parent",
               "requests_with_retained_parent",
               "correlation_incomplete",
+              "possibly_partial_trace_ids",
               "category_totals",
               "retention"
             ],
@@ -7979,6 +7988,13 @@
                 "type": "integer",
                 "format": "int64",
                 "minimum": 0
+              },
+              "possibly_partial_trace_ids": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Trace IDs whose earlier spans may have been evicted, before pagination."
               },
               "requests": {
                 "type": "integer",

@@ -34,6 +34,11 @@ filter_chains:
         allow_methods: ["GET", "POST", "OPTIONS"]
         allow_headers: ["Content-Type", "Accept", "Mcp-Session-Id", "Mcp-Protocol-Version", "Authorization", "Traceparent", "Tracestate", "Baggage", "X-Conversation-Id"]
       - filter: wanaku_conversation_trace
+      # Praxis uses access_log to deliver status for early transport failures.
+      - filter: access_log
+        fields: [status]
+        conditions:
+          status_classes: [4xx, 5xx]
       - filter: mcp
         on_invalid: continue
       - filter: wanaku_mcp_id
@@ -49,12 +54,7 @@ filter_chains:
       - filter: wanaku_resource_read
       - filter: wanaku_prompt_list
       - filter: wanaku_prompt_get
-      - filter: static_response
-        status: 200
-        headers:
-          - name: content-type
-            value: application/json
-        body: '{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not supported"},"id":null}'
+      - filter: wanaku_mcp_unsupported
   - name: inference_proxy
     filters:
       - filter: cors
@@ -64,6 +64,10 @@ filter_chains:
       - filter: wanaku_intercept
       - filter: wanaku_conversation_trace
         inference: true
+      - filter: access_log
+        fields: [status]
+        conditions:
+          status_classes: [4xx, 5xx]
       - filter: headers
         request_set:
           - name: Host

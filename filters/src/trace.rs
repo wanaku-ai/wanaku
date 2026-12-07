@@ -28,6 +28,28 @@ impl HttpFilter for ConversationTraceFilter {
         "wanaku_conversation_trace"
     }
 
+    fn runs_request_head(&self) -> bool {
+        true
+    }
+
+    async fn on_request_head(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        if ctx.request.method != http::Method::OPTIONS {
+            RequestTrace::start(ctx, self.category, None, None);
+        }
+        Ok(FilterAction::Continue)
+    }
+
+    fn emit_deferred_record(&self, ctx: &HttpFilterContext<'_>, status: u16) -> bool {
+        if let Some(trace) = ctx.extensions.get::<RequestTrace>() {
+            trace.deferred_status(status);
+        }
+        // Allow the configured access logger to emit its own record.
+        false
+    }
+
     fn request_body_access(&self) -> BodyAccess {
         BodyAccess::ReadOnly
     }
@@ -125,5 +147,34 @@ impl HttpFilter for ConversationTraceFilter {
             trace.complete_response();
         }
         Ok(FilterAction::Continue)
+    }
+}
+
+pub struct UnsupportedMcpFilter;
+
+impl UnsupportedMcpFilter {
+    pub fn from_config(_config: &serde_yaml::Value) -> Result<Box<dyn HttpFilter>, FilterError> {
+        Ok(Box::new(Self))
+    }
+}
+
+#[async_trait::async_trait]
+impl HttpFilter for UnsupportedMcpFilter {
+    fn name(&self) -> &'static str {
+        "wanaku_mcp_unsupported"
+    }
+
+    async fn on_request(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+    ) -> Result<FilterAction, FilterError> {
+        let response = praxis_filter::Rejection::status(200)
+            .with_header("content-type", "application/json")
+            .with_body(Bytes::from_static(
+                br#"{"jsonrpc":"2.0","error":{"code":-32601,"message":"method not supported"},"id":null}"#,
+            ));
+        let result = Ok(FilterAction::Reject(response));
+        RequestTrace::terminal(ctx, &result);
+        result
     }
 }

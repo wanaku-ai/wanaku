@@ -15,7 +15,7 @@ fn parse_body_preserves_json_and_uses_lossy_text_for_invalid_json() {
 #[test]
 fn inject_system_prompt_prepends_tracking_instruction() -> Result<(), serde_json::Error> {
     let body = br#"{"messages":[{"role":"user","content":"hello"}]}"#;
-    let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated");
+    let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated", None);
 
     assert_eq!(conversation_id, "wk-generated");
     let parsed: serde_json::Value =
@@ -41,16 +41,40 @@ fn inject_system_prompt_prepends_tracking_instruction() -> Result<(), serde_json
 #[test]
 fn existing_tracking_id_prevents_duplicate_instruction() {
     let body = br#"{"messages":[{"role":"system","content":"Use wk-existing for calls."},{"role":"user","content":"hello"}]}"#;
-    let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated");
+    let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated", None);
 
     assert!(enriched.is_none());
     assert_eq!(conversation_id, "wk-existing");
 }
 
 #[test]
+fn explicit_session_replaces_a_replayed_instruction_and_can_be_recovered()
+-> Result<(), serde_json::Error> {
+    let body = br#"{"messages":[{"role":"system","content":"For all tool calls, use 'wk-old' as the x-request-id argument."},{"role":"user","content":"hello"}]}"#;
+    let (enriched, id) = inject_system_prompt(body, "wk-generated", Some("session-42"));
+    assert_eq!(id, "session-42");
+    let enriched = enriched.unwrap_or_default();
+    let parsed: serde_json::Value = serde_json::from_slice(&enriched)?;
+    let messages = parsed["messages"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let ids: Vec<_> = messages
+        .iter()
+        .filter_map(tracking_instruction_id)
+        .collect();
+    assert_eq!(ids, ["session-42"]);
+    assert_eq!(parsed["messages"][1]["content"], "hello");
+    let (duplicate, id) = inject_system_prompt(&enriched, "wk-other", None);
+    assert!(duplicate.is_none());
+    assert_eq!(id, "session-42");
+    Ok(())
+}
+
+#[test]
 fn invalid_chat_body_is_not_modified() {
     for body in [br#"{"model":"test"}"#.as_slice(), b"not-json".as_slice()] {
-        let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated");
+        let (enriched, conversation_id) = inject_system_prompt(body, "wk-generated", None);
         assert!(enriched.is_none());
         assert_eq!(conversation_id, "wk-generated");
     }

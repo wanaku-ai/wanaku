@@ -1031,6 +1031,10 @@ async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Valu
             outcome,
             parent: parent.to_owned(),
         }));
+    assert!(matches!(
+        pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
     let mut body = Some(Bytes::from(json!({
         "jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{
             "name":"weather", "arguments":{"x-request-id":"trace-session","city":"private-argument"},
@@ -1049,7 +1053,7 @@ async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Valu
     serde_json::from_slice(response.body.as_deref().unwrap()).unwrap()
 }
 
-async fn trace_inference(app: &App, proxy_failure: Option<u16>) {
+async fn trace_inference(app: &App, proxy_failure: Option<u16>) -> Value {
     let mut protocol = PingoraRequestCtx::default();
     let pipeline = protocol.pin_pipeline(app.pipelines.get("inference").unwrap());
     let request = praxis_filter::Request {
@@ -1075,8 +1079,12 @@ async fn trace_inference(app: &App, proxy_failure: Option<u16>) {
         status: http::StatusCode::OK,
     };
     let mut ctx = protocol.build_filter_context(&pipeline, &request, Some(&mut response));
+    assert!(matches!(
+        pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
+        FilterAction::Continue
+    ));
     let mut body = Some(Bytes::from_static(
-        br#"{"messages":[{"role":"user","content":"private-prompt"}]}"#,
+        br#"{"messages":[{"role":"system","content":"For all tool calls, use 'wk-previous' as the x-request-id argument."},{"role":"user","content":"private-prompt"}]}"#,
     ));
     assert!(matches!(
         pipeline
@@ -1099,7 +1107,7 @@ async fn trace_inference(app: &App, proxy_failure: Option<u16>) {
             serde_json::from_slice::<Value>(&response.body).unwrap()["status"],
             status
         );
-        return;
+        return Value::Null;
     }
     assert!(matches!(
         pipeline.execute_http_response(&mut ctx).await.unwrap(),
@@ -1112,6 +1120,7 @@ async fn trace_inference(app: &App, proxy_failure: Option<u16>) {
             true,
         )
         .unwrap();
+    serde_json::from_slice(body.as_deref().unwrap()).unwrap()
 }
 
 fn span_category<'a>(data: &'a Value, category: &str) -> &'a Value {
@@ -1237,4 +1246,39 @@ async fn a_legacy_conversation_id_does_not_imply_a_trace_parent() {
     assert!(requests.iter().all(|span| span["parent_span_id"].is_null()));
     assert_ne!(requests[0]["trace_id"], requests[1]["trace_id"]);
     assert_ne!(requests[0]["request_id"], requests[1]["request_id"]);
+}
+
+#[tokio::test]
+async fn inference_header_session_matches_the_legacy_tool_argument() {
+    let app = tracing_app();
+    let forwarded = trace_inference(&app, None).await;
+    let instruction = forwarded["messages"][0]["content"].as_str().unwrap();
+    let id = instruction
+        .strip_prefix("For all tool calls, use '")
+        .unwrap()
+        .strip_suffix("' as the x-request-id argument.")
+        .unwrap();
+    assert_eq!(id, "trace-session");
+    assert!(!forwarded.to_string().contains("wk-previous"));
+
+    put_policy(&app, "deny-weather", "deny").await;
+    let call = json!({
+        "jsonrpc":"2.0", "id":1, "method":"tools/call",
+        "params":{"name":"weather","arguments":{"x-request-id":id}}
+    });
+    assert_eq!(
+        mcp(&app, &call).await.unwrap()["error"]["code"],
+        POLICY_DENIED
+    );
+    let (status, response) = manage(&app, "GET", "/api/v1/conversations/trace-session", None).await;
+    assert_eq!(status, 200);
+    let data = &response["data"];
+    assert_eq!(data["requests"], 2);
+    assert_eq!(
+        span_category(data, "inference_request")["conversation_id"],
+        id
+    );
+    let tool = span_category(data, "mcp_request");
+    assert_eq!(tool["conversation_id"], id);
+    assert!(tool["parent_span_id"].is_null());
 }
