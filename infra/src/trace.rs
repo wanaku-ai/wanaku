@@ -5,18 +5,26 @@ use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use opentelemetry::{
+    Context,
+    trace::{FutureExt as _, SpanContext, TraceContextExt as _, Tracer as _, TracerProvider as _},
+};
+use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use praxis_filter::{
     ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FilterAction,
     FilterError, FormattedErrorResponse, HttpFilterContext,
 };
 use serde_json::{Map, Value};
+use tracing::Instrument as _;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 use wanaku_types::trace::{
     ConversationFilter, ConversationPage, ConversationSummary, Retention, SpanAttributes,
     SpanCategory, SpanLink, SpanRecord, SpanStatus, Timeline, TimelineQuery, TracePage,
-    conversation_id, new_span_id, new_trace_id,
+    conversation_id, new_request_id,
 };
 
 const REQUEST_SPAN_LIMIT: usize = 128;
+const PRAXIS_REQUEST_SPAN: &str = "http_request";
 
 #[derive(Clone)]
 pub struct TraceStore {
@@ -326,46 +334,6 @@ fn summarize_requests(spans: &[SpanRecord], timeline: &mut Timeline) {
     }
 }
 
-#[derive(Clone, Copy)]
-struct RemoteParent<'a> {
-    trace_id: &'a str,
-    span_id: &'a str,
-    flags: u8,
-}
-
-impl<'a> RemoteParent<'a> {
-    fn parse(input: &'a str) -> Option<Self> {
-        let mut fields = input.split('-');
-        let (version, trace_id, span_id, flags) = (
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-            fields.next()?,
-        );
-        fn hex(s: &str, len: usize) -> bool {
-            s.len() == len
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        }
-        if !hex(version, 2)
-            || version == "ff"
-            || (version == "00" && fields.next().is_some())
-            || !hex(trace_id, 32)
-            || trace_id == "00000000000000000000000000000000"
-            || !hex(span_id, 16)
-            || span_id == "0000000000000000"
-            || !hex(flags, 2)
-        {
-            return None;
-        }
-        Some(Self {
-            trace_id,
-            span_id,
-            flags: u8::from_str_radix(flags, 16).ok()? & 1,
-        })
-    }
-}
-
 struct RequestSpans {
     root: SpanRecord,
     start: Instant,
@@ -413,113 +381,148 @@ impl ErrorResponseFormatter for TraceErrorFormatter {
     }
 }
 
+/// Context and instrumentation associated with a retained span.
+#[derive(Clone)]
+struct TraceSpan {
+    tracing: tracing::Span,
+    context: Context,
+    local_sdk: bool,
+}
+
+impl TraceSpan {
+    fn start(
+        category: SpanCategory,
+        tracing_parent: Option<&tracing::Span>,
+        parent: &Context,
+        link: Option<&SpanContext>,
+    ) -> Self {
+        let span = tracing::info_span!(
+            parent: tracing_parent.and_then(tracing::Span::id),
+            "wanaku.operation",
+            "otel.name" = category.name(),
+        );
+        if parent.span().span_context().is_valid() {
+            let _ = span.set_parent(parent.clone());
+        }
+        if let Some(link) = link {
+            span.add_link(link.clone());
+        }
+        Self::with_context(span, category, parent)
+    }
+
+    fn request(
+        category: SpanCategory,
+        http_parent: Option<&Context>,
+    ) -> (Self, Option<SpanContext>) {
+        let current = tracing::Span::current();
+        let empty = Context::new();
+        let remote = http_parent.unwrap_or(&empty);
+        let remote_identity = || http_parent.map(|parent| parent.span().span_context().clone());
+        if current
+            .metadata()
+            .is_some_and(|meta| meta.name() == PRAXIS_REQUEST_SPAN)
+        {
+            (
+                Self::with_context(current, category, remote),
+                remote_identity(),
+            )
+        } else {
+            // Praxis enters a DEBUG filter span around this hook and does
+            // not expose the enclosing HTTP span in its filter context.
+            let active = current.context();
+            let identity = active.span().span_context().clone();
+            if identity.is_valid() {
+                (
+                    Self::start(category, Some(&current), &active, None),
+                    Some(identity),
+                )
+            } else {
+                (
+                    Self::with_context(tracing::Span::none(), category, remote),
+                    remote_identity(),
+                )
+            }
+        }
+    }
+
+    fn with_context(span: tracing::Span, category: SpanCategory, parent: &Context) -> Self {
+        let context = span.context();
+        if context.span().span_context().is_valid() {
+            return Self {
+                tracing: span,
+                context,
+                local_sdk: false,
+            };
+        }
+
+        // Praxis 0.8 installs no OTel layer without an OTLP endpoint. Use a local
+        // SDK without a processor so retention and MCP propagation still share IDs.
+        static TRACER: std::sync::LazyLock<(SdkTracerProvider, SdkTracer)> =
+            std::sync::LazyLock::new(|| {
+                let provider = SdkTracerProvider::builder()
+                    .with_sampler(Sampler::ParentBased(Box::new(Sampler::AlwaysOff)))
+                    .build();
+                let tracer = provider.tracer("wanaku");
+                (provider, tracer)
+            });
+        let context = parent.with_span(TRACER.1.start_with_context(category.name(), parent));
+        Self {
+            tracing: span,
+            context,
+            local_sdk: true,
+        }
+    }
+
+    fn child(&self, category: SpanCategory) -> Self {
+        Self::start(category, Some(&self.tracing), &self.context, None)
+    }
+
+    fn identity(&self) -> SpanContext {
+        self.context.span().span_context().clone()
+    }
+
+    fn finish(&self, status: SpanStatus) {
+        if !self.local_sdk
+            && self
+                .tracing
+                .metadata()
+                .is_some_and(|meta| meta.name() == PRAXIS_REQUEST_SPAN)
+        {
+            return;
+        }
+        if status != SpanStatus::Ok {
+            let status = opentelemetry::trace::Status::error(format!("{status:?}"));
+            self.tracing.set_status(status.clone());
+            if self.local_sdk {
+                self.context.span().set_status(status);
+            }
+        }
+        if self.local_sdk {
+            self.context.span().end();
+        }
+    }
+
+    fn propagation(&self, mut meta: Map<String, Value>) -> Map<String, Value> {
+        let mut headers = http::HeaderMap::new();
+        praxis_core::trace_context::inject_context(&mut headers, &self.context);
+        meta.remove("traceparent");
+        meta.remove("tracestate");
+        for (name, value) in headers.iter() {
+            if let Ok(value) = value.to_str() {
+                meta.insert(name.as_str().to_owned(), Value::String(value.to_owned()));
+            }
+        }
+        meta
+    }
+}
+
 /// Explicit context for an MCP request made inside a traced WASM invocation.
 #[derive(Clone)]
 pub struct LocalParent {
-    propagation: Map<String, Value>,
+    span: TraceSpan,
+    baggage: Map<String, Value>,
     conversation_id: String,
     generation: u64,
-}
-
-struct Incoming<'a> {
-    parent: Option<RemoteParent<'a>>,
-    link: Option<RemoteParent<'a>>,
-    conversation: Option<&'a str>,
-    propagation: Map<String, Value>,
-    remote: bool,
-}
-
-impl<'a> Incoming<'a> {
-    fn resolve(
-        headers: &'a http::HeaderMap,
-        mcp: Option<&'a Value>,
-        fallback: Option<&'a str>,
-        local: Option<&'a LocalParent>,
-    ) -> Self {
-        if let Some(local) = local {
-            return Self {
-                parent: local
-                    .propagation
-                    .get("traceparent")
-                    .and_then(Value::as_str)
-                    .and_then(RemoteParent::parse),
-                link: None,
-                conversation: Some(&local.conversation_id),
-                propagation: local.propagation.clone(),
-                remote: false,
-            };
-        }
-        let meta = mcp.and_then(|body| body.pointer("/params/_meta"));
-        let mcp_parent = meta
-            .and_then(|meta| meta.get("traceparent"))
-            .and_then(Value::as_str)
-            .and_then(RemoteParent::parse);
-        let http_parent = http_parent(headers);
-        let parent = mcp_parent.or(http_parent);
-        Self {
-            parent,
-            link: http_parent.filter(|http| {
-                mcp_parent
-                    .is_some_and(|mcp| (http.trace_id, http.span_id) != (mcp.trace_id, mcp.span_id))
-            }),
-            conversation: headers
-                .get("x-conversation-id")
-                .and_then(|value| value.to_str().ok())
-                .and_then(conversation_id)
-                .or_else(|| fallback.and_then(conversation_id)),
-            propagation: propagation_values(meta, headers, mcp_parent.is_some(), parent.is_some()),
-            remote: parent.is_some(),
-        }
-    }
-
-    fn apply(&self, root: &mut SpanRecord) {
-        if let Some(parent) = self.parent {
-            root.trace_id = parent.trace_id.to_owned();
-        }
-        root.conversation_id = self.conversation.unwrap_or(&root.trace_id).to_owned();
-        root.parent_span_id = self.parent.map(|parent| parent.span_id.to_owned());
-        root.links = self
-            .link
-            .map(|remote| SpanLink {
-                trace_id: remote.trace_id.to_owned(),
-                span_id: remote.span_id.to_owned(),
-            })
-            .into_iter()
-            .collect();
-        root.attributes.remote_parent_supplied = self.remote;
-    }
-
-    fn propagation_for(self, root: &SpanRecord) -> Map<String, Value> {
-        let flags = self.parent.map_or(0, |parent| parent.flags);
-        let mut propagation = self.propagation;
-        propagation.insert(
-            "traceparent".into(),
-            Value::String(format!("00-{}-{}-{flags:02x}", root.trace_id, root.span_id)),
-        );
-        propagation
-    }
-
-    fn record(&self, category: SpanCategory, start: Instant) -> SpanRecord {
-        let mut root = SpanRecord {
-            conversation_id: String::new(),
-            trace_id: self
-                .parent
-                .map_or_else(new_trace_id, |parent| parent.trace_id.to_owned()),
-            request_id: new_span_id(),
-            span_id: new_span_id(),
-            parent_span_id: None,
-            links: Vec::new(),
-            name: category.name().to_owned(),
-            category,
-            start_unix_us: wall_us().saturating_sub(micros(start.elapsed())),
-            inclusive_us: 0,
-            exclusive_us: 0,
-            status: SpanStatus::Incomplete,
-            attributes: SpanAttributes::default(),
-        };
-        self.apply(&mut root);
-        root
-    }
 }
 
 pub struct RequestTrace {
@@ -527,7 +530,8 @@ pub struct RequestTrace {
     local: bool,
     generation: u64,
     spans: Arc<Mutex<RequestSpans>>,
-    propagation: Map<String, Value>,
+    instrument: TraceSpan,
+    baggage: Map<String, Value>,
 }
 
 impl RequestTrace {
@@ -540,24 +544,56 @@ impl RequestTrace {
         let Some(store) = ctx.extensions.get::<TraceStore>().cloned() else {
             return;
         };
+        let headers = &ctx.request.headers;
+        let conversation = headers
+            .get("x-conversation-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(conversation_id)
+            .or_else(|| fallback.and_then(conversation_id));
+        let meta = mcp.and_then(|body| body.pointer("/params/_meta"));
+        let http_parent = praxis_core::trace_context::extract_remote_context(headers);
         if let Some(trace) = ctx.extensions.get_mut::<Self>() {
             if !trace.local && (mcp.is_some() || fallback.is_some()) {
-                let incoming = Incoming::resolve(&ctx.request.headers, mcp, fallback, None);
-                let mut state = lock(&trace.spans);
-                incoming.apply(&mut state.root);
-                trace.propagation = incoming.propagation_for(&state.root);
+                trace.enrich(meta, headers, conversation, http_parent.as_ref());
             }
             return;
         }
         let local = ctx.extensions.remove::<LocalParent>();
-        let incoming = Incoming::resolve(&ctx.request.headers, mcp, fallback, local.as_ref());
         let generation = local.as_ref().map_or_else(
             || lock(&store.state).generation,
             |context| context.generation,
         );
         let start = ctx.request_start;
-        let root = incoming.record(category, start);
-        let propagation = incoming.propagation_for(&root);
+        let (instrument, parent) = local.as_ref().map_or_else(
+            || TraceSpan::request(category, http_parent.as_ref()),
+            |local| (local.span.child(category), Some(local.span.identity())),
+        );
+        let identity = instrument.identity();
+        let trace_id = identity.trace_id().to_string();
+        let conversation_id = local
+            .as_ref()
+            .map(|local| local.conversation_id.as_str())
+            .or(conversation)
+            .unwrap_or(&trace_id)
+            .to_owned();
+        let root = SpanRecord {
+            conversation_id,
+            trace_id,
+            request_id: new_request_id(),
+            span_id: identity.span_id().to_string(),
+            parent_span_id: parent.as_ref().map(|parent| parent.span_id().to_string()),
+            links: Vec::new(),
+            name: category.name().to_owned(),
+            category,
+            start_unix_us: wall_us().saturating_sub(micros(start.elapsed())),
+            inclusive_us: 0,
+            exclusive_us: 0,
+            status: SpanStatus::Incomplete,
+            attributes: SpanAttributes {
+                remote_parent_supplied: local.is_none() && http_parent.is_some(),
+                ..SpanAttributes::default()
+            },
+        };
         let spans = Arc::new(Mutex::new(RequestSpans {
             root,
             start,
@@ -572,45 +608,86 @@ impl RequestTrace {
                     original,
                 }));
         }
-        ctx.extensions.insert(Self {
+        let baggage = local
+            .as_ref()
+            .map_or_else(|| baggage(meta, headers), |local| local.baggage.clone());
+        let mut trace = Self {
             store,
             local: local.is_some(),
             generation,
             spans,
-            propagation,
-        });
+            instrument,
+            baggage,
+        };
+        if !trace.local && meta.is_some() {
+            trace.enrich(meta, headers, conversation, http_parent.as_ref());
+        }
+        ctx.extensions.insert(trace);
+    }
+
+    fn enrich(
+        &mut self,
+        meta: Option<&Value>,
+        headers: &http::HeaderMap,
+        conversation: Option<&str>,
+        http_parent: Option<&Context>,
+    ) {
+        self.baggage = baggage(meta, headers);
+        let mut state = lock(&self.spans);
+        let root = &mut state.root;
+        if let Some(parent) = meta.and_then(mcp_context) {
+            let identity = parent.span().span_context().clone();
+            let same_parent = http_parent.is_some_and(|http| {
+                let span = http.span();
+                let http = span.span_context();
+                http.trace_id() == identity.trace_id() && http.span_id() == identity.span_id()
+            });
+            if !same_parent {
+                // The Praxis HTTP span is already active when the MCP body arrives.
+                let link = if self.instrument.local_sdk {
+                    http_parent.map(|http| http.span().span_context().clone())
+                } else {
+                    Some(self.instrument.identity())
+                };
+                let instrument = TraceSpan::start(root.category, None, &parent, link.as_ref());
+                if let Some(link) = link {
+                    root.links.push(SpanLink {
+                        trace_id: link.trace_id().to_string(),
+                        span_id: link.span_id().to_string(),
+                    });
+                }
+                let context = instrument.identity();
+                root.trace_id = context.trace_id().to_string();
+                root.span_id = context.span_id().to_string();
+                root.parent_span_id = Some(identity.span_id().to_string());
+                root.attributes.remote_parent_supplied = true;
+                self.instrument = instrument;
+            }
+        }
+        root.conversation_id = conversation.unwrap_or(&root.trace_id).to_owned();
     }
 
     pub fn child(ctx: &HttpFilterContext<'_>, category: SpanCategory) -> Option<Span> {
         let trace = ctx.extensions.get::<Self>()?;
-        if trace.store.capacity == 0 {
-            return None;
-        }
-        let parent = lock(&trace.spans).root.span_id.clone();
-        Some(Span::new(&trace.spans, parent, category))
+        Some(Span::new(&trace.spans, &trace.instrument, category))
     }
 
     pub fn local_parent(ctx: &HttpFilterContext<'_>, span: Option<&Span>) -> Option<LocalParent> {
         let trace = ctx.extensions.get::<Self>()?;
-        let meta = trace.propagation();
         Some(LocalParent {
-            propagation: match span {
-                Some(span) => span.propagation(meta),
-                None => meta,
-            },
+            span: span
+                .map_or(&trace.instrument, |span| &span.instrument)
+                .clone(),
+            baggage: trace.baggage.clone(),
             conversation_id: lock(&trace.spans).root.conversation_id.clone(),
             generation: trace.generation,
         })
     }
 
     pub fn forward_meta(ctx: &HttpFilterContext<'_>) -> Map<String, Value> {
-        ctx.extensions
-            .get::<Self>()
-            .map_or_else(Map::new, Self::propagation)
-    }
-
-    fn propagation(&self) -> Map<String, Value> {
-        self.propagation.clone()
+        ctx.extensions.get::<Self>().map_or_else(Map::new, |trace| {
+            trace.instrument.propagation(trace.baggage.clone())
+        })
     }
 
     /// Record a transport-level failure delivered outside the response filters.
@@ -654,10 +731,11 @@ impl RequestTrace {
 
 impl Drop for RequestTrace {
     fn drop(&mut self) {
+        let mut state = lock(&self.spans);
+        self.instrument.finish(state.root.status);
         if self.store.capacity == 0 {
             return;
         }
-        let mut state = lock(&self.spans);
         if state.root.status == SpanStatus::Incomplete {
             state.root.inclusive_us = micros(state.start.elapsed());
         }
@@ -709,7 +787,7 @@ pub const fn http_status(code: u16) -> SpanStatus {
 
 pub struct Span {
     spans: Arc<Mutex<RequestSpans>>,
-    span_id: String,
+    instrument: TraceSpan,
     parent: String,
     category: SpanCategory,
     start: Instant,
@@ -718,16 +796,33 @@ pub struct Span {
 }
 
 impl Span {
-    fn new(spans: &Arc<Mutex<RequestSpans>>, parent: String, category: SpanCategory) -> Self {
+    fn new(spans: &Arc<Mutex<RequestSpans>>, parent: &TraceSpan, category: SpanCategory) -> Self {
         Self {
             spans: Arc::clone(spans),
-            span_id: new_span_id(),
-            parent,
+            instrument: parent.child(category),
+            parent: parent.identity().span_id().to_string(),
             category,
             start: Instant::now(),
             status: SpanStatus::Incomplete,
             component: None,
         }
+    }
+
+    /// Enter this operation's tracing and OpenTelemetry contexts on each poll.
+    pub fn instrument<F: Future>(
+        span: Option<&Self>,
+        future: F,
+    ) -> impl Future<Output = F::Output> + use<F> {
+        let (tracing, context) = span.map_or_else(
+            || (tracing::Span::current(), Context::current()),
+            |span| {
+                (
+                    span.instrument.tracing.clone(),
+                    span.instrument.context.clone(),
+                )
+            },
+        );
+        future.with_context(context).instrument(tracing)
     }
 
     pub fn with_component(mut self, name: &str) -> Self {
@@ -736,22 +831,11 @@ impl Span {
     }
 
     pub fn child(&self, category: SpanCategory) -> Self {
-        Self::new(&self.spans, self.span_id.clone(), category)
+        Self::new(&self.spans, &self.instrument, category)
     }
 
-    pub fn propagation(&self, mut meta: Map<String, Value>) -> Map<String, Value> {
-        if let Some(parent) = meta
-            .get("traceparent")
-            .and_then(Value::as_str)
-            .and_then(RemoteParent::parse)
-        {
-            let value = format!(
-                "00-{}-{}-{:02x}",
-                parent.trace_id, self.span_id, parent.flags
-            );
-            meta.insert("traceparent".into(), Value::String(value));
-        }
-        meta
+    pub fn propagation(&self, meta: Map<String, Value>) -> Map<String, Value> {
+        self.instrument.propagation(meta)
     }
 
     pub fn finish(mut self, status: SpanStatus) {
@@ -769,17 +853,19 @@ impl Span {
 
 impl Drop for Span {
     fn drop(&mut self) {
+        self.instrument.finish(self.status);
         let mut spans = lock(&self.spans);
         if spans.children.len() >= REQUEST_SPAN_LIMIT - 1 {
             spans.overflow = spans.overflow.saturating_add(1);
             return;
         }
         let root = &spans.root;
+        let identity = self.instrument.identity();
         let span = SpanRecord {
             conversation_id: root.conversation_id.clone(),
-            trace_id: root.trace_id.clone(),
+            trace_id: identity.trace_id().to_string(),
             request_id: root.request_id.clone(),
-            span_id: std::mem::take(&mut self.span_id),
+            span_id: identity.span_id().to_string(),
             parent_span_id: Some(std::mem::take(&mut self.parent)),
             links: Vec::new(),
             name: self.category.name().to_owned(),
@@ -811,16 +897,6 @@ fn wall_us() -> u64 {
     )
 }
 
-fn http_parent(headers: &http::HeaderMap) -> Option<RemoteParent<'_>> {
-    let all = headers.get_all("traceparent");
-    let mut values = all.iter();
-    let first = values.next()?.to_str().ok()?;
-    if values.next().is_some() {
-        return None;
-    }
-    RemoteParent::parse(first)
-}
-
 fn combined_header(headers: &http::HeaderMap, name: &str, limit: usize) -> Option<String> {
     let mut result = String::new();
     for value in headers.get_all(name) {
@@ -836,37 +912,33 @@ fn combined_header(headers: &http::HeaderMap, name: &str, limit: usize) -> Optio
     (!result.is_empty()).then_some(result)
 }
 
-fn propagation_values(
-    meta: Option<&Value>,
-    headers: &http::HeaderMap,
-    from_mcp: bool,
-    valid_parent: bool,
-) -> Map<String, Value> {
-    let meta_value = |name: &str, limit: usize| {
-        meta.and_then(|meta| meta.get(name))
-            .and_then(Value::as_str)
-            .filter(|value| value.len() <= limit && meta_safe(value))
-    };
-    let mut propagation = Map::new();
-    if valid_parent {
-        let state = if from_mcp {
-            meta_value("tracestate", 512).map(str::to_owned)
-        } else {
-            combined_header(headers, "tracestate", 512)
-        };
-        if let Some(state) =
-            state.and_then(|state| praxis_core::trace_state::parse_tracestate(&state))
+fn mcp_context(meta: &Value) -> Option<Context> {
+    let mut headers = http::HeaderMap::new();
+    for (name, limit) in [("traceparent", 256), ("tracestate", 512)] {
+        if let Some(value) = bounded_meta(meta, name, limit)
+            .and_then(|value| http::HeaderValue::from_str(value).ok())
         {
-            propagation.insert("tracestate".into(), Value::String(state));
+            headers.insert(http::HeaderName::from_static(name), value);
         }
     }
-    let baggage = meta_value("baggage", 8192)
+    praxis_core::trace_context::extract_remote_context(&headers)
+}
+
+fn bounded_meta<'a>(meta: &'a Value, name: &str, limit: usize) -> Option<&'a str> {
+    meta.get(name)
+        .and_then(Value::as_str)
+        .filter(|value| value.len() <= limit && meta_safe(value))
+}
+
+fn baggage(meta: Option<&Value>, headers: &http::HeaderMap) -> Map<String, Value> {
+    let value = meta
+        .and_then(|meta| bounded_meta(meta, "baggage", 8192))
         .map(str::to_owned)
         .or_else(|| combined_header(headers, "baggage", 8192));
-    if let Some(baggage) = baggage {
-        propagation.insert("baggage".into(), Value::String(baggage));
-    }
-    propagation
+    value
+        .into_iter()
+        .map(|value| ("baggage".to_owned(), Value::String(value)))
+        .collect()
 }
 
 fn meta_safe(value: &str) -> bool {
@@ -877,7 +949,7 @@ fn meta_safe(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{RemoteParent, TraceStore, summarize};
+    use super::{TraceStore, mcp_context, summarize};
     use wanaku_types::trace::{
         ConversationFilter, Retention, SpanAttributes, SpanCategory, SpanRecord, SpanStatus,
         TimelineQuery, TracePage,
@@ -1038,21 +1110,11 @@ mod tests {
     }
 
     #[test]
-    fn accepts_valid_w3c_parents_and_rejects_invalid_ids() {
-        let valid = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
-        assert_eq!(
-            RemoteParent::parse(valid).map(|x| x.span_id),
-            Some("00f067aa0ba902b7")
-        );
-        for invalid in [
-            "00-00000000000000000000000000000000-00f067aa0ba902b7-01",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01",
-            "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            "00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
-            "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra",
-        ] {
-            assert!(RemoteParent::parse(invalid).is_none(), "{invalid}");
-        }
+    fn mcp_uses_the_praxis_context_parser() {
+        let valid = serde_json::json!({"traceparent": "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"});
+        assert!(mcp_context(&valid).is_some());
+        let invalid = serde_json::json!({"traceparent": "00-00000000000000000000000000000000-00f067aa0ba902b7-01"});
+        assert!(mcp_context(&invalid).is_none());
     }
 
     #[test]

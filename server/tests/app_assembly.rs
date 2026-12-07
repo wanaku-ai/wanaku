@@ -8,12 +8,19 @@
 //! [`WanakuManagementService::dispatch`]: wanaku_server::management::WanakuManagementService::dispatch
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::expect_used))]
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
+use opentelemetry::trace::{
+    SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState, TracerProvider,
+};
+use opentelemetry_sdk::trace::{SdkTracerProvider, SpanData, SpanExporter};
 use praxis_filter::FilterAction;
 use praxis_protocol::http::pingora::context::PingoraRequestCtx;
 use serde_json::{Value, json};
+use tracing::{Instrument, instrument::WithSubscriber};
+use tracing_opentelemetry::OpenTelemetrySpanExt;
+use tracing_subscriber::{filter::LevelFilter, layer::SubscriberExt};
 
 use wanaku_infra::credentials::CredentialBroker;
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
@@ -911,6 +918,7 @@ async fn assert_not_found_audits_omit_request_values(app: &App) {
 struct TraceInvoker {
     outcome: &'static str,
     parent: String,
+    outbound_traceparent: Arc<Mutex<Option<String>>>,
 }
 
 #[async_trait::async_trait]
@@ -925,6 +933,7 @@ impl wanaku_infra::mcp_client::McpInvoker for TraceInvoker {
         let traceparent = request.trace_meta["traceparent"].as_str().unwrap();
         assert!(traceparent.starts_with("00-4bf92f3577b34da6a3ce929d0e0e4736-"));
         assert!(!traceparent.contains(&self.parent));
+        *self.outbound_traceparent.lock().unwrap() = Some(traceparent.to_owned());
         assert_eq!(request.trace_meta["tracestate"], "wanaku=vendor-state");
         assert_eq!(request.trace_meta["baggage"], "user=private-baggage");
         assert!(request.arguments.get("x-request-id").is_none());
@@ -1009,9 +1018,20 @@ fn tracing_app() -> App {
 }
 
 async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Value {
+    trace_tool_call_with_http_parent(app, outcome, parent, None)
+        .await
+        .0
+}
+
+async fn trace_tool_call_with_http_parent(
+    app: &App,
+    outcome: &'static str,
+    parent: &str,
+    http_parent: Option<&str>,
+) -> (Value, Option<String>) {
     let mut protocol = PingoraRequestCtx::default();
     let pipeline = protocol.pin_pipeline(app.pipelines.get("mcp").unwrap());
-    let request = praxis_filter::Request {
+    let mut request = praxis_filter::Request {
         method: http::Method::POST,
         uri: http::Uri::from_static("/default/mcp"),
         headers: http::HeaderMap::from_iter([
@@ -1025,11 +1045,26 @@ async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Valu
             ),
         ]),
     };
+    if let Some(http_parent) = http_parent {
+        request
+            .headers
+            .insert("traceparent", http_parent.parse().unwrap());
+        request.headers.insert(
+            "tracestate",
+            http::HeaderValue::from_static("wanaku=vendor-state"),
+        );
+        request.headers.insert(
+            "baggage",
+            http::HeaderValue::from_static("user=private-baggage"),
+        );
+    }
+    let outbound_traceparent = Arc::new(Mutex::new(None));
     let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
     ctx.extensions
         .insert::<Arc<dyn wanaku_infra::mcp_client::McpInvoker>>(Arc::new(TraceInvoker {
             outcome,
             parent: parent.to_owned(),
+            outbound_traceparent: Arc::clone(&outbound_traceparent),
         }));
     assert!(matches!(
         pipeline.execute_http_request_head(&mut ctx).await.unwrap(),
@@ -1050,7 +1085,9 @@ async fn trace_tool_call(app: &App, outcome: &'static str, parent: &str) -> Valu
         unreachable!("tool response must be local")
     };
     assert_eq!(response.status, 200);
-    serde_json::from_slice(response.body.as_deref().unwrap()).unwrap()
+    let response = serde_json::from_slice(response.body.as_deref().unwrap()).unwrap();
+    let outbound_traceparent = outbound_traceparent.lock().unwrap().take();
+    (response, outbound_traceparent)
 }
 
 async fn trace_inference(app: &App, proxy_failure: Option<u16>) -> Value {
@@ -1281,4 +1318,133 @@ async fn inference_header_session_matches_the_legacy_tool_argument() {
     let tool = span_category(data, "mcp_request");
     assert_eq!(tool["conversation_id"], id);
     assert!(tool["parent_span_id"].is_null());
+}
+
+#[derive(Clone, Debug, Default)]
+struct TestSpanExporter(Arc<Mutex<Vec<SpanData>>>);
+
+impl SpanExporter for TestSpanExporter {
+    async fn export(&self, spans: Vec<SpanData>) -> opentelemetry_sdk::error::OTelSdkResult {
+        self.0.lock().unwrap().extend(spans);
+        Ok(())
+    }
+}
+
+async fn install_passthrough_evaluator(app: &App) {
+    let processor = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../features/evaluator/tests/fixtures/pass.wat");
+    let payload = json!({"evaluators": [{
+        "name": "trace-test",
+        "trigger": {"method": "tools/call"},
+        "engine": {"type": "passthrough"},
+        "processor": {"path": processor}
+    }]});
+    let (status, response) =
+        manage(app, "PUT", "/api/v1/evaluators", Some(&payload.to_string())).await;
+    assert_eq!(status, 200, "{response}");
+}
+
+async fn export_tool_trace(app: &App, level: LevelFilter) -> (SpanId, String, Vec<SpanData>) {
+    let exporter = TestSpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let subscriber = tracing_subscriber::registry()
+        .with(level)
+        .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("wanaku-test")));
+    let (request_span_id, outbound_traceparent) = async {
+        // The real Pingora handler creates this span from the HTTP traceparent.
+        let span = tracing::info_span!("http_request", "otel.kind" = "server");
+        let remote_parent = SpanContext::new(
+            TraceId::from_hex(TRACE_ID).unwrap(),
+            SpanId::from_hex(CLIENT_PARENT).unwrap(),
+            TraceFlags::SAMPLED,
+            true,
+            TraceState::from_key_value([("wanaku", "vendor-state")]).unwrap(),
+        );
+        span.set_parent(opentelemetry::Context::new().with_remote_span_context(remote_parent))
+            .unwrap();
+        let request_span_id = span.context().span().span_context().span_id();
+        let http_parent = format!("00-{TRACE_ID}-{CLIENT_PARENT}-01");
+        let (response, outbound) =
+            trace_tool_call_with_http_parent(app, "success", CLIENT_PARENT, Some(&http_parent))
+                .instrument(span)
+                .await;
+        assert!(response.get("result").is_some(), "{response}");
+        (request_span_id, outbound.unwrap())
+    }
+    .with_subscriber(subscriber)
+    .await;
+    let spans = std::mem::take(&mut *exporter.0.lock().unwrap());
+    (request_span_id, outbound_traceparent, spans)
+}
+
+fn assert_exported_span(timeline: &Value, spans: &[SpanData], category: &str) -> SpanId {
+    let retained = span_category(timeline, category);
+    let span_id = SpanId::from_hex(retained["span_id"].as_str().unwrap()).unwrap();
+    let exported = spans
+        .iter()
+        .find(|span| span.span_context.span_id() == span_id)
+        .unwrap();
+    assert_eq!(retained["trace_id"], TRACE_ID);
+    assert_eq!(exported.span_context.trace_id().to_string(), TRACE_ID);
+    if category != "mcp_request" {
+        assert_eq!(retained["name"], exported.name.as_ref());
+    }
+    assert_eq!(
+        retained["parent_span_id"],
+        exported.parent_span_id.to_string()
+    );
+    span_id
+}
+
+#[tokio::test]
+async fn evaluator_and_forwarded_mcp_spans_share_the_live_http_trace() {
+    // Keep a second dispatcher registered so tracing combines callsite
+    // interest across dispatchers when parallel tests first hit a callsite
+    // on threads without an OpenTelemetry subscriber.
+    let _inactive_dispatch =
+        tracing::Dispatch::new(tracing_subscriber::registry().with(LevelFilter::OFF));
+    for level in [LevelFilter::INFO, LevelFilter::DEBUG] {
+        let app = tracing_app();
+        install_passthrough_evaluator(&app).await;
+        let (request_span_id, outbound_traceparent, spans) = export_tool_trace(&app, level).await;
+        let (status, response) =
+            manage(&app, "GET", &format!("/api/v1/traces/{TRACE_ID}"), None).await;
+        assert_eq!(status, 200, "{response}");
+        let timeline = &response["data"];
+
+        let retained_root = assert_exported_span(timeline, &spans, "mcp_request");
+        if level == LevelFilter::INFO {
+            assert_eq!(retained_root, request_span_id);
+        } else {
+            // In DEBUG, Praxis wraps the request-head filter in its own span.
+            let filter = SpanId::from_hex(
+                span_category(timeline, "mcp_request")["parent_span_id"]
+                    .as_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            let filter_span = spans
+                .iter()
+                .find(|span| span.span_context.span_id() == filter)
+                .unwrap();
+            assert_eq!(filter_span.parent_span_id, request_span_id);
+        }
+
+        assert_exported_span(timeline, &spans, "evaluator");
+        assert_eq!(
+            span_category(timeline, "evaluator")["parent_span_id"],
+            retained_root.to_string()
+        );
+        let forwarded = assert_exported_span(timeline, &spans, "forwarded_tool");
+        assert_eq!(
+            span_category(timeline, "forwarded_tool")["parent_span_id"],
+            retained_root.to_string()
+        );
+        assert_eq!(
+            outbound_traceparent,
+            format!("00-{TRACE_ID}-{forwarded}-01")
+        );
+    }
 }

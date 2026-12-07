@@ -98,7 +98,7 @@ impl ProcessorRunner {
         let wasm = parent
             .as_ref()
             .map(|span| span.child(SpanCategory::WasmAction));
-        let result = self.run(processor, execution, ctx).await;
+        let result = Span::instrument(wasm.as_ref(), self.run(processor, execution, ctx)).await;
         if let Some(span) = wasm {
             span.finish_result(&result);
         }

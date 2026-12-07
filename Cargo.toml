@@ -48,10 +48,13 @@ tokio = { version = "1", features = ["macros", "rt"] }
 tracing = "0.1.44"
 zeroize = "1.8"
 
-praxis-core = { version = "0.8.0", package = "praxis-proxy-core" }
+praxis-core = { version = "0.8.0", package = "praxis-proxy-core", features = ["otel"] }
 praxis-filter = { version = "0.8.0", package = "praxis-proxy-filter" }
-praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol" }
+praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol", features = ["otel"] }
 praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls" }
+opentelemetry = "0.33.1"
+opentelemetry_sdk = "0.33.1"
+tracing-opentelemetry = "0.34.0"
 
 praxis-ai-filters = { version = "0.10.0", git = "https://github.com/praxis-proxy/ai", rev = "4a6749f7f7be2c3a446fc9e58216c98659e66188", default-features = false }
 

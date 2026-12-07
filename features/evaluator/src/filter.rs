@@ -1,4 +1,4 @@
-use wanaku_infra::trace::RequestTrace;
+use wanaku_infra::trace::{RequestTrace, Span};
 use wanaku_types::trace::SpanCategory;
 
 use crate::action::ActionResult;
@@ -254,28 +254,28 @@ async fn run_engine(
     request: &RequestInputs,
     schema: Option<&crate::schema::CompiledSchema>,
     metrics: Option<&MetricsStore>,
-    trace: Option<&wanaku_infra::trace::Span>,
+    trace: Option<&Span>,
 ) -> Result<String, crate::evaluation::EvaluationError> {
     let mcp = request.mcp_context(audit.method);
-    crate::evaluation::execute(
-        &selected.evaluator,
-        &selected.evaluator.engine,
-        &crate::evaluation::EvaluationContext {
-            state: &selected.state,
-            mcp: &mcp,
-            namespace: audit.namespace,
-            arguments: &request.raw_arguments,
-            schema_retry: Some(&audit.schema_retry),
-            compiled_schema: schema,
-            metrics,
-            trace,
-        },
+    Span::instrument(
+        trace,
+        crate::evaluation::execute(
+            &selected.evaluator,
+            &selected.evaluator.engine,
+            &crate::evaluation::EvaluationContext {
+                state: &selected.state,
+                mcp: &mcp,
+                namespace: audit.namespace,
+                arguments: &request.raw_arguments,
+                schema_retry: Some(&audit.schema_retry),
+                compiled_schema: schema,
+                metrics,
+                trace,
+            },
+        ),
     )
     .await
-    .map_err(|error| {
-        selected.config.record_failure(&selected.evaluator.name);
-        error
-    })
+    .inspect_err(|_| selected.config.record_failure(&selected.evaluator.name))
 }
 
 /// The parsed request data that the engine and the processor read.
@@ -361,7 +361,7 @@ impl ProcessorRun<'_> {
         self,
         audit: &RequestAudit<'_>,
         eval_ctx: crate::host::types::EvaluationContext,
-        evaluation: Option<wanaku_infra::trace::Span>,
+        evaluation: Option<Span>,
     ) -> Outcome {
         let SelectedEvaluator {
             state,

@@ -92,20 +92,6 @@ impl HttpFilter for ConversationTraceFilter {
             return Ok(FilterAction::Continue);
         }
         RequestTrace::start(ctx, self.category, None, None);
-        if self.category == SpanCategory::InferenceRequest {
-            let propagation = RequestTrace::forward_meta(ctx);
-            for key in ["traceparent", "tracestate", "baggage"] {
-                if let Some(value) = propagation.get(key).and_then(Value::as_str)
-                    && let Ok(value) = http::HeaderValue::from_str(value)
-                {
-                    ctx.request_headers_to_set
-                        .push((http::HeaderName::from_static(key), value));
-                } else if !propagation.is_empty() {
-                    ctx.request_headers_to_remove
-                        .push(http::HeaderName::from_static(key));
-                }
-            }
-        }
         Ok(FilterAction::Continue)
     }
 

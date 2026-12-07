@@ -352,12 +352,7 @@ impl ToolCallFilter {
         };
         let conversation_id = prepare_call(ctx, &mut parsed, &tool_name);
 
-        let resolution = RequestTrace::child(ctx, SpanCategory::ToolResolution);
-        let resolved = lookup_tool(ctx, &tool_name, &parsed.id);
-        if let Some(span) = resolution {
-            span.finish_result(&resolved);
-        }
-        let (tool, admission) = match resolved {
+        let (tool, admission) = match lookup_tool(ctx, &tool_name, &parsed.id) {
             Ok(tool) => tool,
             Err(action) => return Ok(action),
         };
@@ -410,8 +405,9 @@ impl ToolCallFilter {
         let target = (invocation.forward.address.as_str(), &invocation.admission);
         let span = RequestTrace::child(ctx, SpanCategory::ForwardedTool)
             .map(|span| span.with_component(&tool.name));
-        let response = Self::handle_forwarded_call(target, &tool.name, parsed, (exchange, audit), span)
-            .await?;
+        let response =
+            Self::handle_forwarded_call(target, &tool.name, parsed, (exchange, audit), span)
+                .await?;
         let kind = wanaku_types::integrity::ContentKind::ToolResult;
         Ok(crate::integrity::inspect_response(ctx, kind, response).await)
     }
@@ -443,17 +439,18 @@ impl ToolCallFilter {
             Some(span) => span.propagation(exchange.trace_meta),
             None => exchange.trace_meta,
         };
-        let result = exchange
-            .invoker
-            .call_tool(ToolInvocation {
+        let result = Span::instrument(
+            span.as_ref(),
+            exchange.invoker.call_tool(ToolInvocation {
                 address,
                 tool_name,
                 arguments,
                 headers: forward_headers,
                 trace_meta,
                 admission,
-            })
-            .await;
+            }),
+        )
+        .await;
         if let Some(span) = span {
             span.finish(match &result {
                 Ok(result) if !result.is_error => SpanStatus::Ok,

@@ -163,11 +163,7 @@ pub fn conversation_id(value: &str) -> Option<&str> {
     .then_some(value)
 }
 
-/// Generate a nonzero, lowercase W3C identifier.
-pub fn new_trace_id() -> String {
-    format!("{:032x}", rand::random_range(1..=u128::MAX))
-}
-
-pub fn new_span_id() -> String {
+/// Generate a request identifier independent of the OpenTelemetry span ID.
+pub fn new_request_id() -> String {
     format!("{:016x}", rand::random_range(1..=u64::MAX))
 }

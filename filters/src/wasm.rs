@@ -5,7 +5,7 @@ use std::{collections::HashMap, sync::Arc};
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use serde_json::{Value, json};
-use wanaku_infra::trace::RequestTrace;
+use wanaku_infra::trace::{RequestTrace, Span};
 use wanaku_types::registry::ToolEntry;
 use wanaku_types::trace::{SpanCategory, SpanStatus};
 use wanaku_types::wasm::{
@@ -70,7 +70,7 @@ pub(crate) async fn call_handler(
     if let Some(parent) = RequestTrace::local_parent(ctx, span.as_ref()) {
         ctx.extensions.insert(parent);
     }
-    let result = execute(ctx, tool, json!(arguments)).await;
+    let result = Span::instrument(span.as_ref(), execute(ctx, tool, json!(arguments))).await;
     if let Some(span) = span {
         span.finish(match &result {
             Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => {
