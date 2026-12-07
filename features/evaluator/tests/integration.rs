@@ -126,9 +126,8 @@ evaluators:
         assert_eq!(system_one.noul.id, "is_safe");
     }
 
-    #[test]
-    fn deserialize_evaluator_with_result_schema() {
-        let yaml = r#"
+    /// An LLM evaluator with a namespace trigger and a result schema.
+    const RESULT_SCHEMA_YAML: &str = r#"
 evaluators:
   - name: "safety"
     trigger:
@@ -151,6 +150,10 @@ evaluators:
     processor:
       path: "/wasm/safety.wasm"
 "#;
+
+    #[test]
+    fn deserialize_evaluator_with_result_schema() {
+        let yaml = RESULT_SCHEMA_YAML;
         let config: EvaluatorsConfig = serde_yaml::from_str(yaml).unwrap();
         let eval = &config.evaluators[0];
 
