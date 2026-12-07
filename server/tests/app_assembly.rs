@@ -170,8 +170,9 @@ fn startup_rejects_connector_profile_violations_before_discovery() {
     }
 }
 
-#[tokio::test]
-async fn action_policy_denial_precedes_external_integrity_inspection() {
+/// The embedded pipeline with a 2 MiB MCP body limit and a blocking external
+/// integrity scanner that cannot be reached.
+fn external_scanner_pipeline() -> praxis_core::config::Config {
     let mut config = wanaku_server::load_config(None).expect("embedded pipeline configuration");
     let router = config
         .filter_chains
@@ -191,7 +192,10 @@ async fn action_policy_denial_precedes_external_integrity_inspection() {
             _ => {}
         }
     }
-    let app = build_with_pipeline(&config, None).expect("application assembles");
+    config
+}
+
+fn assert_mcp_body_limit(app: &App, max_bytes: usize) {
     assert_eq!(
         app.pipelines
             .get("mcp")
@@ -200,9 +204,16 @@ async fn action_policy_denial_precedes_external_integrity_inspection() {
             .body_capabilities()
             .request_body_mode,
         praxis_filter::BodyMode::StreamBuffer {
-            max_bytes: Some(2_097_152)
+            max_bytes: Some(max_bytes)
         }
     );
+}
+
+#[tokio::test]
+async fn action_policy_denial_precedes_external_integrity_inspection() {
+    let config = external_scanner_pipeline();
+    let app = build_with_pipeline(&config, None).expect("application assembles");
+    assert_mcp_body_limit(&app, 2_097_152);
     register_tool(&app, "weather");
     let call = json!({
         "jsonrpc":"2.0","id":7,"method":"tools/call",
@@ -279,6 +290,18 @@ async fn protocol_request(
     protocol_request_with_id(app, listener, method, (path, None), request).await
 }
 
+fn json_headers(request_id: Option<&str>) -> http::HeaderMap {
+    let mut headers = http::HeaderMap::new();
+    headers.insert(
+        http::header::CONTENT_TYPE,
+        "application/json".parse().unwrap(),
+    );
+    if let Some(id) = request_id {
+        headers.insert("x-request-id", id.parse().unwrap());
+    }
+    headers
+}
+
 async fn protocol_request_with_id(
     app: &App,
     listener: &str,
@@ -289,18 +312,10 @@ async fn protocol_request_with_id(
     let swap = app.pipelines.get(listener).expect("listener pipeline");
     let mut protocol = PingoraRequestCtx::default();
     let pipeline = protocol.pin_pipeline(swap);
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::CONTENT_TYPE,
-        "application/json".parse().unwrap(),
-    );
-    if let Some(id) = request_id {
-        headers.insert("x-request-id", id.parse().unwrap());
-    }
     let http_request = praxis_filter::Request {
         method,
         uri: path.parse().expect("MCP path"),
-        headers,
+        headers: json_headers(request_id),
     };
     let mut ctx = protocol.build_filter_context(&pipeline, &http_request, None);
     let mut body = Some(Bytes::from(request.to_string()));
@@ -317,24 +332,27 @@ async fn protocol_request_with_id(
     }
 }
 
+/// Create the virtual namespace `integration` with the given members.
+async fn create_integration_namespace(app: &App, members: &[&str]) {
+    let body = json!({"name": "integration", "members": members}).to_string();
+    let (status, response) = manage(app, "POST", "/api/v1/namespaces", Some(&body)).await;
+    assert_eq!(status, 200, "{response}");
+}
+
+async fn register_worker_agent(app: &App, namespace: &str) {
+    let body = json!({"name":"worker","namespace":namespace,"address":"http://unused.example/rpc"})
+        .to_string();
+    let (status, response) = manage(app, "POST", "/api/v1/agents", Some(&body)).await;
+    assert_eq!(status, 200, "{response}");
+}
+
 #[tokio::test]
 async fn virtual_a2a_catalog_tracks_management_registration_and_removal() {
     let app = build_app();
     for namespace in ["kafka", "flink", "private"] {
-        let body =
-            json!({"name":"worker","namespace":namespace,"address":"http://unused.example/rpc"})
-                .to_string();
-        let (status, response) = manage(&app, "POST", "/api/v1/agents", Some(&body)).await;
-        assert_eq!(status, 200, "{response}");
+        register_worker_agent(&app, namespace).await;
     }
-    let (status, response) = manage(
-        &app,
-        "POST",
-        "/api/v1/namespaces",
-        Some(r#"{"name":"integration","members":["kafka","flink"]}"#),
-    )
-    .await;
-    assert_eq!(status, 200, "{response}");
+    create_integration_namespace(&app, &["kafka", "flink"]).await;
     let path = "/virtual-ns/integration/a2a";
     let catalog = protocol_request(&app, "a2a", http::Method::GET, path, &Value::Null)
         .await
@@ -366,62 +384,76 @@ async fn virtual_a2a_catalog_tracks_management_registration_and_removal() {
 async fn virtual_catalogs_preserve_collisions_and_track_forward_removal() {
     let app = build_app();
     for name in ["kafka", "flink"] {
-        let body = json!({"name":name}).to_string();
-        assert_eq!(
-            manage(&app, "POST", "/api/v1/namespaces", Some(&body))
-                .await
-                .0,
-            200
-        );
-        let forward = format!("{name}-forward");
-        app.registry.register_forward(
-            serde_json::from_value(json!({
-                "name":forward,"namespace":name,"address":"http://unused.example/mcp"
-            }))
-            .unwrap(),
-        );
-        app.registry.register_tool(serde_json::from_value(json!({
-                "name":"health-check", "description":"health", "inputSchema":{"type":"object"}, "namespace":name,"uri":"health-check","type":"mcp-forward", "forwardId":forward
-        })).unwrap());
-        app.registry.register_resource(serde_json::from_value(json!({
-            "name":"report", "namespace":name,"location":"file:///report.csv","type":"mcp-forward", "forwardId":forward
-        })).unwrap());
-        app.registry.register_prompt(
-            serde_json::from_value(json!({
-                "name":"summary", "namespace":name,"type":"mcp-forward", "forwardId":forward
-            }))
-            .unwrap(),
-        );
+        register_forward_inventory(&app, name).await;
     }
-    let (status, response) = manage(
-        &app,
-        "POST",
-        "/api/v1/namespaces",
-        Some(r#"{"name":"integration","members":["kafka","flink"]}"#),
-    )
-    .await;
-    assert_eq!(status, 200, "{response}");
+    create_integration_namespace(&app, &["kafka", "flink"]).await;
     let path = "/virtual-ns/integration/mcp";
-    for (method, array, names) in [
-        (
-            "tools/list",
-            "tools",
-            ["flink/health-check", "kafka/health-check"],
-        ),
-        (
-            "resources/list",
-            "resources",
-            ["flink/report", "kafka/report"],
-        ),
-        (
-            "prompts/list",
-            "prompts",
-            ["flink/summary", "kafka/summary"],
-        ),
-    ] {
-        let response = mcp_at(&app, path, &json!({"jsonrpc":"2.0","id":1,"method":method}))
+    assert_virtual_catalogs(&app, path).await;
+    assert_eq!(
+        manage(&app, "DELETE", "/api/v1/forwards/kafka-forward", None)
             .await
-            .unwrap();
+            .0,
+        200
+    );
+    assert_only_flink_remains(&app, path).await;
+    assert_concrete_endpoint_keeps_names(&app).await;
+}
+
+/// Create a namespace with one forward that owns a tool, a resource, and a
+/// prompt with the same names as in the other namespaces.
+async fn register_forward_inventory(app: &App, name: &str) {
+    let body = json!({"name":name}).to_string();
+    assert_eq!(
+        manage(app, "POST", "/api/v1/namespaces", Some(&body))
+            .await
+            .0,
+        200
+    );
+    let forward = format!("{name}-forward");
+    app.registry.register_forward(
+        serde_json::from_value(json!({
+            "name":forward,"namespace":name,"address":"http://unused.example/mcp"
+        }))
+        .unwrap(),
+    );
+    app.registry.register_tool(serde_json::from_value(json!({
+            "name":"health-check", "description":"health", "inputSchema":{"type":"object"}, "namespace":name,"uri":"health-check","type":"mcp-forward", "forwardId":forward
+    })).unwrap());
+    app.registry.register_resource(serde_json::from_value(json!({
+        "name":"report", "namespace":name,"location":"file:///report.csv","type":"mcp-forward", "forwardId":forward
+    })).unwrap());
+    app.registry.register_prompt(
+        serde_json::from_value(json!({
+            "name":"summary", "namespace":name,"type":"mcp-forward", "forwardId":forward
+        }))
+        .unwrap(),
+    );
+}
+
+/// Each list method, its result array, and the qualified names of the two members.
+const VIRTUAL_CATALOG: [(&str, &str, [&str; 2]); 3] = [
+    (
+        "tools/list",
+        "tools",
+        ["flink/health-check", "kafka/health-check"],
+    ),
+    (
+        "resources/list",
+        "resources",
+        ["flink/report", "kafka/report"],
+    ),
+    (
+        "prompts/list",
+        "prompts",
+        ["flink/summary", "kafka/summary"],
+    ),
+];
+
+/// The virtual catalogs list each colliding entry once per member.
+async fn assert_virtual_catalogs(app: &App, path: &str) {
+    for (method, array, names) in VIRTUAL_CATALOG {
+        let request = json!({"jsonrpc":"2.0","id":1,"method":method});
+        let response = Box::pin(mcp_at(app, path, &request)).await.unwrap();
         let entries = response["result"][array].as_array().expect("catalog array");
         let mut listed: Vec<_> = entries
             .iter()
@@ -435,41 +467,32 @@ async fn virtual_catalogs_preserve_collisions_and_track_forward_removal() {
             }
         }
     }
-    assert_eq!(
-        manage(&app, "DELETE", "/api/v1/forwards/kafka-forward", None)
-            .await
-            .0,
-        200
-    );
+}
+
+async fn assert_only_flink_remains(app: &App, path: &str) {
     for (method, array) in [
         ("tools/list", "tools"),
         ("resources/list", "resources"),
         ("prompts/list", "prompts"),
     ] {
-        let response = mcp_at(&app, path, &json!({"jsonrpc":"2.0","id":2,"method":method}))
-            .await
-            .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":2,"method":method});
+        let response = Box::pin(mcp_at(app, path, &request)).await.unwrap();
         let entries = response["result"][array].as_array().unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0]["name"].as_str().unwrap().starts_with("flink/"));
     }
-    // The concrete endpoint keeps the original names, and the virtual name
-    // cannot be used as a concrete endpoint.
-    let concrete = mcp_at(
-        &app,
-        "/flink/mcp",
-        &json!({"jsonrpc":"2.0","id":3,"method":"tools/list"}),
-    )
-    .await
-    .unwrap();
+}
+
+/// The concrete endpoint keeps the original names, and the virtual name
+/// cannot be used as a concrete endpoint.
+async fn assert_concrete_endpoint_keeps_names(app: &App) {
+    let request = json!({"jsonrpc":"2.0","id":3,"method":"tools/list"});
+    let concrete = Box::pin(mcp_at(app, "/flink/mcp", &request)).await.unwrap();
     assert_eq!(concrete["result"]["tools"][0]["name"], "health-check");
-    let wrong = mcp_at(
-        &app,
-        "/integration/mcp",
-        &json!({"jsonrpc":"2.0","id":4,"method":"tools/list"}),
-    )
-    .await
-    .unwrap();
+    let request = json!({"jsonrpc":"2.0","id":4,"method":"tools/list"});
+    let wrong = Box::pin(mcp_at(app, "/integration/mcp", &request))
+        .await
+        .unwrap();
     assert!(wrong.get("error").is_some());
 }
 
@@ -477,29 +500,9 @@ async fn virtual_catalogs_preserve_collisions_and_track_forward_removal() {
 async fn virtual_calls_enforce_both_namespace_policies_after_resolution() {
     let app = build_app();
     register_tool(&app, "weather");
-    assert_eq!(
-        manage(
-            &app,
-            "POST",
-            "/api/v1/namespaces",
-            Some(r#"{"name":"integration","members":["default"]}"#)
-        )
-        .await
-        .0,
-        200
-    );
+    create_integration_namespace(&app, &["default"]).await;
     for denied_scope in ["default", "integration"] {
-        let policy = json!({"policy":{"rules":[
-            {"id":"allow","effect":"allow","selectors":{"operation":"tools/call"}},
-            {"id":"deny","effect":"deny","selectors":{"operation":"tools/call","namespace":denied_scope}}
-        ]}}).to_string();
-        let (status, activation) =
-            manage(&app, "PUT", "/api/v1/action-policies", Some(&policy)).await;
-        assert_eq!(status, 200, "{activation}");
-        let revision = activation["data"]["revision"]["id"]
-            .as_u64()
-            .unwrap()
-            .to_string();
+        let revision = activate_scope_denial(&app, denied_scope).await;
         let response = mcp_at(&app, "/virtual-ns/integration/mcp", &json!({
             "jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"default/weather","arguments":{}}
         })).await.unwrap();
@@ -517,6 +520,20 @@ async fn virtual_calls_enforce_both_namespace_policies_after_resolution() {
             assert_eq!(event["attributes"]["virtual_namespace"], "integration");
         }
     }
+}
+
+/// Allow every call except in `denied_scope`, and return the revision id.
+async fn activate_scope_denial(app: &App, denied_scope: &str) -> String {
+    let policy = json!({"policy":{"rules":[
+        {"id":"allow","effect":"allow","selectors":{"operation":"tools/call"}},
+        {"id":"deny","effect":"deny","selectors":{"operation":"tools/call","namespace":denied_scope}}
+    ]}}).to_string();
+    let (status, activation) = manage(app, "PUT", "/api/v1/action-policies", Some(&policy)).await;
+    assert_eq!(status, 200, "{activation}");
+    activation["data"]["revision"]["id"]
+        .as_u64()
+        .unwrap()
+        .to_string()
 }
 
 async fn listed_tools(app: &App) -> Vec<String> {
@@ -676,10 +693,10 @@ impl PersistenceBackend for MemoryRegistry {
     }
 }
 
-#[test]
-fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data() {
-    // Nothing listens on port 9, so each startup discovery fails fast.
-    let snapshot = json!({
+/// A restored API forward with three tools. Nothing listens on port 9, so
+/// each startup discovery fails fast.
+fn restored_snapshot() -> Value {
+    json!({
         "forwards": [{"name": "from-api", "address": "http://127.0.0.1:9/mcp"}],
         "tools": [
             {"name": "stale", "description": "", "uri": "u", "type": "mcp-forward",
@@ -689,13 +706,16 @@ fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data()
             {"name": "orphan-off", "description": "", "uri": "u", "type": "mcp-forward",
              "inputSchema": {"type": "object"}, "forwardId": "removed", "enabled": false}
         ]
-    });
-    let backend = Arc::new(MemoryRegistry(std::sync::Mutex::new(snapshot)));
+    })
+}
+
+/// Start with a `from-config` forward and the restored registry.
+fn build_with_registry_backend(backend: Arc<MemoryRegistry>) -> App {
     let config: serde_yaml::Value =
         serde_yaml::from_str("forwards: [{name: from-config, address: 'http://127.0.0.1:9/mcp'}]")
             .unwrap();
     let pipeline = wanaku_server::load_config(None).expect("embedded pipeline configuration");
-    let app = App::build(
+    App::build(
         &AppSettings {
             pipeline: &pipeline,
             wanaku_config: Some(&config),
@@ -704,13 +724,19 @@ fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data()
         },
         AppResources {
             persistence: AppPersistence {
-                registry: Some(backend.clone()),
+                registry: Some(backend),
                 ..AppPersistence::default()
             },
             broker: Arc::new(CredentialBroker::new(ResolverRegistry::new())),
         },
     )
-    .expect("application assembles");
+    .expect("application assembles")
+}
+
+#[test]
+fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data() {
+    let backend = Arc::new(MemoryRegistry(std::sync::Mutex::new(restored_snapshot())));
+    let app = build_with_registry_backend(backend.clone());
 
     let from_config = app.registry.get_forward("from-config").unwrap();
     assert!(from_config.is_static);
@@ -736,6 +762,11 @@ fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data()
     app.registry
         .flush_persistence(std::time::Duration::from_secs(5))
         .unwrap();
+    assert_saved_names(&backend);
+}
+
+/// Only the API forward and the disabled tool of a live forward are saved.
+fn assert_saved_names(backend: &MemoryRegistry) {
     let saved = backend.0.lock().unwrap().clone();
     let names = |kind: &str| -> Vec<Value> {
         saved[kind]
@@ -783,25 +814,30 @@ async fn assembled_mcp_audits_each_execution_with_a_server_owned_key() {
         let correlation = route["correlation_id"].as_str().unwrap();
         assert!(correlations.insert(correlation.to_owned()));
         assert_eq!(route["request_id"], inbound.unwrap_or(correlation));
-        let (status, timeline) = manage(
-            &app,
-            "GET",
-            &format!("/api/v1/audit/events?correlation_id={correlation}"),
-            None,
-        )
-        .await;
-        assert_eq!(status, 200);
-        let steps = timeline["data"]["events"].as_array().unwrap();
-        assert_eq!(steps.len(), 3, "{steps:?}");
-        assert_eq!(steps[1]["filter"], "wanaku_evaluator");
-        assert_eq!(steps[1]["attributes"]["effective_action"], "pass");
-        assert_eq!(steps[2]["attributes"]["policy_decision"], "explicit_allow");
-        assert_eq!(steps[2]["conversation_id"], "shared-conversation");
-        for step in steps {
-            assert_eq!(step["stream_id"], correlation);
-            assert_eq!(step["attributes"]["execution_correlated"], true);
-            assert_eq!(step["request_id"], inbound.unwrap_or(correlation));
-        }
+        assert_execution_timeline(&app, correlation, inbound).await;
+    }
+}
+
+/// The routing, evaluator, and policy steps share the server-owned key.
+async fn assert_execution_timeline(app: &App, correlation: &str, inbound: Option<&str>) {
+    let (status, timeline) = manage(
+        app,
+        "GET",
+        &format!("/api/v1/audit/events?correlation_id={correlation}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let steps = timeline["data"]["events"].as_array().unwrap();
+    assert_eq!(steps.len(), 3, "{steps:?}");
+    assert_eq!(steps[1]["filter"], "wanaku_evaluator");
+    assert_eq!(steps[1]["attributes"]["effective_action"], "pass");
+    assert_eq!(steps[2]["attributes"]["policy_decision"], "explicit_allow");
+    assert_eq!(steps[2]["conversation_id"], "shared-conversation");
+    for step in steps {
+        assert_eq!(step["stream_id"], correlation);
+        assert_eq!(step["attributes"]["execution_correlated"], true);
+        assert_eq!(step["request_id"], inbound.unwrap_or(correlation));
     }
 }
 
@@ -812,16 +848,7 @@ async fn assembled_mcp_audits_terminal_rejections_without_request_values() {
         ("unsupported", "native", "unsupported_target_type"),
         ("unowned", "mcp-forward", "missing_forward_provenance"),
     ] {
-        app.registry.register_tool(serde_json::from_value(json!({
-            "name":name,"description":"test","uri":name,"type":kind,"inputSchema":{"type":"object"}
-        })).unwrap());
-        let location = format!("test://resources/{name}");
-        app.registry.register_resource(
-            serde_json::from_value(json!({
-                "name":name,"location":location,"type":kind,
-            }))
-            .unwrap(),
-        );
+        let location = register_unroutable_targets(&app, name, kind);
         for (method, params) in [
             ("tools/call", json!({"name":name,"arguments":{}})),
             ("resources/read", json!({"uri":location})),
@@ -838,6 +865,29 @@ async fn assembled_mcp_audits_terminal_rejections_without_request_values() {
             assert_eq!(events[0]["target"], name);
         }
     }
+    assert_not_found_audits_omit_request_values(&app).await;
+}
+
+/// Register a tool and a resource of `kind` that routing cannot execute,
+/// and return the resource location.
+fn register_unroutable_targets(app: &App, name: &str, kind: &str) -> String {
+    app.registry.register_tool(
+        serde_json::from_value(json!({
+            "name":name,"description":"test","uri":name,"type":kind,"inputSchema":{"type":"object"}
+        }))
+        .unwrap(),
+    );
+    let location = format!("test://resources/{name}");
+    app.registry.register_resource(
+        serde_json::from_value(json!({
+            "name":name,"location":location,"type":kind,
+        }))
+        .unwrap(),
+    );
+    location
+}
+
+async fn assert_not_found_audits_omit_request_values(app: &App) {
     for (method, params) in [
         ("prompts/get", json!({"name":"unknown-prompt"})),
         (
@@ -845,14 +895,10 @@ async fn assembled_mcp_audits_terminal_rejections_without_request_values() {
             json!({"uri":"test://resources/private-request-value"}),
         ),
     ] {
-        let response = mcp(
-            &app,
-            &json!({"jsonrpc":"2.0","id":7,"method":method,"params":params}),
-        )
-        .await
-        .unwrap();
+        let request = json!({"jsonrpc":"2.0","id":7,"method":method,"params":params});
+        let response = Box::pin(mcp(app, &request)).await.unwrap();
         assert_eq!(response["error"]["data"]["kind"], "not_found");
-        let events = audit_events(&app).await;
+        let events = audit_events(app).await;
         assert_eq!(
             events[0]["attributes"]["error_category"],
             "target_not_found"
