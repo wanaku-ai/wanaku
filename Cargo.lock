@@ -6401,7 +6401,6 @@ dependencies = [
  "tokio",
  "tracing",
  "utoipa",
- "wanaku-infra",
  "wanaku-types",
  "yaml_serde",
  "zip",
