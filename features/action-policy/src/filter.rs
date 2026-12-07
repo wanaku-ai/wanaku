@@ -47,10 +47,6 @@ impl ActionPolicyFilter {
         let id = wanaku_filters::response::json_rpc_id_from_metadata(
             ctx.get_metadata(wanaku_filters::MCP_ID_KEY),
         );
-        let concrete = ctx
-            .get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
-            .unwrap_or(DEFAULT_NAMESPACE);
-        let virtual_namespace = ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY);
         let governance = ctx
             .extensions
             .get::<GovernanceConfig>()
@@ -58,26 +54,43 @@ impl ActionPolicyFilter {
             .unwrap_or_default();
         let state = ctx.extensions.get::<ActionPolicyState>();
         let snapshot = state.map_or(PolicySnapshot::Invalid, ActionPolicyState::snapshot);
-        let mut outcome = FilterAction::Continue;
-        for namespace in std::iter::once(concrete).chain(virtual_namespace) {
-            let posture = governance.resolve(namespace);
-            if posture.mode == EnforcementMode::Disabled {
-                tracing::warn!(namespace, "governance is disabled for namespace");
-                continue;
-            }
-            let action = evaluate_snapshot_in_scope(
-                ctx,
-                body.as_ref(),
-                snapshot.clone(),
-                (&posture, namespace),
-                &id,
-            );
-            if !matches!(action, FilterAction::Continue) {
-                outcome = action;
-            }
-        }
-        Ok(outcome)
+        Ok(evaluate_namespaces(
+            ctx,
+            body.as_ref(),
+            &snapshot,
+            &governance,
+            &id,
+        ))
     }
+}
+
+/// Evaluates the request in its concrete namespace and, when present, its virtual namespace.
+/// The last non-continue action wins.
+fn evaluate_namespaces(
+    ctx: &HttpFilterContext<'_>,
+    body: Option<&Bytes>,
+    snapshot: &PolicySnapshot,
+    governance: &GovernanceConfig,
+    id: &serde_json::Value,
+) -> FilterAction {
+    let concrete = ctx
+        .get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
+        .unwrap_or(DEFAULT_NAMESPACE);
+    let virtual_namespace = ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY);
+    let mut outcome = FilterAction::Continue;
+    for namespace in std::iter::once(concrete).chain(virtual_namespace) {
+        let posture = governance.resolve(namespace);
+        if posture.mode == EnforcementMode::Disabled {
+            tracing::warn!(namespace, "governance is disabled for namespace");
+            continue;
+        }
+        let action =
+            evaluate_snapshot_in_scope(ctx, body, snapshot.clone(), (&posture, namespace), id);
+        if !matches!(action, FilterAction::Continue) {
+            outcome = action;
+        }
+    }
+    outcome
 }
 
 #[cfg(test)]
@@ -118,49 +131,32 @@ fn evaluate_snapshot_in_scope(
             );
             return apply_no_match(posture, id);
         }
-        PolicySnapshot::Invalid => {
-            record_simple_decision(
-                audit.as_ref(),
-                body,
-                AuditDecision::Error,
-                INVALID_POLICY_REASON_CODE,
-                INVALID_POLICY_MESSAGE,
-            );
-            return apply_failure(posture, id);
-        }
+        PolicySnapshot::Invalid => return policy_unavailable(audit.as_ref(), body, posture, id),
     };
     let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
-        record_simple_decision(
-            audit.as_ref(),
-            body,
-            AuditDecision::Error,
-            INVALID_POLICY_REASON_CODE,
-            INVALID_POLICY_MESSAGE,
-        );
-        return apply_failure(posture, id);
+        return policy_unavailable(audit.as_ref(), body, posture, id);
     };
     evaluate_request_impl(
         audit.as_ref(),
-        RequestEvaluation {
-            method: ctx
-                .get_metadata("a2a.method")
-                .or_else(|| ctx.get_metadata(wanaku_filters::MCP_METHOD_KEY))
-                .unwrap_or_default(),
-            namespace,
-            concrete_namespace: ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
-            selected_tool: ctx
-                .extensions
-                .get::<wanaku_types::wasm::ResolvedTool>()
-                .map(|selected| &selected.0),
-            selected_resource: ctx.extensions.get::<ResourceResolution>(),
-            body,
-            policy: active.policy(),
-            posture,
-            registry,
-            id,
-            agent: ctx.get_metadata("wanaku.a2a.agent"),
-        },
+        RequestEvaluation::from_context(ctx, scope, body, (active.policy(), registry), id),
     )
+}
+
+/// Records an unavailable policy and applies the failure posture.
+fn policy_unavailable(
+    audit: Option<&DecisionAuditContext<'_>>,
+    body: Option<&Bytes>,
+    posture: &GovernancePosture,
+    id: &serde_json::Value,
+) -> FilterAction {
+    record_simple_decision(
+        audit,
+        body,
+        AuditDecision::Error,
+        INVALID_POLICY_REASON_CODE,
+        INVALID_POLICY_MESSAGE,
+    );
+    apply_failure(posture, id)
 }
 
 fn governed_method<'a>(ctx: &'a HttpFilterContext<'_>) -> Option<&'a str> {
@@ -186,6 +182,34 @@ struct RequestEvaluation<'a> {
     concrete_namespace: Option<&'a str>,
     selected_tool: Option<&'a wanaku_types::registry::ToolEntry>,
     selected_resource: Option<&'a ResourceResolution>,
+}
+
+impl<'a> RequestEvaluation<'a> {
+    /// Builds the evaluation input of one namespace from the request context.
+    fn from_context(
+        ctx: &'a HttpFilterContext<'_>,
+        (posture, namespace): (&'a GovernancePosture, &'a str),
+        body: Option<&'a Bytes>,
+        (policy, registry): (&'a crate::CompiledPolicy, &'a RuntimeRegistry),
+        id: &'a serde_json::Value,
+    ) -> Self {
+        Self {
+            method: governed_method(ctx).unwrap_or_default(),
+            namespace,
+            concrete_namespace: ctx.get_metadata(wanaku_types::NAMESPACE_METADATA_KEY),
+            selected_tool: ctx
+                .extensions
+                .get::<wanaku_types::wasm::ResolvedTool>()
+                .map(|selected| &selected.0),
+            selected_resource: ctx.extensions.get::<ResourceResolution>(),
+            body,
+            policy,
+            posture,
+            registry,
+            id,
+            agent: ctx.get_metadata("wanaku.a2a.agent"),
+        }
+    }
 }
 
 struct DecisionAuditContext<'a> {
@@ -248,11 +272,10 @@ fn evaluate_request_impl(
         id,
         ..
     } = input;
-    let Ok(view) = McpRequestView::parse(body) else {
-        record_malformed_decision(audit_ctx, body, namespace, method);
-        return policy_error(id, INVALID_ACTION_REASON_CODE, INVALID_ACTION_MESSAGE);
-    };
-    let Ok(context) = scoped_action_context(&input, &view) else {
+    let context = McpRequestView::parse(body)
+        .ok()
+        .and_then(|view| scoped_action_context(&input, &view).ok());
+    let Some(context) = context else {
         record_malformed_decision(audit_ctx, body, namespace, method);
         return policy_error(id, INVALID_ACTION_REASON_CODE, INVALID_ACTION_MESSAGE);
     };
@@ -268,7 +291,16 @@ fn evaluate_request_impl(
         );
         return FilterAction::Continue;
     }
-    match &decision {
+    enforce_decision(&decision, posture, id)
+}
+
+/// The traffic action for a policy decision in an enforcing posture.
+fn enforce_decision(
+    decision: &PolicyDecision,
+    posture: &GovernancePosture,
+    id: &serde_json::Value,
+) -> FilterAction {
+    match decision {
         PolicyDecision::ExplicitDeny { .. } => policy_error(
             id,
             decision
@@ -309,18 +341,29 @@ fn scoped_action_context(
         context = context.with_target_name(agent);
     }
     if input.namespace != concrete {
-        if let Some(target) = context.target_name().map(str::to_owned) {
-            context = context.with_target_name(format!("{concrete}/{target}"));
-        }
-        if input.method == RESOURCES_READ {
-            context = context.with_uri(format!(
-                "wanaku://{concrete}/{}",
-                view.resource_read()?.uri()
-            ));
-        }
-        context = context.with_namespace(input.namespace);
+        context = qualify_for_virtual_namespace(context, input, view, concrete)?;
     }
     Ok(context)
+}
+
+/// Qualifies the target and resource URI with the concrete namespace, and evaluates
+/// the action in the virtual namespace.
+fn qualify_for_virtual_namespace(
+    mut context: ActionContext,
+    input: &RequestEvaluation<'_>,
+    view: &McpRequestView,
+    concrete: &str,
+) -> Result<ActionContext, RequestViewError> {
+    if let Some(target) = context.target_name().map(str::to_owned) {
+        context = context.with_target_name(format!("{concrete}/{target}"));
+    }
+    if input.method == RESOURCES_READ {
+        context = context.with_uri(format!(
+            "wanaku://{concrete}/{}",
+            view.resource_read()?.uri()
+        ));
+    }
+    Ok(context.with_namespace(input.namespace))
 }
 
 fn record_malformed_decision(
@@ -350,31 +393,7 @@ fn record_policy_decision(
     input: &RequestEvaluation<'_>,
     decision: &PolicyDecision,
 ) {
-    let (outcome, reason_code, explanation) = match decision {
-        PolicyDecision::ExplicitDeny { reason, .. } => {
-            (AuditDecision::Block, reason.reason_code(), reason.message())
-        }
-        PolicyDecision::ExplicitAllow { .. } => (
-            AuditDecision::Allow,
-            ACTION_POLICY_ALLOWED_REASON_CODE,
-            ACTION_POLICY_ALLOWED_MESSAGE,
-        ),
-        PolicyDecision::NoMatch => (
-            no_match_audit_decision(input.posture),
-            NO_MATCH_REASON_CODE,
-            NO_MATCH_MESSAGE,
-        ),
-        PolicyDecision::PolicyUnavailable => (
-            AuditDecision::Error,
-            INVALID_POLICY_REASON_CODE,
-            INVALID_POLICY_MESSAGE,
-        ),
-        PolicyDecision::PolicyInvalid => (
-            AuditDecision::Error,
-            INVALID_POLICY_REASON_CODE,
-            INVALID_POLICY_MESSAGE,
-        ),
-    };
+    let (outcome, reason_code, explanation) = decision_outcome(decision, input.posture);
     let mut event = AuditEvent::new(
         AuditCategory::Decision,
         outcome,
@@ -391,59 +410,87 @@ fn record_policy_decision(
         serde_json::json!(enforcement_action(input.posture, decision)),
     );
     if let Some(details) = decision.details() {
-        event.attributes.insert(
-            "matched_rules".to_owned(),
-            serde_json::json!(
-                details
-                    .matched_rules()
-                    .iter()
-                    .map(|rule| serde_json::json!({
-                        "rule_id": rule.rule_id(),
-                        "reason_code": rule.reason_code().unwrap_or(match rule.effect() {
-                            crate::Effect::Allow => ACTION_POLICY_ALLOWED_REASON_CODE,
-                            crate::Effect::Deny => crate::DEFAULT_DENY_REASON_CODE,
-                        }),
-                    }))
-                    .collect::<Vec<_>>()
-            ),
-        );
-        event.attributes.insert(
-            "matched_rule_ids".to_owned(),
-            serde_json::json!(
-                details
-                    .matched_rules()
-                    .iter()
-                    .map(|rule| rule.rule_id())
-                    .collect::<Vec<_>>()
-            ),
-        );
-        event.attributes.insert(
-            "deny_rule_ids".to_owned(),
-            serde_json::json!(
-                details
-                    .matched_rules()
-                    .iter()
-                    .filter(|rule| rule.effect() == crate::Effect::Deny)
-                    .map(|rule| rule.rule_id())
-                    .collect::<Vec<_>>()
-            ),
-        );
-        event.attributes.insert(
-            "deny_reason_codes".to_owned(),
-            serde_json::json!(
-                details
-                    .matched_rules()
-                    .iter()
-                    .filter(|rule| rule.effect() == crate::Effect::Deny)
-                    .map(|rule| {
-                        rule.reason_code()
-                            .unwrap_or(crate::DEFAULT_DENY_REASON_CODE)
-                    })
-                    .collect::<Vec<_>>()
-            ),
-        );
+        add_rule_attributes(&mut event, details.matched_rules());
     }
     record_event(audit, input.body, Some(input.namespace), event);
+}
+
+/// The audit outcome, reason code and explanation of a policy decision.
+fn decision_outcome<'a>(
+    decision: &'a PolicyDecision,
+    posture: &GovernancePosture,
+) -> (AuditDecision, &'a str, &'a str) {
+    match decision {
+        PolicyDecision::ExplicitDeny { reason, .. } => {
+            (AuditDecision::Block, reason.reason_code(), reason.message())
+        }
+        PolicyDecision::ExplicitAllow { .. } => (
+            AuditDecision::Allow,
+            ACTION_POLICY_ALLOWED_REASON_CODE,
+            ACTION_POLICY_ALLOWED_MESSAGE,
+        ),
+        PolicyDecision::NoMatch => (
+            no_match_audit_decision(posture),
+            NO_MATCH_REASON_CODE,
+            NO_MATCH_MESSAGE,
+        ),
+        PolicyDecision::PolicyUnavailable => (
+            AuditDecision::Error,
+            INVALID_POLICY_REASON_CODE,
+            INVALID_POLICY_MESSAGE,
+        ),
+        PolicyDecision::PolicyInvalid => (
+            AuditDecision::Error,
+            INVALID_POLICY_REASON_CODE,
+            INVALID_POLICY_MESSAGE,
+        ),
+    }
+}
+
+/// Adds the matched and deny rules of a decision to its audit event.
+fn add_rule_attributes(event: &mut AuditEvent, rules: &[crate::MatchedRule]) {
+    let deny_rules = || {
+        rules
+            .iter()
+            .filter(|rule| rule.effect() == crate::Effect::Deny)
+    };
+    event
+        .attributes
+        .insert("matched_rules".to_owned(), matched_rules_json(rules));
+    event.attributes.insert(
+        "matched_rule_ids".to_owned(),
+        serde_json::json!(rules.iter().map(|rule| rule.rule_id()).collect::<Vec<_>>()),
+    );
+    event.attributes.insert(
+        "deny_rule_ids".to_owned(),
+        serde_json::json!(deny_rules().map(|rule| rule.rule_id()).collect::<Vec<_>>()),
+    );
+    event.attributes.insert(
+        "deny_reason_codes".to_owned(),
+        serde_json::json!(
+            deny_rules()
+                .map(|rule| rule
+                    .reason_code()
+                    .unwrap_or(crate::DEFAULT_DENY_REASON_CODE))
+                .collect::<Vec<_>>()
+        ),
+    );
+}
+
+/// Each matched rule with its reason code, or the default code of its effect.
+fn matched_rules_json(rules: &[crate::MatchedRule]) -> serde_json::Value {
+    serde_json::json!(
+        rules
+            .iter()
+            .map(|rule| serde_json::json!({
+                "rule_id": rule.rule_id(),
+                "reason_code": rule.reason_code().unwrap_or(match rule.effect() {
+                    crate::Effect::Allow => ACTION_POLICY_ALLOWED_REASON_CODE,
+                    crate::Effect::Deny => crate::DEFAULT_DENY_REASON_CODE,
+                }),
+            }))
+            .collect::<Vec<_>>()
+    )
 }
 
 const fn policy_decision_label(decision: &PolicyDecision) -> &'static str {
@@ -517,6 +564,27 @@ fn record_event(
     mut event: AuditEvent,
 ) {
     event.namespace = namespace.map(str::to_owned);
+    add_scope_attributes(&mut event, audit);
+    event.filter = Some("wanaku_action_policy".to_owned());
+    event.target_type = target_type(&event.operation).map(str::to_owned);
+    event.policy_revision.clone_from(&audit.policy_revision);
+    event.target = audit.target.map(str::to_owned);
+    wanaku_types::audit::add_mcp_request_context_with_id(
+        &mut event,
+        body.map(bytes::Bytes::as_ref),
+        audit.request_id,
+    );
+    if let Some(execution) = audit.execution {
+        execution.attach(&mut event, audit.request_id);
+    }
+    if crate::a2a::is_supported_method(&event.operation) {
+        add_a2a_attributes(&mut event, audit, body);
+    }
+    audit.store.record(event);
+}
+
+/// Adds the handler ancestry and the virtual namespace scope to an audit event.
+fn add_scope_attributes(event: &mut AuditEvent, audit: &DecisionAuditContext<'_>) {
     if let Some(invocation) = audit
         .invocation
         .filter(|context| !context.ancestry().is_empty())
@@ -536,28 +604,20 @@ fn record_event(
             serde_json::json!(audit.concrete_namespace),
         );
     }
-    event.filter = Some("wanaku_action_policy".to_owned());
-    event.target_type = target_type(&event.operation).map(str::to_owned);
-    event.policy_revision.clone_from(&audit.policy_revision);
-    event.target = audit.target.map(str::to_owned);
-    wanaku_types::audit::add_mcp_request_context_with_id(
-        &mut event,
-        body.map(bytes::Bytes::as_ref),
-        audit.request_id,
-    );
-    if let Some(execution) = audit.execution {
-        execution.attach(&mut event, audit.request_id);
+}
+
+fn add_a2a_attributes(
+    event: &mut AuditEvent,
+    audit: &DecisionAuditContext<'_>,
+    body: Option<&Bytes>,
+) {
+    event.protocol = "a2a".to_owned();
+    if let Some(version) = audit.a2a_version {
+        event
+            .attributes
+            .insert("a2a_version".to_owned(), serde_json::json!(version));
     }
-    if crate::a2a::is_supported_method(&event.operation) {
-        event.protocol = "a2a".to_owned();
-        if let Some(version) = audit.a2a_version {
-            event
-                .attributes
-                .insert("a2a_version".to_owned(), serde_json::json!(version));
-        }
-        add_a2a_task_context(&mut event, body);
-    }
-    audit.store.record(event);
+    add_a2a_task_context(event, body);
 }
 
 fn add_a2a_task_context(event: &mut AuditEvent, body: Option<&Bytes>) {
