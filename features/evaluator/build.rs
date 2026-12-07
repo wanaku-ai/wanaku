@@ -1,10 +1,6 @@
 use std::path::Path;
 use std::process::Command;
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "build script with sequential WASM compilation steps"
-)]
 fn main() {
     let actions_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../actions");
     let dist_dir = actions_dir.join("dist");
@@ -33,36 +29,38 @@ fn main() {
             continue;
         }
 
-        eprintln!("Compiling WASM action: {crate_name}");
+        compile_action(&crate_dir, crate_name, output_name, &output);
+    }
+}
 
-        let status = Command::new("cargo")
-            .arg("component")
-            .arg("build")
-            .arg("--release")
-            .current_dir(&crate_dir)
-            .env("HOME", std::env::temp_dir())
-            .status();
+fn compile_action(crate_dir: &Path, crate_name: &str, output_name: &str, output: &Path) {
+    eprintln!("Compiling WASM action: {crate_name}");
 
-        match status {
-            Ok(s) if s.success() => {
-                let built = crate_dir
-                    .join("target/wasm32-wasip1/release")
-                    .join(output_name);
-                if built.exists() {
-                    std::fs::copy(&built, &output).ok();
-                }
+    let status = Command::new("cargo")
+        .arg("component")
+        .arg("build")
+        .arg("--release")
+        .current_dir(crate_dir)
+        .env("HOME", std::env::temp_dir())
+        .status();
+
+    match status {
+        Ok(s) if s.success() => {
+            let built = crate_dir
+                .join("target/wasm32-wasip1/release")
+                .join(output_name);
+            if built.exists() {
+                std::fs::copy(&built, output).ok();
             }
-            Ok(s) => {
-                println!(
-                    "cargo:warning=Failed to compile {crate_name}: exit code {}",
-                    s.code().unwrap_or(-1)
-                );
-            }
-            Err(e) => {
-                println!(
-                    "cargo:warning=cargo-component not available ({e}), skipping {crate_name}"
-                );
-            }
+        }
+        Ok(s) => {
+            println!(
+                "cargo:warning=Failed to compile {crate_name}: exit code {}",
+                s.code().unwrap_or(-1)
+            );
+        }
+        Err(e) => {
+            println!("cargo:warning=cargo-component not available ({e}), skipping {crate_name}");
         }
     }
 }
