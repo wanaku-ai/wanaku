@@ -123,40 +123,36 @@ fn validates_reason_code_and_metadata_keys() {
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "matcher behavior matrix")]
-fn compiles_exact_glob_and_literal_uri_prefix_matchers() -> Result<(), Box<dyn std::error::Error>> {
-    let mut first = rule("matchers");
-    first.selectors.target_name = Some(MatchExpression {
+fn compiles_target_name_glob_matcher() -> Result<(), Box<dyn std::error::Error>> {
+    let mut candidate = rule("glob-name");
+    candidate.selectors.target_name = Some(MatchExpression {
         matcher: MatchKind::Glob,
         value: "report-??-\\*".to_owned(),
     });
-    first.selectors.uri = Some(MatchExpression {
+    let compiled = ActionPolicy {
+        rules: vec![candidate],
+    }
+    .compile()?;
+    let matcher = compiled.rules()[0].target_name();
+    assert!(matcher.is_some_and(|matcher| matcher.matches("report-ab-*")));
+    assert!(!matcher.is_some_and(|matcher| matcher.matches("report-a-*")));
+    Ok(())
+}
+
+#[test]
+fn compiles_literal_uri_prefix_matcher() -> Result<(), Box<dyn std::error::Error>> {
+    let mut candidate = rule("uri-prefix");
+    candidate.selectors.uri = Some(MatchExpression {
         matcher: MatchKind::Prefix,
         value: "file:///safe/%2e%2e/".to_owned(),
     });
-    let compiled = ActionPolicy { rules: vec![first] }.compile()?;
-    let compiled_rule = &compiled.rules()[0];
-
-    assert!(
-        compiled_rule
-            .target_name()
-            .is_some_and(|matcher| matcher.matches("report-ab-*"))
-    );
-    assert!(
-        !compiled_rule
-            .target_name()
-            .is_some_and(|matcher| matcher.matches("report-a-*"))
-    );
-    assert!(
-        compiled_rule
-            .uri()
-            .is_some_and(|matcher| matcher.matches("file:///safe/%2e%2e/item"))
-    );
-    assert!(
-        !compiled_rule
-            .uri()
-            .is_some_and(|matcher| matcher.matches("file:///safe/../item"))
-    );
+    let compiled = ActionPolicy {
+        rules: vec![candidate],
+    }
+    .compile()?;
+    let matcher = compiled.rules()[0].uri();
+    assert!(matcher.is_some_and(|matcher| matcher.matches("file:///safe/%2e%2e/item")));
+    assert!(!matcher.is_some_and(|matcher| matcher.matches("file:///safe/../item")));
     Ok(())
 }
 
