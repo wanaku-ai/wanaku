@@ -7,6 +7,7 @@ use praxis_filter::{
     BodyAccess, BodyMode, FilterAction, FilterError, HttpFilter, HttpFilterContext,
 };
 use wanaku_types::audit_redaction::AuditRedactor;
+use wanaku_types::authorization::ExternalAuthorization;
 use wanaku_types::correlation::{self, REQUEST_ID_ARG};
 use wanaku_types::interactions::{InMemoryInteractionStore, Interaction, InteractionOwner};
 
@@ -205,13 +206,15 @@ impl HttpFilter for InterceptFilter {
         let owner = self
             .conversation_namespace
             .as_deref()
-            .zip(ctx.peer_identity.as_deref());
+            .zip(ctx.extensions.get::<ExternalAuthorization>())
+            .filter(|(namespace, authorization)| authorization.permits(namespace));
         ctx.insert_filter_state(InterceptState {
             path,
             body: body_bytes,
             conversation_id,
-            owner: owner
-                .and_then(|(namespace, peer)| InteractionOwner::new(namespace, &peer.cert_digest)),
+            owner: owner.and_then(|(namespace, authorization)| {
+                InteractionOwner::new(namespace, authorization.principal())
+            }),
             start: Instant::now(),
             status: AtomicU16::new(0),
         });

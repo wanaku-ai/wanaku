@@ -29,20 +29,20 @@ pub struct Interaction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InteractionOwner {
     namespace: String,
-    principal: Vec<u8>,
+    principal: String,
 }
 
 impl InteractionOwner {
-    /// The principal must come from verified transport identity.
+    /// The principal must come from the trusted external authorization context.
     #[must_use]
-    pub fn new(namespace: &str, principal: &[u8]) -> Option<Self> {
+    pub fn new(namespace: &str, principal: &str) -> Option<Self> {
         crate::registry::validate_namespace_name(namespace).ok()?;
-        if principal.is_empty() {
+        if principal.trim().is_empty() {
             return None;
         }
         Some(Self {
             namespace: namespace.to_owned(),
-            principal: principal.to_vec(),
+            principal: principal.to_owned(),
         })
     }
 }
@@ -210,9 +210,9 @@ mod tests {
     #[test]
     fn get_by_conversation_id_filters() {
         let store = InMemoryInteractionStore::new(10);
-        let owner = InteractionOwner::new("tenant-a", b"alice").unwrap();
-        let other_actor = InteractionOwner::new("tenant-a", b"bob").unwrap();
-        let other_namespace = InteractionOwner::new("tenant-b", b"alice").unwrap();
+        let owner = InteractionOwner::new("tenant-a", "alice").unwrap();
+        let other_actor = InteractionOwner::new("tenant-a", "bob").unwrap();
+        let other_namespace = InteractionOwner::new("tenant-b", "alice").unwrap();
         for (record_owner, id, epoch_ms) in [
             (Some(&owner), "wk-abc", 1),
             (Some(&owner), "wk-xyz", 2),

@@ -1,10 +1,10 @@
 use super::{Bytes, EvaluatorFilter, EvaluatorState, make_filter_context, request};
 use praxis_filter::{FilterAction, FilterEntry, FilterPipeline, HttpFilterContext};
 use serde_json::{Value, json};
-use std::sync::Arc;
 use wanaku_feature_intercept::filter::InterceptFilter;
 use wanaku_filters::{McpIdFilter, NamespaceAuthorizationFilter, NamespaceFilter};
 use wanaku_infra::registry::RuntimeRegistry;
+use wanaku_types::authorization::ExternalAuthorization;
 use wanaku_types::correlation::REQUEST_ID_ARG;
 use wanaku_types::feature::{Feature, HttpContext};
 use wanaku_types::interactions::{
@@ -45,10 +45,10 @@ async fn virtual_catalog_resolves_only_qualified_members() {
             .try_register_namespace(serde_json::from_value(entry).unwrap())
             .unwrap();
     }
-    let pipeline = mcp_pipeline(Some("grants: {'01': ['virtual-ns/allowed', tenant-a]}"));
+    let pipeline = mcp_pipeline(true);
     let request = mcp_request("/virtual-ns/allowed/mcp");
     let mut ctx = make_filter_context(&request);
-    set_peer(&mut ctx, 1);
+    set_authorization(&mut ctx, "alice", ["virtual-ns/allowed", "tenant-a"]);
     ctx.extensions.insert(registry.clone());
     assert_route_continues(&pipeline, &mut ctx, None).await;
     let scope = AuthorizedScope::from_request(&ctx);
@@ -88,11 +88,11 @@ async fn virtual_catalog_resolves_only_qualified_members() {
 fn conversations() -> InMemoryInteractionStore {
     let interactions = InMemoryInteractionStore::new(10);
     for (namespace, principal, id, content) in [
-        ("tenant-a", &[1][..], "own", "authorized conversation text"),
-        ("tenant-a", &[2][..], "own", "foreign principal text"),
-        ("tenant-b", &[1][..], "own", "foreign namespace text"),
-        ("tenant-b", &[2][..], "foreign", "foreign conversation text"),
-        ("tenant-a", &[][..], "own", "legacy conversation text"),
+        ("tenant-a", "alice", "own", "authorized conversation text"),
+        ("tenant-a", "bob", "own", "foreign principal text"),
+        ("tenant-b", "alice", "own", "foreign namespace text"),
+        ("tenant-b", "bob", "foreign", "foreign conversation text"),
+        ("tenant-a", "", "own", "legacy conversation text"),
     ] {
         interactions.record_scoped(
             Interaction {
@@ -172,10 +172,12 @@ fn build_pipeline(filters: &str) -> FilterPipeline {
     FilterPipeline::build(&mut entries, &registry).unwrap()
 }
 
-fn mcp_pipeline(grants: Option<&str>) -> FilterPipeline {
-    let auth = grants.map_or_else(String::new, |grants| {
-        format!("- filter: wanaku_namespace_authorization\n  {grants}\n")
-    });
+fn mcp_pipeline(authorize: bool) -> FilterPipeline {
+    let auth = if authorize {
+        "- filter: wanaku_namespace_authorization\n"
+    } else {
+        ""
+    };
     build_pipeline(&format!(
         "- filter: mcp\n- filter: wanaku_mcp_id\n- filter: wanaku_namespace\n{auth}- filter: wanaku_evaluator"
     ))
@@ -191,13 +193,14 @@ fn mcp_request(path: &str) -> praxis_filter::Request {
     request
 }
 
-fn set_peer(ctx: &mut HttpFilterContext<'_>, digest: u8) {
-    ctx.downstream_tls = true;
-    ctx.peer_identity = Some(Arc::new(praxis_filter::TlsPeerIdentity {
-        cert_digest: vec![digest],
-        organization: None,
-        serial_number: None,
-    }));
+fn set_authorization<const N: usize>(
+    ctx: &mut HttpFilterContext<'_>,
+    principal: &str,
+    namespaces: [&str; N],
+) {
+    let authorization =
+        ExternalAuthorization::new(principal, namespaces.map(str::to_owned)).unwrap();
+    ctx.extensions.insert(authorization);
 }
 
 async fn list_tools(
@@ -227,13 +230,18 @@ async fn assert_route_continues(
     assert!(!matches!(action, FilterAction::Reject(_)));
 }
 
-async fn capture(store: &InMemoryInteractionStore, namespace: &str, text: &str) -> String {
+async fn capture(
+    store: &InMemoryInteractionStore,
+    namespace: &str,
+    granted_namespace: &str,
+    text: &str,
+) -> String {
     let pipeline = build_pipeline(&format!(
         "- filter: wanaku_intercept\n  conversation_namespace: {namespace}"
     ));
     let request = mcp_request("/v1/chat/completions");
     let mut ctx = make_filter_context(&request);
-    set_peer(&mut ctx, 1);
+    set_authorization(&mut ctx, "alice", [granted_namespace]);
     ctx.extensions.insert(store.clone());
     let mut body = Some(Bytes::from(
         json!({"messages": [{"role": "user", "content": text}]}).to_string(),
@@ -271,6 +279,7 @@ fn assert_prompt(request: &wiremock::Request, has_catalog: bool, has_history: bo
         "foreign duplicate description",
         "foreign tool description",
         "foreign namespace text",
+        "ungranted capture text",
     ] {
         assert!(!prompt.contains(marker), "LLM prompt exposed {marker}");
     }
@@ -279,19 +288,31 @@ fn assert_prompt(request: &wiremock::Request, has_catalog: bool, has_history: bo
 #[tokio::test]
 async fn namespace_authorization_stops_a_foreign_route_before_evaluation() {
     let (server, state) = llm_evaluator().await;
-    let pipeline = mcp_pipeline(Some("grants: {'01': [tenant-a]}"));
-    let request = mcp_request("/tenant-b/mcp");
-    let mut ctx = make_filter_context(&request);
-    set_peer(&mut ctx, 1);
-    ctx.extensions.insert(catalog());
-    ctx.extensions.insert(state);
-    ctx.extensions.insert(InMemoryInteractionStore::new(10));
+    let pipeline = mcp_pipeline(true);
+    let mut request = mcp_request("/tenant-b/mcp");
+    request.headers.insert(
+        "x-authenticated-principal",
+        http::HeaderValue::from_static("alice"),
+    );
+    request.headers.insert(
+        "x-authorized-namespaces",
+        http::HeaderValue::from_static("tenant-b"),
+    );
 
-    let FilterAction::Reject(response) = list_tools(&pipeline, &mut ctx, None).await else {
-        unreachable!("principal without a grant reached the routed namespace");
-    };
-    let response: Value = serde_json::from_slice(&response.body.unwrap()).unwrap();
-    assert_eq!(response["error"]["code"], -32001);
+    for has_authorization in [false, true] {
+        let mut ctx = make_filter_context(&request);
+        if has_authorization {
+            set_authorization(&mut ctx, "alice", ["tenant-a"]);
+        }
+        ctx.extensions.insert(catalog());
+        ctx.extensions.insert(state.clone());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        let FilterAction::Reject(response) = list_tools(&pipeline, &mut ctx, None).await else {
+            unreachable!("principal without a grant reached the routed namespace");
+        };
+        let response: Value = serde_json::from_slice(&response.body.unwrap()).unwrap();
+        assert_eq!(response["error"]["code"], -32001);
+    }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
@@ -300,21 +321,32 @@ async fn evaluator_only_receives_history_captured_for_its_scope() {
     let (server, state) = llm_evaluator().await;
     let registry = catalog();
     let store = InMemoryInteractionStore::new(10);
-    let owned = capture(&store, "tenant-a", "authorized conversation text").await;
-    let foreign = capture(&store, "tenant-b", "foreign namespace text").await;
-    let authorized = mcp_pipeline(Some("grants: {'01': [tenant-a], '02': [tenant-a]}"));
-    let unresolved = mcp_pipeline(None);
+    let owned = capture(
+        &store,
+        "tenant-a",
+        "tenant-a",
+        "authorized conversation text",
+    )
+    .await;
+    let foreign = capture(&store, "tenant-b", "tenant-b", "foreign namespace text").await;
+    let unowned = capture(&store, "tenant-a", "tenant-b", "ungranted capture text").await;
+    let authorized = mcp_pipeline(true);
+    let unresolved = mcp_pipeline(false);
     let request = mcp_request("/tenant-a/mcp");
     let cases = [
-        (&authorized, 1, &owned, true, true),
-        (&authorized, 2, &owned, true, false),
-        (&authorized, 1, &foreign, true, false),
-        (&unresolved, 1, &owned, false, false),
+        (&authorized, Some("alice"), &owned, true, true),
+        (&authorized, Some("bob"), &owned, true, false),
+        (&authorized, Some("alice"), &foreign, true, false),
+        (&authorized, Some("alice"), &unowned, true, false),
+        (&unresolved, None, &owned, false, false),
+        (&unresolved, Some("alice"), &owned, false, false),
     ];
 
-    for (pipeline, digest, id, _, _) in cases {
+    for (pipeline, principal, id, _, _) in cases {
         let mut ctx = make_filter_context(&request);
-        set_peer(&mut ctx, digest);
+        if let Some(principal) = principal {
+            set_authorization(&mut ctx, principal, ["tenant-a"]);
+        }
         ctx.extensions.insert(registry.clone());
         ctx.extensions.insert(state.clone());
         ctx.extensions.insert(store.clone());
@@ -339,7 +371,7 @@ fn wasm_processor_reads_only_authorized_context() {
     let result = processor
         .evaluate(
             ExecutionContext {
-                scope: AuthorizedScope::new(Some("tenant-a"), Some(&[1])),
+                scope: AuthorizedScope::new(Some("tenant-a"), Some("alice")),
                 copy_grant: None,
                 registry: catalog(),
                 interactions: conversations(),

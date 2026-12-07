@@ -26,7 +26,7 @@ impl AuthorizedScope {
         };
         Self {
             namespace: Some(authorization.namespace().to_owned()),
-            owner: InteractionOwner::new(authorization.namespace(), authorization.peer_digest()),
+            owner: InteractionOwner::new(authorization.namespace(), authorization.principal()),
             authorization: Some(authorization.clone()),
         }
     }
@@ -34,14 +34,14 @@ impl AuthorizedScope {
     /// Supply an authorized concrete scope to a test that exercises the engine directly.
     #[cfg(any(test, feature = "test-util"))]
     #[must_use]
-    pub fn new(namespace: Option<&str>, peer_digest: Option<&[u8]>) -> Self {
+    pub fn new(namespace: Option<&str>, principal: Option<&str>) -> Self {
         let namespace =
             namespace.filter(|name| wanaku_types::registry::validate_namespace_name(name).is_ok());
         Self {
             namespace: namespace.map(str::to_owned),
             owner: namespace
-                .zip(peer_digest)
-                .and_then(|(namespace, digest)| InteractionOwner::new(namespace, digest)),
+                .zip(principal)
+                .and_then(|(namespace, principal)| InteractionOwner::new(namespace, principal)),
             authorization: None,
         }
     }

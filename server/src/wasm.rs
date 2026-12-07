@@ -64,6 +64,10 @@ impl McpHostFactory for HostFactory {
             downstream_tls: ctx.downstream_tls,
             peer_identity: ctx.peer_identity.clone(),
             invoker: ctx.extensions.get::<Arc<dyn McpInvoker>>().cloned(),
+            external_authorization: ctx
+                .extensions
+                .get::<wanaku_types::authorization::ExternalAuthorization>()
+                .cloned(),
             identity: ctx
                 .extensions
                 .get::<praxis_filter::AuthenticatedIdentity>()
@@ -123,6 +127,7 @@ struct ScopedClient {
     peer_identity: Option<Arc<praxis_tls::TlsPeerIdentity>>,
     invoker: Option<Arc<dyn McpInvoker>>,
     identity: Option<praxis_filter::AuthenticatedIdentity>,
+    external_authorization: Option<wanaku_types::authorization::ExternalAuthorization>,
 }
 
 #[async_trait::async_trait]
@@ -262,6 +267,9 @@ impl ScopedClient {
         pipeline.prepare_extensions(&mut protocol.extensions);
         protocol.extensions.insert(self.invocation.clone());
         protocol.request_body_mode = pipeline.body_capabilities().request_body_mode;
+        if let Some(authorization) = &self.external_authorization {
+            protocol.extensions.insert(authorization.clone());
+        }
         if let Some(identity) = &self.identity {
             protocol.extensions.insert(identity.clone());
         }

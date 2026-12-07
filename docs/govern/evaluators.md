@@ -300,7 +300,7 @@ Happens at startup and on `PUT /api/v1/evaluators`. The engine uses **wasmtime**
 
 The engine builds the user prompt from:
 
-- **Conversation history** (up to 10 interactions owned by the request's verified peer in the resolved namespace)
+- **Conversation history** (up to 10 interactions owned by the request's external principal in the authorized namespace)
 - **Request details** (method, namespace, tool name, arguments)
 - **Available tools** (enabled tools in the resolved namespace for the LLM filter operation)
 
@@ -310,29 +310,29 @@ Your system prompt tells the LLM what to extract from that context. The engine s
 
 Catalog and history reads require a request-local namespace authorization decision. Route resolution alone supplies no evaluator data. Without a decision, catalog and history reads return empty results. A filtered tool response includes only enabled tools from the authorized catalog. Name matches are exact within the catalog.
 
-To authorize evaluator data, configure mTLS on the MCP listener. Add `wanaku_namespace_authorization` immediately after `wanaku_namespace` in the MCP pipeline configuration. Specify the lowercase hexadecimal SHA-256 digest of each verified leaf certificate and its allowed namespaces.
+Authentication and namespace authorization run in the external identity and gateway integration. Its trusted pipeline adapter inserts a `wanaku_types::authorization::ExternalAuthorization` value into the request extensions. Use a stable principal identifier that includes its issuer or security domain. Supply only the namespaces that the integration has authorized for that request.
+
+Add `wanaku_namespace_authorization` after the integration adapter and `wanaku_namespace` in the MCP pipeline. The filter has no grant configuration. It checks the routed namespace against the external decision and rejects requests that lack permission before evaluator execution.
 
 ```yaml
 - filter: wanaku_namespace
 - filter: wanaku_namespace_authorization
-  grants:
-    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef": [finance]
 ```
 
-The authorization filter rejects MCP requests without a matching grant before evaluator execution. The default pipeline omits this filter and supplies no evaluator catalog or history.
+The adapter must run before evaluator or intercept body hooks. An embedding integration can register the adapter with `App::build_with_filters`. The adapter is responsible for securing its gateway handoff. Evaluator authorization uses the typed extension. Raw request headers, body fields, and route metadata cannot grant access. The default pipeline supplies no evaluator catalog or history.
 
 A virtual request requires a grant for `virtual-ns/<group>` and the concrete member it selects. Virtual discovery requires grants for the group and all its current members. It exposes member tools through qualified names such as `member/tool`. A WASM processor can read that catalog through `list-tools` or `list-tools-in-namespace("virtual-ns/group")`. The virtual catalog grants neither conversation access nor access to individual member catalogs.
 
-Both LLM context and WASM history imports use the same ownership check. The stored namespace and verified downstream mTLS leaf certificate digest must match the MCP request. The conversation ID selects a conversation within that scope. Request headers and arguments cannot grant ownership. Wanaku has no namespace-to-conversation fallback.
+Both LLM context and WASM history imports use the same ownership check. The stored namespace and external principal must match the authorized MCP request. The conversation ID selects a conversation within that scope. Request headers and arguments cannot grant ownership. Wanaku has no namespace-to-conversation fallback.
 
-To enable history, configure client certificate verification on the inference and MCP listeners. Set `conversation_namespace` on the inference pipeline's intercept filter to the concrete MCP namespace for that pipeline.
+To enable history, run the external integration adapter in both pipelines. Set `conversation_namespace` on the inference intercept filter to the concrete MCP namespace for that pipeline.
 
 ```yaml
 - filter: wanaku_intercept
   conversation_namespace: finance
 ```
 
-Use a separate inference pipeline for each capture namespace. Use a distinct client certificate for each principal. The same verified certificate must be present on the inference and MCP requests. Interactions captured without a valid namespace or verified certificate remain unavailable to evaluators. Existing interactions without ownership data are also unavailable.
+Use a separate inference pipeline for each capture namespace. The integration must grant that namespace to the request principal before capture can assign ownership. Both requests must use the same principal identifier. Interactions captured without verified ownership remain unavailable to evaluators.
 
 The WASM registry imports read only the request catalog. `copy-tool-to-namespace` requires a concrete source namespace and enforce mode. Trusted pipeline code must supply a request-local `ToolCopyGrant` for the selected evaluator, source namespace, tool, and target namespace. The built-in pipelines deny copies. No YAML or management API setting grants a copy.
 

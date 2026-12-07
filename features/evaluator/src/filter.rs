@@ -1227,7 +1227,7 @@ mod tests {
         ctx.extensions.insert(state.clone());
         ctx.extensions.insert(registry.clone());
         ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "default");
-        authorize_test_peer(&mut ctx).await;
+        authorize_test_principal(&mut ctx).await;
         if let Some(evaluator) = grant_evaluator {
             ctx.extensions.insert(ToolCopyGrant {
                 evaluator: evaluator.to_owned(),
@@ -1257,14 +1257,16 @@ mod tests {
         (result, event)
     }
 
-    async fn authorize_test_peer(ctx: &mut HttpFilterContext<'_>) {
-        ctx.peer_identity = Some(std::sync::Arc::new(praxis_filter::TlsPeerIdentity {
-            cert_digest: vec![1],
-            organization: None,
-            serial_number: None,
-        }));
-        let config = serde_yaml::from_str("grants: { '01': [default] }").unwrap();
-        let filter = wanaku_filters::NamespaceAuthorizationFilter::from_config(&config).unwrap();
+    async fn authorize_test_principal(ctx: &mut HttpFilterContext<'_>) {
+        let authorization = wanaku_types::authorization::ExternalAuthorization::new(
+            "alice",
+            ["default".to_owned()],
+        )
+        .unwrap();
+        ctx.extensions.insert(authorization);
+        let filter =
+            wanaku_filters::NamespaceAuthorizationFilter::from_config(&serde_yaml::Value::Null)
+                .unwrap();
         assert!(matches!(
             filter.on_request_body(ctx, &mut None, true).await.unwrap(),
             FilterAction::Continue

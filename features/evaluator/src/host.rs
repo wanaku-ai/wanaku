@@ -218,7 +218,7 @@ mod tests {
 
     fn host_state() -> HostState {
         HostState {
-            scope: AuthorizedScope::new(Some(DEFAULT_NAMESPACE), Some(b"alice")),
+            scope: AuthorizedScope::new(Some(DEFAULT_NAMESPACE), Some("alice")),
             copy_grant: None,
             registry: RuntimeRegistry::new(),
             interactions: InMemoryInteractionStore::new(16),
@@ -459,7 +459,7 @@ mod tests {
                     {"role": "assistant", "content": "hello"},
                 ]),
             ),
-            InteractionOwner::new(DEFAULT_NAMESPACE, b"alice"),
+            InteractionOwner::new(DEFAULT_NAMESPACE, "alice"),
         );
 
         let history = state.get_history("wk-1".to_owned());
@@ -481,7 +481,7 @@ mod tests {
                     {"content": "no role"},
                 ]),
             ),
-            InteractionOwner::new(DEFAULT_NAMESPACE, b"alice"),
+            InteractionOwner::new(DEFAULT_NAMESPACE, "alice"),
         );
 
         let history = state.get_history("wk-1".to_owned());
@@ -496,8 +496,8 @@ mod tests {
         let messages = serde_json::json!([{"role": "user", "content": "foreign"}]);
         for owner in [
             None,
-            InteractionOwner::new(DEFAULT_NAMESPACE, b"bob"),
-            InteractionOwner::new("prod", b"alice"),
+            InteractionOwner::new(DEFAULT_NAMESPACE, "bob"),
+            InteractionOwner::new("prod", "alice"),
         ] {
             state
                 .interactions

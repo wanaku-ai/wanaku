@@ -82,6 +82,39 @@ bindings:
 "#;
 
 #[test]
+fn embedding_filter_is_available_to_the_assembled_pipeline() {
+    let mut pipeline = wanaku_server::load_config(None).unwrap();
+    let router = pipeline
+        .filter_chains
+        .iter_mut()
+        .find(|chain| chain.name == "mcp_router")
+        .unwrap();
+    router
+        .filters
+        .push(serde_yaml::from_str("filter: embedding_filter").unwrap());
+
+    App::build_with_filters(
+        &AppSettings {
+            pipeline: &pipeline,
+            wanaku_config: None,
+            governance: GovernanceConfig::default(),
+            plugins_dir: None,
+        },
+        AppResources {
+            persistence: AppPersistence::default(),
+            broker: Arc::new(CredentialBroker::new(ResolverRegistry::new())),
+        },
+        |registry| {
+            praxis_filter::register_filters!(
+                @register registry,
+                http "embedding_filter" => wanaku_filters::NamespaceFilter::from_config
+            );
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn startup_validates_connectors_with_brokerage_metadata_without_publishing() {
     let config = serde_yaml::from_str(CONNECTOR_CONFIG).unwrap();
     let app = assemble_app(Some(&config)).unwrap();
