@@ -303,21 +303,11 @@ async fn lifecycle() -> TestResult {
     assert_eq!(wrong_owner["data"]["forward"]["available"], false);
     assert_eq!(before, request_count(&server).await?);
 
-    Box::pin(assert_binding_updates(
-        &app,
-        &server,
-        &rotation,
-        &mut binding,
-    ))
-    .await?;
+    let updates = assert_binding_updates(&app, &server, &rotation, &mut binding);
+    Box::pin(updates).await?;
 
-    Box::pin(assert_delete_and_recreate(
-        &app,
-        &server,
-        &rotation,
-        &mut binding,
-    ))
-    .await
+    let recreate = assert_delete_and_recreate(&app, &server, &rotation, &mut binding);
+    Box::pin(recreate).await
 }
 
 #[tokio::test]
@@ -365,10 +355,6 @@ async fn gated_upstream() -> (MockServer, Arc<Notify>, mpsc::Sender<()>) {
 }
 
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "checks management state before and after the discovery race"
-)]
 async fn binding_update_discards_in_flight_authenticated_discovery() -> TestResult {
     let app = &app(Arc::new(AtomicUsize::new(0)))?;
     let (server, listing_started, release) = gated_upstream().await;

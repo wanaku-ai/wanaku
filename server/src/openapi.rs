@@ -1383,66 +1383,75 @@ mod tests {
         );
     }
 
+    /// Evaluator, action-policy, and plugin routes.
+    const GOVERNANCE_PATHS: [&str; 16] = [
+        "/api/v1/evaluators",
+        "/api/v1/evaluators/status",
+        "/api/v1/evaluators/llm-connections",
+        "/api/v1/evaluators/revisions",
+        "/api/v1/evaluators/revisions/active",
+        "/api/v1/evaluators/revisions/{id}",
+        "/api/v1/evaluators/revisions/{id}/activate",
+        "/api/v1/action-policies",
+        "/api/v1/action-policies/revisions",
+        "/api/v1/action-policies/revisions/active",
+        "/api/v1/action-policies/revisions/{id}",
+        "/api/v1/action-policies/revisions/{id}/activate",
+        "/api/v1/plugins",
+        "/api/v1/plugins/catalog",
+        "/api/v1/plugins/install",
+        "/api/v1/plugins/{id}/config",
+    ];
+
+    /// Plugin, evaluator, action-policy, error, and audit schemas.
+    const GOVERNANCE_SCHEMAS: [&str; 20] = [
+        "PluginManifest",
+        "PluginCatalogEntry",
+        "InstallPluginRequest",
+        "ConfigurePluginRequest",
+        "EvaluatorDef",
+        "OpaDef",
+        "EvaluatorStatus",
+        "EvaluatorReadiness",
+        "GovernanceMetric",
+        "UpdateEvaluatorsRequest",
+        "EvaluatorRevisionResponse",
+        "ActionPolicy",
+        "Predicate",
+        "UpdateActionPolicyRequest",
+        "ActionPolicyRevisionResponse",
+        "RevisionMetadata",
+        "ManagementErrorResponse",
+        "AuditEvent",
+        "AuditPage",
+        "AuditHealth",
+    ];
+
+    fn assert_has_schemas(value: &serde_json::Value, names: &[&str]) {
+        let schemas = value
+            .pointer("/components/schemas")
+            .and_then(serde_json::Value::as_object);
+        for schema in names {
+            assert!(
+                schemas.is_some_and(|schemas| schemas.contains_key(*schema)),
+                "missing {schema}"
+            );
+        }
+    }
+
     #[test]
     fn includes_evaluator_and_action_policy_contracts() {
         let document = ApiDoc::openapi();
         let value = serde_json::to_value(document).unwrap_or_default();
         let paths = value.get("paths").and_then(serde_json::Value::as_object);
-        let schemas = value
-            .pointer("/components/schemas")
-            .and_then(serde_json::Value::as_object);
 
-        for path in [
-            "/api/v1/evaluators",
-            "/api/v1/evaluators/status",
-            "/api/v1/evaluators/llm-connections",
-            "/api/v1/evaluators/revisions",
-            "/api/v1/evaluators/revisions/active",
-            "/api/v1/evaluators/revisions/{id}",
-            "/api/v1/evaluators/revisions/{id}/activate",
-            "/api/v1/action-policies",
-            "/api/v1/action-policies/revisions",
-            "/api/v1/action-policies/revisions/active",
-            "/api/v1/action-policies/revisions/{id}",
-            "/api/v1/action-policies/revisions/{id}/activate",
-            "/api/v1/plugins",
-            "/api/v1/plugins/catalog",
-            "/api/v1/plugins/install",
-            "/api/v1/plugins/{id}/config",
-        ] {
+        for path in GOVERNANCE_PATHS {
             assert!(
                 paths.is_some_and(|paths| paths.contains_key(path)),
                 "missing {path}"
             );
         }
-
-        for schema in [
-            "PluginManifest",
-            "PluginCatalogEntry",
-            "InstallPluginRequest",
-            "ConfigurePluginRequest",
-            "EvaluatorDef",
-            "OpaDef",
-            "EvaluatorStatus",
-            "EvaluatorReadiness",
-            "GovernanceMetric",
-            "UpdateEvaluatorsRequest",
-            "EvaluatorRevisionResponse",
-            "ActionPolicy",
-            "Predicate",
-            "UpdateActionPolicyRequest",
-            "ActionPolicyRevisionResponse",
-            "RevisionMetadata",
-            "ManagementErrorResponse",
-            "AuditEvent",
-            "AuditPage",
-            "AuditHealth",
-        ] {
-            assert!(
-                schemas.is_some_and(|schemas| schemas.contains_key(schema)),
-                "missing {schema}"
-            );
-        }
+        assert_has_schemas(&value, &GOVERNANCE_SCHEMAS);
     }
 
     #[test]
@@ -1516,26 +1525,25 @@ mod tests {
         );
     }
 
+    /// Each binding mutation with its documented response statuses.
+    const BINDING_MUTATIONS: [(&str, &str, &[&str]); 3] = [
+        (
+            "/api/v1/bindings",
+            "post",
+            &["201", "400", "409", "413", "503"],
+        ),
+        (
+            "/api/v1/bindings/{id}",
+            "put",
+            &["200", "400", "404", "409", "413", "503"],
+        ),
+        ("/api/v1/bindings/{id}", "delete", &["200", "404", "503"]),
+    ];
+
     #[test]
     fn includes_credential_binding_mutations() {
         let value = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
-        for (path, method, statuses) in [
-            (
-                "/api/v1/bindings",
-                "post",
-                &["201", "400", "409", "413", "503"][..],
-            ),
-            (
-                "/api/v1/bindings/{id}",
-                "put",
-                &["200", "400", "404", "409", "413", "503"][..],
-            ),
-            (
-                "/api/v1/bindings/{id}",
-                "delete",
-                &["200", "404", "503"][..],
-            ),
-        ] {
+        for (path, method, statuses) in BINDING_MUTATIONS {
             let operation = &value["paths"][path][method];
             for status in statuses {
                 assert!(
@@ -1555,9 +1563,6 @@ mod tests {
     #[test]
     fn includes_credential_binding_contracts() {
         let value = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
-        let schemas = value
-            .pointer("/components/schemas")
-            .and_then(serde_json::Value::as_object);
 
         for path in ["/api/v1/bindings", "/api/v1/bindings/{id}"] {
             assert!(
@@ -1566,20 +1571,25 @@ mod tests {
             );
         }
 
-        for schema in [
-            "CredentialBinding",
-            "CredentialPurpose",
-            "NormalizedOrigin",
-            "InjectionMechanism",
-            "BindingRestrictions",
-            "CacheRules",
-            "SecretRef",
-        ] {
-            assert!(
-                schemas.is_some_and(|schemas| schemas.contains_key(schema)),
-                "missing {schema}"
-            );
-        }
+        assert_has_schemas(
+            &value,
+            &[
+                "CredentialBinding",
+                "CredentialPurpose",
+                "NormalizedOrigin",
+                "InjectionMechanism",
+                "BindingRestrictions",
+                "CacheRules",
+                "SecretRef",
+            ],
+        );
+        assert_binding_schema_hides_secrets(&value);
+    }
+
+    fn assert_binding_schema_hides_secrets(value: &serde_json::Value) {
+        let schemas = value
+            .pointer("/components/schemas")
+            .and_then(serde_json::Value::as_object);
 
         // A SecretRef serializes as the opaque string "<scheme>:<path>", so its
         // schema must be a string, not an object with scheme/path properties.
@@ -1643,6 +1653,24 @@ mod tests {
         }
     }
 
+    /// The POST body of `path` is optional and refers to one schema.
+    fn assert_optional_request_body(value: &serde_json::Value, path: &str) {
+        assert_eq!(
+            value.pointer(&format!(
+                "/paths/{}/post/requestBody/required",
+                path.replace('~', "~0").replace('/', "~1")
+            )),
+            None,
+            "{path} request body must be optional"
+        );
+        let schema = value.pointer(&format!(
+            "/paths/{}/post/requestBody/content/application~1json/schema",
+            path.replace('~', "~0").replace('/', "~1")
+        ));
+        assert!(schema.and_then(|schema| schema.get("$ref")).is_some());
+        assert!(schema.and_then(|schema| schema.get("oneOf")).is_none());
+    }
+
     #[test]
     fn feature_contracts_match_the_management_wire_format() {
         let value = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
@@ -1651,20 +1679,7 @@ mod tests {
             "/api/v1/evaluators/revisions/{id}/activate",
             "/api/v1/action-policies/revisions/{id}/activate",
         ] {
-            assert_eq!(
-                value.pointer(&format!(
-                    "/paths/{}/post/requestBody/required",
-                    path.replace('~', "~0").replace('/', "~1")
-                )),
-                None,
-                "{path} request body must be optional"
-            );
-            let schema = value.pointer(&format!(
-                "/paths/{}/post/requestBody/content/application~1json/schema",
-                path.replace('~', "~0").replace('/', "~1")
-            ));
-            assert!(schema.and_then(|schema| schema.get("$ref")).is_some());
-            assert!(schema.and_then(|schema| schema.get("oneOf")).is_none());
+            assert_optional_request_body(&value, path);
         }
 
         let response_ref = value
