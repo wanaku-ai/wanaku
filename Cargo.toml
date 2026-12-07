@@ -51,10 +51,8 @@ zeroize = "1.8"
 praxis-core = { version = "0.8.0", package = "praxis-proxy-core" }
 praxis-filter = { version = "0.8.0", package = "praxis-proxy-filter" }
 praxis-protocol = { version = "0.8.0", package = "praxis-proxy-protocol" }
-praxis-proxy = { version = "0.8.0", package = "praxis-proxy" }
 praxis-tls = { version = "0.8.0", package = "praxis-proxy-tls" }
 
-praxis-ai-apis = { version = "0.10.0", git = "https://github.com/praxis-proxy/ai", rev = "4a6749f7f7be2c3a446fc9e58216c98659e66188", default-features = false }
 praxis-ai-filters = { version = "0.10.0", git = "https://github.com/praxis-proxy/ai", rev = "4a6749f7f7be2c3a446fc9e58216c98659e66188", default-features = false }
 
 wanaku-infra = { path = "infra" }
