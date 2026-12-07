@@ -206,31 +206,43 @@ fn assert_readers(registry: &RuntimeRegistry, publication: Publication) {
     } else {
         assert!(version.is_none());
     }
+    assert_generated_lists(&snapshot, version);
+    assert_echo_owner(registry, publication);
+}
+
+/// Every generated tool, resource, and prompt comes from the forward version.
+fn assert_generated_lists(
+    snapshot: &wanaku_infra::registry::ForwardInventorySnapshot,
+    version: Option<&str>,
+) {
     assert_list(
         snapshot
             .tools
-            .into_iter()
-            .map(|tool| tool.name)
+            .iter()
+            .map(|tool| tool.name.clone())
             .filter(|name| name != "echo"),
         version,
     );
     assert_list(
         snapshot
             .resources
-            .into_iter()
-            .map(|resource| resource.name)
+            .iter()
+            .map(|resource| resource.name.clone())
             .filter(|name| name != "notes"),
         version,
     );
     assert_list(
         snapshot
             .prompts
-            .into_iter()
-            .map(|prompt| prompt.name)
+            .iter()
+            .map(|prompt| prompt.name.clone())
             .filter(|name| name != "greet"),
         version,
     );
+}
 
+/// The echo tool resolves together with the forward that published it.
+fn assert_echo_owner(registry: &RuntimeRegistry, publication: Publication) {
     match registry.resolve_tool("default", "echo") {
         Some((tool, Some(owner))) => {
             if publication.previously_available() {
@@ -260,15 +272,10 @@ fn published(registry: &RuntimeRegistry) -> bool {
         .is_some_and(|info| info.server_name == "new")
 }
 
-async fn read_during_publication(
-    app: Arc<App>,
-    publication: Publication,
-    started: tokio::sync::oneshot::Sender<()>,
-) -> TestResult {
-    assert_readers(&app.registry, publication);
-    let before = Box::pin(call_all(&app)).await?;
+/// Before publication, calls reach the old forward, or fail when it was not available.
+fn assert_calls_before_publication(before: &[Value; 3], publication: Publication) {
     if publication.previously_available() {
-        assert!(from_version(&before, "old"), "{before:?}");
+        assert!(from_version(before, "old"), "{before:?}");
     } else {
         assert!(
             before
@@ -277,6 +284,35 @@ async fn read_during_publication(
             "{before:?}"
         );
     }
+}
+
+/// Call until the new forward answers. Calls must not fail while an
+/// available forward is rediscovered.
+async fn call_until_published(app: &App, publication: Publication) -> TestResult {
+    loop {
+        let replies = Box::pin(call_all(app)).await?;
+        if from_version(&replies, "new") && published(&app.registry) {
+            return Ok(());
+        }
+        if publication.previously_available() {
+            assert!(
+                replies
+                    .iter()
+                    .all(|response| response.get("result").is_some()),
+                "call failed during discovery: {replies:?}"
+            );
+        }
+    }
+}
+
+async fn read_during_publication(
+    app: Arc<App>,
+    publication: Publication,
+    started: tokio::sync::oneshot::Sender<()>,
+) -> TestResult {
+    assert_readers(&app.registry, publication);
+    let before = Box::pin(call_all(&app)).await?;
+    assert_calls_before_publication(&before, publication);
     started
         .send(())
         .map_err(|()| "publisher stopped before reader was ready")?;
@@ -286,25 +322,35 @@ async fn read_during_publication(
             tokio::task::yield_now().await;
         }
     };
-    let calls = async {
-        loop {
-            let replies = Box::pin(call_all(&app)).await?;
-            if from_version(&replies, "new") && published(&app.registry) {
-                return Ok::<_, TestError>(());
-            }
-            if publication.previously_available() {
-                assert!(
-                    replies
-                        .iter()
-                        .all(|response| response.get("result").is_some()),
-                    "call failed during discovery: {replies:?}"
-                );
-            }
-        }
-    };
+    let calls = Box::pin(call_until_published(&app, publication));
     tokio::time::timeout(WAIT, async { tokio::join!(lists, calls) })
         .await?
         .1
+}
+
+/// Run the reconnect service until it marks the forward available again.
+async fn reconnect_until_available(app: &App) -> TestResult {
+    let (shutdown, watch) = tokio::sync::watch::channel(false);
+    let service = crate::management::reconnect_service(
+        app.registry.clone(),
+        app.broker.clone(),
+        None,
+        Duration::from_millis(5),
+    );
+    let wait = async {
+        loop {
+            if app
+                .registry
+                .get_forward("remote")
+                .is_some_and(|forward| forward.available)
+            {
+                shutdown.send(true)?;
+                return Ok::<_, TestError>(());
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    tokio::join!(service.start(watch), wait).1
 }
 
 async fn publish(app: &Arc<App>, publication: Publication, definition: &str) -> TestResult {
@@ -323,29 +369,7 @@ async fn publish(app: &Arc<App>, publication: Publication, definition: &str) -> 
             manage(app, "/api/v1/forwards/remote/refreshes", None, None).await,
             StatusCode::OK,
         ),
-        Publication::Reconnect => {
-            let (shutdown, watch) = tokio::sync::watch::channel(false);
-            let service = crate::management::reconnect_service(
-                app.registry.clone(),
-                app.broker.clone(),
-                None,
-                Duration::from_millis(5),
-            );
-            let wait = async {
-                loop {
-                    if app
-                        .registry
-                        .get_forward("remote")
-                        .is_some_and(|forward| forward.available)
-                    {
-                        shutdown.send(true)?;
-                        return Ok::<_, TestError>(());
-                    }
-                    tokio::time::sleep(Duration::from_millis(1)).await;
-                }
-            };
-            tokio::join!(service.start(watch), wait).1?;
-        }
+        Publication::Reconnect => Box::pin(reconnect_until_available(app)).await?,
         Publication::Startup => {
             let app = Arc::clone(app);
             tokio::task::spawn_blocking(move || {
@@ -357,32 +381,23 @@ async fn publish(app: &Arc<App>, publication: Publication, definition: &str) -> 
     Ok(())
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "set up and race the production publication entry points"
-)]
-async fn publication_race(publication: Publication) -> TestResult {
-    let app = Arc::new(app()?);
-    let new = Arc::new(AtomicBool::new(false));
-    let old_server = upstream(new.clone()).await;
-    let new_server = if matches!(publication, Publication::Replacement) {
-        Some(upstream(Arc::new(AtomicBool::new(true))).await)
-    } else {
-        None
-    };
-    let old_definition = json!({"name": "remote", "address": old_server.uri()}).to_string();
-    let definition = new_server.as_ref().map_or_else(
-        || old_definition.clone(),
-        |server| json!({"name": "remote", "address": server.uri()}).to_string(),
-    );
+/// Register the forward that the publication replaces: a static,
+/// unavailable startup forward, or the old forward through the management API.
+/// The reconnect case then marks the old forward as disconnected.
+async fn register_initial_forward(
+    app: &App,
+    publication: Publication,
+    definition: &str,
+    old_definition: &str,
+) -> TestResult {
     if matches!(publication, Publication::Startup) {
-        let mut forward: ForwardEntry = serde_json::from_str(&definition)?;
+        let mut forward: ForwardEntry = serde_json::from_str(definition)?;
         forward.available = false;
         forward.is_static = true;
         app.registry.try_register_forward(forward)?;
     } else {
         assert_eq!(
-            manage(&app, "/api/v1/forwards", None, Some(&old_definition)).await,
+            manage(app, "/api/v1/forwards", None, Some(old_definition)).await,
             StatusCode::OK
         );
         if matches!(publication, Publication::Reconnect) {
@@ -394,15 +409,42 @@ async fn publication_race(publication: Publication) -> TestResult {
                 .publish_forward_discovery(request, Err("disconnected".to_owned()))?;
         }
     }
+    Ok(())
+}
+
+fn remote_definition(server: &MockServer) -> String {
+    json!({"name": "remote", "address": server.uri()}).to_string()
+}
+
+/// Run the reader on its own thread, so it races the publisher.
+fn spawn_reader(
+    app: Arc<App>,
+    publication: Publication,
+    started: tokio::sync::oneshot::Sender<()>,
+) -> tokio::task::JoinHandle<TestResult> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(Box::pin(read_during_publication(app, publication, started)))
+    })
+}
+
+async fn publication_race(publication: Publication) -> TestResult {
+    let app = Arc::new(app()?);
+    let new = Arc::new(AtomicBool::new(false));
+    let old_server = upstream(new.clone()).await;
+    let new_server = if matches!(publication, Publication::Replacement) {
+        Some(upstream(Arc::new(AtomicBool::new(true))).await)
+    } else {
+        None
+    };
+    let old_definition = remote_definition(&old_server);
+    let definition = new_server
+        .as_ref()
+        .map_or_else(|| old_definition.clone(), remote_definition);
+    let initial = register_initial_forward(&app, publication, &definition, &old_definition);
+    Box::pin(initial).await?;
     let (started, ready) = tokio::sync::oneshot::channel();
-    let (reader_app, runtime) = (Arc::clone(&app), tokio::runtime::Handle::current());
-    let reader = tokio::task::spawn_blocking(move || {
-        runtime.block_on(Box::pin(read_during_publication(
-            reader_app,
-            publication,
-            started,
-        )))
-    });
+    let reader = spawn_reader(Arc::clone(&app), publication, started);
     tokio::time::timeout(WAIT, ready).await??;
     if new_server.is_none() {
         new.store(true, Ordering::Relaxed);
