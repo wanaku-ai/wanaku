@@ -130,6 +130,72 @@ struct EvaluatorCounters {
     pipeline_duration: DurationAccumulator,
 }
 
+impl FilterCounters {
+    fn snapshot(&self) -> FilterSnapshot {
+        FilterSnapshot {
+            requests_continue: self.requests_continue.get(),
+            requests_reject: self.requests_reject.get(),
+            requests_other: self.requests_other.get(),
+            errors: self.errors.get(),
+            duration: self.duration.snapshot(),
+        }
+    }
+}
+
+impl EvaluatorCounters {
+    fn snapshot(&self) -> EvaluatorSnapshot {
+        EvaluatorSnapshot {
+            decisions: self.decision_snapshot(),
+            llm: self.llm_snapshot(),
+            engine: self.engine_snapshot(),
+            schema: SchemaSnapshot {
+                validations_pass: self.schema_validations_pass.get(),
+                validations_fail: self.schema_validations_fail.get(),
+                retries_success: self.schema_retries_success.get(),
+                retries_failure: self.schema_retries_failure.get(),
+            },
+            wasm: WasmSnapshot {
+                executions: self.wasm_executions.get(),
+                not_found: self.wasm_not_found.get(),
+                duration: self.wasm_duration.snapshot(),
+            },
+            pipeline_duration: self.pipeline_duration.snapshot(),
+        }
+    }
+
+    fn decision_snapshot(&self) -> DecisionSnapshot {
+        DecisionSnapshot {
+            pass: self.decisions_pass.get(),
+            block: self.decisions_block.get(),
+            reject_malformed: self.decisions_reject_malformed.get(),
+            warn: self.decisions_warn.get(),
+            filter_tools: self.decisions_filter_tools.get(),
+            set_metadata: self.decisions_set_metadata.get(),
+        }
+    }
+
+    fn llm_snapshot(&self) -> LlmSnapshot {
+        LlmSnapshot {
+            calls_success: self.llm_calls_success.get(),
+            calls_failure: self.llm_calls_failure.get(),
+            empty_results: self.llm_empty_results.get(),
+            duration: self.llm_duration.snapshot(),
+        }
+    }
+
+    fn engine_snapshot(&self) -> EngineSnapshot {
+        EngineSnapshot {
+            llm_success: self.engine_llm_success.get(),
+            llm_failure: self.engine_llm_failure.get(),
+            passthrough_success: self.engine_passthrough_success.get(),
+            passthrough_failure: self.engine_passthrough_failure.get(),
+            typesafe_system_one_success: self.engine_typesafe_system_one_success.get(),
+            typesafe_system_one_failure: self.engine_typesafe_system_one_failure.get(),
+            duration: self.engine_duration.snapshot(),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Pipeline-level counters (not per-evaluator)
 // ---------------------------------------------------------------------------
@@ -143,6 +209,20 @@ struct PipelineCounters {
     skipped_no_match: AtomicCounter,
     skipped_no_registry: AtomicCounter,
     skipped_no_interactions: AtomicCounter,
+}
+
+impl PipelineCounters {
+    fn snapshot(&self) -> PipelineSnapshot {
+        PipelineSnapshot {
+            trigger_matches: self.trigger_matches.get(),
+            trigger_misses: self.trigger_misses.get(),
+            skipped_no_method: self.skipped_no_method.get(),
+            skipped_no_state: self.skipped_no_state.get(),
+            skipped_no_match: self.skipped_no_match.get(),
+            skipped_no_registry: self.skipped_no_registry.get(),
+            skipped_no_interactions: self.skipped_no_interactions.get(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -339,115 +419,46 @@ impl MetricsStore {
     }
 
     #[must_use]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "snapshot assembly maps all metric groups"
-    )]
     pub fn snapshot(&self) -> MetricsSnapshot {
         let filters = self
             .0
             .filters
             .iter()
-            .map(|entry| {
-                let c = entry.value();
-                (
-                    entry.key().clone(),
-                    FilterSnapshot {
-                        requests_continue: c.requests_continue.get(),
-                        requests_reject: c.requests_reject.get(),
-                        requests_other: c.requests_other.get(),
-                        errors: c.errors.get(),
-                        duration: c.duration.snapshot(),
-                    },
-                )
-            })
+            .map(|entry| (entry.key().clone(), entry.value().snapshot()))
             .collect();
-
         let evaluators = self
             .0
             .evaluators
             .iter()
-            .map(|entry| {
-                let c = entry.value();
-                (
-                    entry.key().clone(),
-                    EvaluatorSnapshot {
-                        decisions: DecisionSnapshot {
-                            pass: c.decisions_pass.get(),
-                            block: c.decisions_block.get(),
-                            reject_malformed: c.decisions_reject_malformed.get(),
-                            warn: c.decisions_warn.get(),
-                            filter_tools: c.decisions_filter_tools.get(),
-                            set_metadata: c.decisions_set_metadata.get(),
-                        },
-                        llm: LlmSnapshot {
-                            calls_success: c.llm_calls_success.get(),
-                            calls_failure: c.llm_calls_failure.get(),
-                            empty_results: c.llm_empty_results.get(),
-                            duration: c.llm_duration.snapshot(),
-                        },
-                        engine: EngineSnapshot {
-                            llm_success: c.engine_llm_success.get(),
-                            llm_failure: c.engine_llm_failure.get(),
-                            passthrough_success: c.engine_passthrough_success.get(),
-                            passthrough_failure: c.engine_passthrough_failure.get(),
-                            typesafe_system_one_success: c.engine_typesafe_system_one_success.get(),
-                            typesafe_system_one_failure: c.engine_typesafe_system_one_failure.get(),
-                            duration: c.engine_duration.snapshot(),
-                        },
-                        schema: SchemaSnapshot {
-                            validations_pass: c.schema_validations_pass.get(),
-                            validations_fail: c.schema_validations_fail.get(),
-                            retries_success: c.schema_retries_success.get(),
-                            retries_failure: c.schema_retries_failure.get(),
-                        },
-                        wasm: WasmSnapshot {
-                            executions: c.wasm_executions.get(),
-                            not_found: c.wasm_not_found.get(),
-                            duration: c.wasm_duration.snapshot(),
-                        },
-                        pipeline_duration: c.pipeline_duration.snapshot(),
-                    },
-                )
-            })
+            .map(|entry| (entry.key().clone(), entry.value().snapshot()))
             .collect();
 
-        let p = &self.0.pipeline;
-        let pipeline = PipelineSnapshot {
-            trigger_matches: p.trigger_matches.get(),
-            trigger_misses: p.trigger_misses.get(),
-            skipped_no_method: p.skipped_no_method.get(),
-            skipped_no_state: p.skipped_no_state.get(),
-            skipped_no_match: p.skipped_no_match.get(),
-            skipped_no_registry: p.skipped_no_registry.get(),
-            skipped_no_interactions: p.skipped_no_interactions.get(),
-        };
-
         let g = &self.0.gauges;
-        let gauges = GaugeSnapshot {
-            evaluators_loaded: g.evaluators_loaded.get(),
-            wasm_compiled: g.wasm_compiled.get(),
-        };
-
         MetricsSnapshot {
-            evaluator_governance: self
-                .0
-                .governance
-                .iter()
-                .map(|entry| GovernanceMetric {
-                    mode: entry.key().0.to_owned(),
-                    outcome: entry.key().1,
-                    count: entry.value().get(),
-                })
-                .collect(),
+            evaluator_governance: self.governance_snapshot(),
             filters,
             evaluators,
-            pipeline,
-            gauges,
+            pipeline: self.0.pipeline.snapshot(),
+            gauges: GaugeSnapshot {
+                evaluators_loaded: g.evaluators_loaded.get(),
+                wasm_compiled: g.wasm_compiled.get(),
+            },
             audit: AuditSnapshot {
                 storage_failures: self.0.audit_storage_failures.get(),
             },
         }
+    }
+
+    fn governance_snapshot(&self) -> Vec<GovernanceMetric> {
+        self.0
+            .governance
+            .iter()
+            .map(|entry| GovernanceMetric {
+                mode: entry.key().0.to_owned(),
+                outcome: entry.key().1,
+                count: entry.value().get(),
+            })
+            .collect()
     }
 }
 

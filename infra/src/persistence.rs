@@ -51,6 +51,29 @@ mod tests {
 
     use wanaku_types::registry::ToolEntry;
 
+    /// A tool with every MCP definition field set.
+    fn sample_tool() -> ToolEntry {
+        ToolEntry {
+            name: "test".to_owned(),
+            description: "desc".to_owned(),
+            uri: "test://uri".to_owned(),
+            type_: "test-type".to_owned(),
+            mcp: wanaku_types::registry::ToolDefinitionMetadata {
+                output_schema: Some(serde_json::json!({"type": "object"})),
+                annotations: Some(serde_json::json!({"readOnlyHint": true})),
+                title: Some("Test title".to_owned()),
+                meta: Some(serde_json::json!({"version": 1})),
+                extra: HashMap::from([("icons".to_owned(), serde_json::json!([]))]),
+            },
+            input_schema: serde_json::json!({"type": "object"}),
+            labels: HashMap::new(),
+            id: None,
+            namespace: None,
+            forward_id: None,
+            enabled: true,
+        }
+    }
+
     #[test]
     fn file_round_trip() {
         let dir = std::env::temp_dir().join("wanaku-test-persist");
@@ -59,25 +82,7 @@ mod tests {
         let backend = FilePersistence::new(&path);
 
         let snapshot = RegistrySnapshot {
-            tools: vec![ToolEntry {
-                name: "test".to_owned(),
-                description: "desc".to_owned(),
-                uri: "test://uri".to_owned(),
-                type_: "test-type".to_owned(),
-                mcp: wanaku_types::registry::ToolDefinitionMetadata {
-                    output_schema: Some(serde_json::json!({"type": "object"})),
-                    annotations: Some(serde_json::json!({"readOnlyHint": true})),
-                    title: Some("Test title".to_owned()),
-                    meta: Some(serde_json::json!({"version": 1})),
-                    extra: HashMap::from([("icons".to_owned(), serde_json::json!([]))]),
-                },
-                input_schema: serde_json::json!({"type": "object"}),
-                labels: HashMap::new(),
-                id: None,
-                namespace: None,
-                forward_id: None,
-                enabled: true,
-            }],
+            tools: vec![sample_tool()],
             ..RegistrySnapshot::default()
         };
 

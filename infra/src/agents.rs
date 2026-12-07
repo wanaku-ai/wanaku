@@ -37,15 +37,7 @@ fn endpoint(address: &str) -> Result<AgentEndpoint, String> {
     let host = uri.host().ok_or("agent URL requires a host")?;
     let secure = uri.scheme_str() == Some("https");
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let tls = secure
-        .then(|| {
-            praxis_tls::CachedClusterTls::try_from_config(&praxis_tls::ClusterTls {
-                sni: Some(host.trim_matches(['[', ']']).to_owned()),
-                ..praxis_tls::ClusterTls::default()
-            })
-        })
-        .transpose()
-        .map_err(|error| error.to_string())?;
+    let tls = secure.then(|| endpoint_tls(host)).transpose()?;
     let authority = uri
         .authority()
         .ok_or("agent URL requires an authority")?
@@ -65,6 +57,15 @@ fn endpoint(address: &str) -> Result<AgentEndpoint, String> {
             .map_or("/", http::uri::PathAndQuery::as_str)
             .to_owned(),
     })
+}
+
+/// TLS settings for an HTTPS agent, with the host as SNI.
+fn endpoint_tls(host: &str) -> Result<praxis_tls::CachedClusterTls, String> {
+    praxis_tls::CachedClusterTls::try_from_config(&praxis_tls::ClusterTls {
+        sni: Some(host.trim_matches(['[', ']']).to_owned()),
+        ..praxis_tls::ClusterTls::default()
+    })
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
