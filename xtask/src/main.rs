@@ -166,25 +166,7 @@ fn build_docker(variant: &Variant, tag: &str, push: bool) -> anyhow::Result<()> 
         variant.as_str()
     );
 
-    let status = Command::new(&tool)
-        .args([
-            "build",
-            "-f",
-            "Containerfile",
-            "--build-arg",
-            &format!("VARIANT={}", variant.as_str()),
-            "-t",
-            &arch_tag,
-            ".",
-        ])
-        .status()
-        .with_context(|| format!("failed to spawn `{tool} build`"))?;
-    if !status.success() {
-        bail!(
-            "{tool} build failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
+    build_native_image(&tool, variant, &arch_tag)?;
 
     if push {
         println!("\nPushing {arch_tag}...");
@@ -204,6 +186,29 @@ fn build_docker(variant: &Variant, tag: &str, push: bool) -> anyhow::Result<()> 
         println!("Run with --push to push to the registry.");
     }
 
+    Ok(())
+}
+
+fn build_native_image(tool: &str, variant: &Variant, arch_tag: &str) -> anyhow::Result<()> {
+    let status = Command::new(tool)
+        .args([
+            "build",
+            "-f",
+            "Containerfile",
+            "--build-arg",
+            &format!("VARIANT={}", variant.as_str()),
+            "-t",
+            arch_tag,
+            ".",
+        ])
+        .status()
+        .with_context(|| format!("failed to spawn `{tool} build`"))?;
+    if !status.success() {
+        bail!(
+            "{tool} build failed with exit code {}",
+            status.code().unwrap_or(-1)
+        );
+    }
     Ok(())
 }
 
