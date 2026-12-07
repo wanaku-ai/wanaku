@@ -434,41 +434,20 @@ mod timeline_tests {
     use wanaku_types::TOOLS_CALL;
     use wanaku_types::audit::{AuditCategory, AuditEvent};
 
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "seed related and unrelated events and verify the API timeline"
-    )]
-    fn correlated_timeline_is_ordered_and_resource_credentials_are_redacted() {
+    /// Two resource events correlated to `request-7` with a credential in
+    /// the target, and one unrelated tool event.
+    fn seeded_store() -> InMemoryAuditStore {
         let store = InMemoryAuditStore::new(10);
-        for (category, decision, reason_code) in [
-            (
-                AuditCategory::Decision,
-                AuditDecision::Allow,
-                "action_policy_allowed",
-            ),
-            (
-                AuditCategory::Routing,
-                AuditDecision::Error,
-                "upstream_failure",
-            ),
-        ] {
-            let mut event = AuditEvent::new(
-                category,
-                decision,
-                wanaku_types::RESOURCES_READ,
-                reason_code,
-                "Test evidence",
-            );
-            event.target =
-                Some("https://person:unstructured-secret@example.com/path?key=private".to_owned());
-            wanaku_types::audit::add_mcp_request_context_with_id(
-                &mut event,
-                None,
-                Some("request-7"),
-            );
-            store.record(event);
-        }
+        store.record(correlated_resource_event(
+            AuditCategory::Decision,
+            AuditDecision::Allow,
+            "action_policy_allowed",
+        ));
+        store.record(correlated_resource_event(
+            AuditCategory::Routing,
+            AuditDecision::Error,
+            "upstream_failure",
+        ));
         store.record(AuditEvent::new(
             AuditCategory::Decision,
             AuditDecision::Allow,
@@ -476,6 +455,30 @@ mod timeline_tests {
             "unrelated",
             "Test evidence",
         ));
+        store
+    }
+
+    fn correlated_resource_event(
+        category: AuditCategory,
+        decision: AuditDecision,
+        reason_code: &str,
+    ) -> AuditEvent {
+        let mut event = AuditEvent::new(
+            category,
+            decision,
+            wanaku_types::RESOURCES_READ,
+            reason_code,
+            "Test evidence",
+        );
+        event.target =
+            Some("https://person:unstructured-secret@example.com/path?key=private".to_owned());
+        wanaku_types::audit::add_mcp_request_context_with_id(&mut event, None, Some("request-7"));
+        event
+    }
+
+    #[test]
+    fn correlated_timeline_is_ordered_and_resource_credentials_are_redacted() {
+        let store = seeded_store();
         let response = handle(&store, AuditRoute::List, Some("correlation_id=request-7"));
         assert_eq!(response.status(), StatusCode::OK);
         let body = serde_json::from_slice::<serde_json::Value>(response.body()).unwrap();
