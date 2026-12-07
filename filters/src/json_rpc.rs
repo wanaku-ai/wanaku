@@ -363,8 +363,8 @@ mod tests {
     }
 
     #[test]
-    #[expect(clippy::too_many_lines, reason = "field error matrix")]
-    fn distinguishes_missing_and_wrong_field_types() -> Result<(), Box<dyn std::error::Error>> {
+    fn tool_call_distinguishes_missing_and_wrong_field_types()
+    -> Result<(), Box<dyn std::error::Error>> {
         for (request, expected) in [
             (
                 r#"{"method":"tools/call","params":{"arguments":{}}}"#,
@@ -389,22 +389,29 @@ mod tests {
             let view = McpRequestView::parse(request.as_ref())?;
             assert_eq!(view.tool_call().err(), Some(expected));
         }
+        Ok(())
+    }
 
-        let missing_uri = body(r#"{"method":"resources/read","params":{}}"#);
-        let view = McpRequestView::parse(missing_uri.as_ref())?;
-        assert_eq!(
-            view.resource_read().err(),
-            Some(RequestViewError::MissingField("uri"))
-        );
-        let wrong_uri = body(r#"{"method":"resources/read","params":{"uri":false}}"#);
-        let view = McpRequestView::parse(wrong_uri.as_ref())?;
-        assert_eq!(
-            view.resource_read().err(),
-            Some(RequestViewError::InvalidFieldType {
-                field: "uri",
-                expected: "string",
-            })
-        );
+    #[test]
+    fn resource_read_distinguishes_missing_and_wrong_uri_types()
+    -> Result<(), Box<dyn std::error::Error>> {
+        for (request, expected) in [
+            (
+                r#"{"method":"resources/read","params":{}}"#,
+                RequestViewError::MissingField("uri"),
+            ),
+            (
+                r#"{"method":"resources/read","params":{"uri":false}}"#,
+                RequestViewError::InvalidFieldType {
+                    field: "uri",
+                    expected: "string",
+                },
+            ),
+        ] {
+            let request = body(request);
+            let view = McpRequestView::parse(request.as_ref())?;
+            assert_eq!(view.resource_read().err(), Some(expected));
+        }
         Ok(())
     }
 
