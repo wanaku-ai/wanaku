@@ -56,10 +56,6 @@ struct PersistenceWorker {
 }
 
 impl PersistenceWorker {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "worker setup keeps queue, failure reporting, and shutdown state together"
-    )]
     fn start(
         backend: Arc<dyn AuditPersistence>,
         inner: &Arc<Mutex<StoreState>>,
@@ -72,19 +68,7 @@ impl PersistenceWorker {
             }),
             ready: Condvar::new(),
         });
-        let worker_queue = queue.clone();
-        let weak_inner = Arc::downgrade(inner);
-        let worker_observer = observer.cloned();
-        let join = match std::thread::Builder::new()
-            .name("wanaku-audit-persistence".to_owned())
-            .spawn(move || {
-                persistence_loop(
-                    &worker_queue,
-                    &backend,
-                    &weak_inner,
-                    worker_observer.as_ref(),
-                );
-            }) {
+        let join = match spawn_persistence_thread(queue.clone(), backend, inner, observer) {
             Ok(join) => join,
             Err(error) => {
                 mark_failure_shared(inner, observer, &error.to_string());
@@ -119,6 +103,22 @@ impl PersistenceWorker {
             Err(error) => update(&mut error.into_inner()),
         }
     }
+}
+
+/// Starts the thread that writes queued audit generations to the backend.
+fn spawn_persistence_thread(
+    queue: Arc<PersistenceQueue>,
+    backend: Arc<dyn AuditPersistence>,
+    inner: &Arc<Mutex<StoreState>>,
+    observer: Option<&Arc<dyn AuditFailureObserver>>,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    let weak_inner = Arc::downgrade(inner);
+    let observer = observer.cloned();
+    std::thread::Builder::new()
+        .name("wanaku-audit-persistence".to_owned())
+        .spawn(move || {
+            persistence_loop(&queue, &backend, &weak_inner, observer.as_ref());
+        })
 }
 
 impl Clone for PersistenceWorker {
@@ -1116,11 +1116,19 @@ mod tests {
         assert_eq!(failures.0.load(Ordering::Relaxed), 1);
     }
 
+    /// Poisons the store lock from a thread that panics while it holds the lock.
+    fn poison_store_lock(inner: Arc<Mutex<StoreState>>) {
+        let poisoned = std::thread::Builder::new()
+            .spawn(move || {
+                let _guard = inner.lock().expect("store lock");
+                std::panic::resume_unwind(Box::new("poison audit store lock"));
+            })
+            .expect("poison thread")
+            .join();
+        assert!(poisoned.is_err());
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "test poisons the store and verifies retained state and observation"
-    )]
     fn poisoned_store_lock_records_event_and_observes_failure() {
         let failures = Arc::new(FailureCount::default());
         let store = InMemoryAuditStore::configured(
@@ -1130,15 +1138,7 @@ mod tests {
             false,
             Some(failures.clone()),
         );
-        let inner = store.inner.clone();
-        let poisoned = std::thread::Builder::new()
-            .spawn(move || {
-                let _guard = inner.lock().expect("store lock");
-                std::panic::resume_unwind(Box::new("poison audit store lock"));
-            })
-            .expect("poison thread")
-            .join();
-        assert!(poisoned.is_err());
+        poison_store_lock(store.inner.clone());
 
         store.record(AuditEvent::new(
             AuditCategory::Decision,
@@ -1188,11 +1188,26 @@ mod tests {
         }
     }
 
+    /// Records the two operations from two threads that start at the same time.
+    fn record_concurrently(store: &InMemoryAuditStore, operations: [&'static str; 2]) {
+        let barrier = Arc::new(std::sync::Barrier::new(3));
+        let threads = operations.map(|operation| {
+            let store = store.clone();
+            let barrier = barrier.clone();
+            std::thread::Builder::new()
+                .spawn(move || {
+                    barrier.wait();
+                    store.record(decision_event(operation));
+                })
+                .expect("record thread")
+        });
+        barrier.wait();
+        for thread in threads {
+            assert!(thread.join().is_ok());
+        }
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "test coordinates concurrent records with a blocked persistence worker"
-    )]
     fn persistence_coalesces_concurrent_and_stale_generations() {
         let (first_entered_tx, first_entered_rx) = channel();
         let (release_first_tx, release_first_rx) = channel();
@@ -1203,35 +1218,14 @@ mod tests {
             release_first: Mutex::new(release_first_rx),
         });
         let store = InMemoryAuditStore::with_persistence(10, persistence.clone());
-        store.record(AuditEvent::new(
-            AuditCategory::Decision,
-            AuditDecision::Allow,
-            "first",
-            "allowed",
-            "Allowed",
-        ));
+        store.record(decision_event("first"));
         assert!(
             first_entered_rx
                 .recv_timeout(Duration::from_secs(2))
                 .is_ok()
         );
 
-        let barrier = Arc::new(std::sync::Barrier::new(3));
-        let record = |operation: &'static str| {
-            let store = store.clone();
-            let barrier = barrier.clone();
-            std::thread::Builder::new()
-                .spawn(move || {
-                    barrier.wait();
-                    store.record(decision_event(operation));
-                })
-                .expect("record thread")
-        };
-        let second = record("second");
-        let third = record("third");
-        barrier.wait();
-        assert!(second.join().is_ok());
-        assert!(third.join().is_ok());
+        record_concurrently(&store, ["second", "third"]);
         if let Some(worker) = &store.persistence_worker {
             assert!(worker.enqueue(1).is_ok());
         }

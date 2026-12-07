@@ -69,9 +69,8 @@ mod tests {
 
     use super::SystemOneClient;
 
-    #[tokio::test]
-    async fn sends_a_system_one_request() {
-        let server = MockServer::start().await;
+    /// Expects one System One request and answers it.
+    async fn mount_system_one(server: &MockServer) {
         Mock::given(method("POST"))
             .and(path("/v1/systemone"))
             .and(header("authorization", "Bearer test-key"))
@@ -90,8 +89,14 @@ mod tests {
                 "answers": { "is_safe": { "type": "noul", "noul": 0.9 } }
             })))
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+    }
+
+    #[tokio::test]
+    async fn sends_a_system_one_request() {
+        let server = MockServer::start().await;
+        mount_system_one(&server).await;
 
         let client = SystemOneClient::new(&server.uri(), "jev-latest", "test-key")
             .expect("client construction");
