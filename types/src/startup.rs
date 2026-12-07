@@ -107,13 +107,12 @@ fn is_hostname_bind(address: &str) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn checks_bind_addresses_without_dns() {
+    /// Each bind address with the diagnostic it gets without a boundary declaration.
+    const BIND_CASES: [(&str, Option<StartupCode>); 13] = {
         use StartupCode::{
             InvalidListenerAddress, UnacknowledgedHostnameBind, UnacknowledgedNonLoopback,
         };
-
-        for (address, expected) in [
+        [
             ("127.0.0.1:8080", None),
             ("[::1]:8080", None),
             ("[::ffff:127.0.0.1]:8080", None),
@@ -127,7 +126,12 @@ mod tests {
             ("0.0.0.0:65536", Some(InvalidListenerAddress)),
             ("[::1:8080", Some(InvalidListenerAddress)),
             ("https://example.com:8080", Some(InvalidListenerAddress)),
-        ] {
+        ]
+    };
+
+    #[test]
+    fn checks_bind_addresses_without_dns() {
+        for (address, expected) in BIND_CASES {
             let diagnostics = validate_startup(
                 [ListenerSettings {
                     name: "example",

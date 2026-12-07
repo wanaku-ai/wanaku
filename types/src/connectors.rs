@@ -229,6 +229,20 @@ impl ConnectorProfile {
         instance: &ConnectorInstance,
     ) -> Result<BTreeMap<String, EffectiveValue>, ProfileError> {
         self.validate()?;
+        self.validate_instance(instance)?;
+
+        let mut effective = BTreeMap::new();
+        for (name, field) in &self.configuration {
+            if let Some(value) = self.select_value(name, field, instance.configuration.get(name))? {
+                effective.insert(name.clone(), value);
+            }
+        }
+        Ok(effective)
+    }
+
+    /// Check the profile version, identity, address, binding references,
+    /// and configuration keys of an instance.
+    fn validate_instance(&self, instance: &ConnectorInstance) -> Result<(), ProfileError> {
         if self.identity != instance.profile {
             return Err(self.error("identity", "instance must select this profile version"));
         }
@@ -251,37 +265,35 @@ impl ConnectorProfile {
         {
             return Err(self.error("configuration", "contains an undeclared field"));
         }
+        Ok(())
+    }
 
-        let mut effective = BTreeMap::new();
-        for (name, field) in &self.configuration {
-            let selected = match instance.configuration.get(name) {
-                Some(_) if field.default.is_some() => {
-                    return Err(self.error(name, "instance cannot override a profile default"));
-                }
-                Some(value) if field.choices.contains(value) => {
-                    Some((value, ValueSource::Instance))
-                }
-                Some(_) => return Err(self.error(name, "value must be an allowed choice")),
-                None => field
-                    .default
-                    .as_ref()
-                    .map(|value| (value, ValueSource::Profile)),
-            };
-            match selected {
-                Some((value, source)) => {
-                    effective.insert(
-                        name.clone(),
-                        EffectiveValue {
-                            value: value.clone(),
-                            source,
-                        },
-                    );
-                }
-                None if field.required => return Err(self.error(name, "value is required")),
-                None => {}
+    /// The effective value of one field: the submitted choice, else the profile default.
+    fn select_value(
+        &self,
+        name: &str,
+        field: &ConfigurationField,
+        submitted: Option<&String>,
+    ) -> Result<Option<EffectiveValue>, ProfileError> {
+        let selected = match submitted {
+            Some(_) if field.default.is_some() => {
+                return Err(self.error(name, "instance cannot override a profile default"));
             }
+            Some(value) if field.choices.contains(value) => Some((value, ValueSource::Instance)),
+            Some(_) => return Err(self.error(name, "value must be an allowed choice")),
+            None => field
+                .default
+                .as_ref()
+                .map(|value| (value, ValueSource::Profile)),
+        };
+        match selected {
+            Some((value, source)) => Ok(Some(EffectiveValue {
+                value: value.clone(),
+                source,
+            })),
+            None if field.required => Err(self.error(name, "value is required")),
+            None => Ok(None),
         }
-        Ok(effective)
     }
 
     /// Check brokerage metadata without resolving secret material.
@@ -404,20 +416,24 @@ mod tests {
         .unwrap()
     }
 
+    /// A required `region` choice with the profile default `east`.
+    fn region_field() -> ConfigurationField {
+        ConfigurationField {
+            choices: vec!["east".to_owned(), "west".to_owned()],
+            default: Some("east".to_owned()),
+            required: true,
+            immutable: true,
+            rediscover: true,
+            revalidate_policy: true,
+        }
+    }
+
     #[test]
     fn compose_tracks_sources_and_rejects_overrides_without_echoing_input() {
         let mut profile = ConnectorProfile::generic_mcp();
-        profile.configuration.insert(
-            "region".to_owned(),
-            ConfigurationField {
-                choices: vec!["east".to_owned(), "west".to_owned()],
-                default: Some("east".to_owned()),
-                required: true,
-                immutable: true,
-                rediscover: true,
-                revalidate_policy: true,
-            },
-        );
+        profile
+            .configuration
+            .insert("region".to_owned(), region_field());
         let mut instance = instance(&profile);
         assert_eq!(
             profile.compose(&instance).unwrap()["region"].source,
@@ -478,6 +494,35 @@ mod tests {
         assert!(old.validate_migration(&new, &candidate, &current).is_err());
     }
 
+    /// A bearer binding for the instance origin and one purpose.
+    fn bearer_binding(
+        instance: &ConnectorInstance,
+        purpose: CredentialPurpose,
+    ) -> CredentialBinding {
+        CredentialBinding {
+            id: "binding".to_owned(),
+            forward_id: instance.name.clone(),
+            origin: NormalizedOrigin::from_address(&instance.address).unwrap(),
+            mechanism: InjectionMechanism::Bearer,
+            secret_refs: vec![crate::credentials::SecretRef::parse("env:TEST_TOKEN").unwrap()],
+            allowed_purposes: vec![purpose],
+            restrictions: Default::default(),
+            cache: Default::default(),
+            revision: 1,
+            cache_generation: 0,
+        }
+    }
+
+    fn accepts(
+        profile: &ConnectorProfile,
+        instance: &ConnectorInstance,
+        binding: &CredentialBinding,
+    ) -> bool {
+        profile
+            .validate_bindings(instance, |_| Some(binding.clone()))
+            .is_ok()
+    }
+
     #[test]
     fn discovery_binding_must_match_instance_origin_purpose_and_mechanism() {
         let mut profile = ConnectorProfile::generic_mcp();
@@ -491,45 +536,18 @@ mod tests {
         instance
             .credential_bindings
             .insert(purpose, "binding".to_owned());
-        let mut binding = CredentialBinding {
-            id: "binding".to_owned(),
-            forward_id: instance.name.clone(),
-            origin: NormalizedOrigin::from_address(&instance.address).unwrap(),
-            mechanism: InjectionMechanism::Bearer,
-            secret_refs: vec![crate::credentials::SecretRef::parse("env:TEST_TOKEN").unwrap()],
-            allowed_purposes: vec![purpose],
-            restrictions: Default::default(),
-            cache: Default::default(),
-            revision: 1,
-            cache_generation: 0,
-        };
-        assert!(
-            profile
-                .validate_bindings(&instance, |_| Some(binding.clone()))
-                .is_ok()
-        );
+        let mut binding = bearer_binding(&instance, purpose);
+        assert!(accepts(&profile, &instance, &binding));
         binding.origin = NormalizedOrigin::from_address("https://other.example.org").unwrap();
-        assert!(
-            profile
-                .validate_bindings(&instance, |_| Some(binding.clone()))
-                .is_err()
-        );
+        assert!(!accepts(&profile, &instance, &binding));
         binding.origin = NormalizedOrigin::from_address(&instance.address).unwrap();
         binding.allowed_purposes = vec![CredentialPurpose::Invocation];
-        assert!(
-            profile
-                .validate_bindings(&instance, |_| Some(binding.clone()))
-                .is_err()
-        );
+        assert!(!accepts(&profile, &instance, &binding));
         binding.allowed_purposes = vec![purpose];
         binding.mechanism = InjectionMechanism::NamedHeader {
             header: "x-token".to_owned(),
         };
-        assert!(
-            profile
-                .validate_bindings(&instance, |_| Some(binding.clone()))
-                .is_err()
-        );
+        assert!(!accepts(&profile, &instance, &binding));
         assert!(
             !serde_json::to_string(&instance)
                 .unwrap()
