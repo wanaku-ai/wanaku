@@ -677,56 +677,64 @@ impl EvaluatorState {
 
     /// Validate the selected engine for every evaluator.
     pub(crate) fn validate_engines(&self, defs: &[EvaluatorDef]) -> Result<(), RevisionError> {
-        let llm_connections = self.connections.read().map_err(|_| {
-            RevisionError::ValidationFailed("LLM connection registry lock poisoned".to_owned())
-        })?;
-        let system_one_connections = self.system_one_connections.read().map_err(|_| {
-            RevisionError::ValidationFailed(
-                "TypeSafe System One connection registry lock poisoned".to_owned(),
-            )
-        })?;
-        let opa_clients = self.opa_clients.read().map_err(|_| {
-            RevisionError::ValidationFailed("OPA connection registry lock poisoned".to_owned())
-        })?;
+        let llm_connections = read_registry(&self.connections, "LLM")?;
+        let system_one_connections =
+            read_registry(&self.system_one_connections, "TypeSafe System One")?;
+        let opa_clients = read_registry(&self.opa_clients, "OPA")?;
         for def in defs {
             match &def.engine {
                 crate::config::EvaluationEngine::Llm(llm)
                     if !llm_connections.contains_key(&llm.connection) =>
                 {
-                    return Err(RevisionError::ValidationFailed(format!(
-                        "evaluator '{}': unknown llm connection '{}'",
-                        def.name, llm.connection
-                    )));
+                    return Err(unknown_connection(&def.name, "llm", &llm.connection));
                 }
                 crate::config::EvaluationEngine::TypesafeSystemOne(system_one)
                     if !system_one_connections.contains_key(&system_one.connection) =>
                 {
-                    return Err(RevisionError::ValidationFailed(format!(
-                        "evaluator '{}': unknown TypeSafe System One connection '{}'",
-                        def.name, system_one.connection
-                    )));
+                    let connection = &system_one.connection;
+                    return Err(unknown_connection(
+                        &def.name,
+                        "TypeSafe System One",
+                        connection,
+                    ));
                 }
                 crate::config::EvaluationEngine::Opa(opa) => {
-                    if !opa_clients.contains_key(&opa.connection) {
-                        return Err(RevisionError::ValidationFailed(format!(
-                            "evaluator '{}': unknown OPA connection '{}'",
-                            def.name, opa.connection
-                        )));
-                    }
-                    crate::engines::opa::validate_decision_path(&opa.decision_path).map_err(
-                        |error| {
-                            RevisionError::ValidationFailed(format!(
-                                "evaluator '{}': {error}",
-                                def.name
-                            ))
-                        },
-                    )?;
+                    validate_opa_engine(&def.name, opa, &opa_clients)?;
                 }
                 _ => {}
             }
         }
         Ok(())
     }
+}
+
+fn read_registry<'a, T>(
+    lock: &'a RwLock<T>,
+    kind: &str,
+) -> Result<std::sync::RwLockReadGuard<'a, T>, RevisionError> {
+    lock.read().map_err(|_| {
+        RevisionError::ValidationFailed(format!("{kind} connection registry lock poisoned"))
+    })
+}
+
+fn unknown_connection(evaluator: &str, kind: &str, connection: &str) -> RevisionError {
+    RevisionError::ValidationFailed(format!(
+        "evaluator '{evaluator}': unknown {kind} connection '{connection}'"
+    ))
+}
+
+/// Checks that an OPA evaluator names a known connection and a valid decision path.
+fn validate_opa_engine(
+    evaluator: &str,
+    opa: &crate::config::OpaDef,
+    clients: &HashMap<String, wanaku_infra::opa::OpaClient>,
+) -> Result<(), RevisionError> {
+    if !clients.contains_key(&opa.connection) {
+        return Err(unknown_connection(evaluator, "OPA", &opa.connection));
+    }
+    crate::engines::opa::validate_decision_path(&opa.decision_path).map_err(|error| {
+        RevisionError::ValidationFailed(format!("evaluator '{evaluator}': {error}"))
+    })
 }
 
 fn compile_snapshot(defs: &[EvaluatorDef]) -> Result<ActiveSnapshot, String> {

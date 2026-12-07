@@ -276,29 +276,26 @@ fn record_administrative_event(
     operation: &str,
     status: http::StatusCode,
 ) {
-    use wanaku_types::audit::{AuditCategory, AuditDecision, AuditEvent, AuditStore as _};
+    use wanaku_types::audit::AuditStore as _;
     let Some(store) = store else {
         return;
     };
-    let success = status.is_success();
+    store.record(administrative_event(ctx, operation, status));
+}
+
+fn administrative_event(
+    ctx: &HttpContext<'_>,
+    operation: &str,
+    status: http::StatusCode,
+) -> wanaku_types::audit::AuditEvent {
+    use wanaku_types::audit::{AuditCategory, AuditEvent};
+    let (decision, reason_code, explanation) = change_outcome(status.is_success());
     let mut event = AuditEvent::new(
         AuditCategory::Administrative,
-        if success {
-            AuditDecision::Allow
-        } else {
-            AuditDecision::Error
-        },
+        decision,
         operation,
-        if success {
-            "configuration_changed"
-        } else {
-            "configuration_change_failed"
-        },
-        if success {
-            "The governance configuration changed."
-        } else {
-            "The governance configuration change failed."
-        },
+        reason_code,
+        explanation,
     );
     event.protocol = "http".to_owned();
     event.target_type = Some("evaluator_configuration".to_owned());
@@ -309,11 +306,39 @@ fn record_administrative_event(
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
     {
-        event.request_id = Some(request_id.to_owned());
-        event.correlation_id = request_id.to_owned();
-        event.stream_id = request_id.to_owned();
+        correlate(&mut event, request_id);
     }
-    store.record(event);
+    event
+}
+
+/// The audit decision, reason code and explanation of a configuration change.
+const fn change_outcome(
+    success: bool,
+) -> (
+    wanaku_types::audit::AuditDecision,
+    &'static str,
+    &'static str,
+) {
+    if success {
+        (
+            wanaku_types::audit::AuditDecision::Allow,
+            "configuration_changed",
+            "The governance configuration changed.",
+        )
+    } else {
+        (
+            wanaku_types::audit::AuditDecision::Error,
+            "configuration_change_failed",
+            "The governance configuration change failed.",
+        )
+    }
+}
+
+/// Uses the request ID as the request, correlation and stream ID of an event.
+fn correlate(event: &mut wanaku_types::audit::AuditEvent, request_id: &str) {
+    event.request_id = Some(request_id.to_owned());
+    event.correlation_id = request_id.to_owned();
+    event.stream_id = request_id.to_owned();
 }
 
 fn parse_llm_connections_yaml(

@@ -103,40 +103,11 @@ fn client(connection: &LlmConnection) -> Result<LlmClient, LlmError> {
     LlmClient::new(&connection.url, &connection.model, &connection.api_key).ok_or(LlmError::Client)
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "prompt assembly with multiple optional sections"
-)]
 fn build_context_prompt(mcp: &McpContext<'_>) -> String {
     let mut prompt = String::with_capacity(4096);
 
     if !mcp.history.is_empty() {
-        prompt.push_str("## Conversation Context\n\n");
-        let capped = if mcp.history.len() > 10 {
-            &mcp.history[mcp.history.len() - 10..]
-        } else {
-            mcp.history
-        };
-        for interaction in capped {
-            if let Some(messages) = interaction.request_body.get("messages")
-                && let Some(arr) = messages.as_array()
-            {
-                for msg in arr {
-                    let role = msg
-                        .get("role")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("unknown");
-                    let content = msg
-                        .get("content")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or("");
-                    if !content.is_empty() {
-                        let _ = writeln!(prompt, "[{role}]: {}", llm::sanitize(content, 1000));
-                    }
-                }
-            }
-            prompt.push('\n');
-        }
+        write_history(&mut prompt, mcp.history);
     }
 
     let _ = write!(prompt, "## Request: {}\n\n", mcp.method);
@@ -158,18 +129,52 @@ fn build_context_prompt(mcp: &McpContext<'_>) -> String {
     }
 
     if !mcp.tools.is_empty() {
-        prompt.push_str("\n## Available Tools\n\n");
-        for tool in mcp.tools {
-            let _ = writeln!(
-                prompt,
-                "- {}: {}",
-                tool.name,
-                llm::sanitize(&tool.description, 200)
-            );
-        }
+        write_tools(&mut prompt, mcp.tools);
     }
 
     prompt
+}
+
+/// Writes the messages of the last 10 interactions.
+fn write_history(prompt: &mut String, history: &[wanaku_types::interactions::Interaction]) {
+    prompt.push_str("## Conversation Context\n\n");
+    let capped = if history.len() > 10 {
+        &history[history.len() - 10..]
+    } else {
+        history
+    };
+    for interaction in capped {
+        if let Some(messages) = interaction.request_body.get("messages")
+            && let Some(arr) = messages.as_array()
+        {
+            for msg in arr {
+                let role = msg
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let content = msg
+                    .get("content")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("");
+                if !content.is_empty() {
+                    let _ = writeln!(prompt, "[{role}]: {}", llm::sanitize(content, 1000));
+                }
+            }
+        }
+        prompt.push('\n');
+    }
+}
+
+fn write_tools(prompt: &mut String, tools: &[wanaku_types::registry::ToolEntry]) {
+    prompt.push_str("\n## Available Tools\n\n");
+    for tool in tools {
+        let _ = writeln!(
+            prompt,
+            "- {}: {}",
+            tool.name,
+            llm::sanitize(&tool.description, 200)
+        );
+    }
 }
 
 /// Retry an LLM operation with a correction prompt that includes
