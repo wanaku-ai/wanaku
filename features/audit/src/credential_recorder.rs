@@ -45,10 +45,6 @@ impl CredentialAuditSink for CredentialAuditRecorder {
 /// `credential/<purpose>` so discovery and invocation records stay distinct. The
 /// function copies only non-secret metadata; the record never carries a secret
 /// reference path or a resolved credential value.
-#[expect(
-    clippy::too_many_lines,
-    reason = "flat mapping of each non-secret record field onto the audit event"
-)]
 fn credential_audit_event(record: &CredentialAuditRecord) -> AuditEvent {
     let decision = match record.outcome {
         ResolutionOutcome::Resolved | ResolutionOutcome::CacheHit => AuditDecision::Allow,
@@ -77,6 +73,11 @@ fn credential_audit_event(record: &CredentialAuditRecord) -> AuditEvent {
     event.target_type = Some("forward".to_owned());
     event.upstream_id = Some(record.upstream_origin.clone());
 
+    record_attributes(&mut event, record);
+    event
+}
+
+fn record_attributes(event: &mut AuditEvent, record: &CredentialAuditRecord) {
     event.attributes.insert(
         "binding_id".to_owned(),
         serde_json::Value::String(record.binding_id.clone()),
@@ -105,7 +106,6 @@ fn credential_audit_event(record: &CredentialAuditRecord) -> AuditEvent {
         "expiry_category".to_owned(),
         serde_json::Value::String(record.expiry_category.as_str().to_owned()),
     );
-    event
 }
 
 #[cfg(test)]
