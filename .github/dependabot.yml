@@ -4,6 +4,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # rmcp exposes sse_stream::Sse in its StreamableHttpClient trait and still
+      # depends on sse-stream 0.2. Remove this rule when rmcp moves to 0.3.
+      - dependency-name: "sse-stream"
+        versions: [">= 0.3"]
     groups:
       wasmtime:
         applies-to: version-updates
