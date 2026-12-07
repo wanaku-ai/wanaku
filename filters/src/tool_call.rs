@@ -4,14 +4,13 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
-use wanaku_infra::mcp_client::ToolInvocation;
+use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, ToolInvocation};
 use wanaku_infra::registry::{ForwardAdmission, ForwardInvocation, RuntimeRegistry};
 use wanaku_types::config::ENV;
-use wanaku_types::credentials::CredentialPurpose;
-use wanaku_types::credentials::binding::UseScope;
 use wanaku_types::registry::ToolEntry;
 use wanaku_types::wasm::HostErrorKind;
 
+use crate::credentials::{ForwardCall, ForwardTarget, open_forward_exchange, start_forward_call};
 use crate::routing_audit::RoutingAudit;
 
 crate::body_filter_boilerplate!(ToolCallFilter, "wanaku_tool_call");
@@ -34,14 +33,15 @@ fn parse_body(body: &Option<Bytes>, json_rpc_id: serde_json::Value) -> ParsedBod
     }
 }
 
-fn resolve_tool(
+/// Return the tool that namespace resolution pinned, or look it up in the
+/// registry when no resolution stage ran.
+fn select_tool(
     ctx: &HttpFilterContext<'_>,
     registry: &RuntimeRegistry,
     namespace: &str,
     tool_name: &str,
-    id: &serde_json::Value,
-) -> Result<(ToolEntry, Option<ForwardInvocation>), FilterAction> {
-    let selected = match ctx.extensions.get::<wanaku_types::wasm::ResolvedTool>() {
+) -> Option<(ToolEntry, Option<ForwardInvocation>)> {
+    match ctx.extensions.get::<wanaku_types::wasm::ResolvedTool>() {
         Some(selected)
             if selected.0.name == tool_name
                 && selected
@@ -66,8 +66,17 @@ fn resolve_tool(
             registry.resolve_tool(namespace, tool_name)
         }
         _ => None,
-    };
-    match selected {
+    }
+}
+
+fn resolve_tool(
+    ctx: &HttpFilterContext<'_>,
+    registry: &RuntimeRegistry,
+    namespace: &str,
+    tool_name: &str,
+    id: &serde_json::Value,
+) -> Result<(ToolEntry, Option<ForwardInvocation>), FilterAction> {
+    match select_tool(ctx, registry, namespace, tool_name) {
         Some((t, forward)) => {
             tracing::debug!(
                 tool = %t.name,
@@ -102,149 +111,261 @@ fn arguments_are_object(body: &Option<Bytes>) -> bool {
         .is_some_and(|arguments| !arguments.is_object())
 }
 
+/// Validate the `tools/call` body and read the tool name from the request metadata.
+fn parse_request(
+    ctx: &HttpFilterContext<'_>,
+    body: &Option<Bytes>,
+) -> Result<(ParsedBody, String), FilterAction> {
+    let json_rpc_id =
+        crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+    if !arguments_are_object(body) {
+        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "invalid_arguments");
+        return Err(crate::response::json_rpc_error(
+            &json_rpc_id,
+            crate::response::JSONRPC_INVALID_PARAMS,
+            "tool arguments must be an object",
+        ));
+    }
+    let parsed = parse_body(body, json_rpc_id);
+    match ctx.get_metadata(crate::MCP_NAME_KEY) {
+        Some(n) => Ok((parsed, n.to_owned())),
+        None => {
+            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_target");
+            Err(crate::response::json_rpc_error(
+                &parsed.id,
+                crate::response::JSONRPC_INVALID_PARAMS,
+                "missing tool name in tools/call",
+            ))
+        }
+    }
+}
+
+/// Return the namespace the request targets.
+fn request_namespace<'a>(ctx: &'a HttpFilterContext<'_>) -> &'a str {
+    ctx.get_metadata(crate::namespace::NAMESPACE_METADATA_KEY)
+        .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE)
+}
+
+/// Record the virtual namespace owner, strip the correlation argument and log
+/// the call. Returns the conversation id.
+fn prepare_call(ctx: &HttpFilterContext<'_>, parsed: &mut ParsedBody, tool_name: &str) -> String {
+    let namespace = request_namespace(ctx);
+    parsed.virtual_owner = ctx
+        .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
+        .map(|_| namespace.to_owned());
+    let conversation_id = take_conversation_id(&mut parsed.arguments);
+    log_tool_call(ctx, tool_name, namespace, &conversation_id, parsed);
+    conversation_id
+}
+
+/// Remove the correlation argument from the tool arguments and return its value.
+fn take_conversation_id(arguments: &mut HashMap<String, serde_json::Value>) -> String {
+    arguments
+        .remove(wanaku_types::correlation::REQUEST_ID_ARG)
+        .map_or_else(
+            || "-".to_owned(),
+            |v| match v {
+                serde_json::Value::String(s) => s,
+                other => other.to_string(),
+            },
+        )
+}
+
+/// Log the `tools/call` request without header or argument values.
+fn log_tool_call(
+    ctx: &HttpFilterContext<'_>,
+    tool_name: &str,
+    namespace: &str,
+    conversation_id: &str,
+    parsed: &ParsedBody,
+) {
+    let request_id = ctx
+        .request
+        .headers
+        .get("x-request-id")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("-");
+
+    // Never trace header values: forwarded requests can carry credentials
+    // (e.g. Authorization) and broker-managed credential headers. Only the
+    // header names are safe to log. See issue #1874 (redaction boundary).
+    for name in ctx.request.headers.keys() {
+        tracing::trace!(header = %name, "tools/call request header present");
+    }
+
+    tracing::info!(
+        tool = %tool_name,
+        namespace = %namespace,
+        conversation_id = %conversation_id,
+        x_request_id = %request_id,
+        "tools/call"
+    );
+
+    // #1964: never log argument values — a tools/call argument can carry an
+    // injected credential or PII. Log only the argument key names so the
+    // request shape stays debuggable without exposing secrets.
+    tracing::debug!(
+        tool = %tool_name,
+        argument_keys = ?parsed.arguments.keys().collect::<Vec<_>>(),
+        "parsed tools/call request body (x-request-id stripped, argument values not logged)"
+    );
+}
+
+/// Find the tool in the registry, recording a terminal audit when the lookup fails.
+fn lookup_tool(
+    ctx: &HttpFilterContext<'_>,
+    tool_name: &str,
+    id: &serde_json::Value,
+) -> Result<(ToolEntry, Option<ForwardInvocation>), FilterAction> {
+    let namespace = request_namespace(ctx);
+    let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
+        tracing::error!("RuntimeRegistry not found in request extensions");
+        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "registry_unavailable");
+        return Err(crate::response::json_rpc_error(
+            id,
+            crate::response::JSONRPC_INTERNAL_ERROR,
+            "internal error: registry unavailable",
+        ));
+    };
+
+    resolve_tool(ctx, registry, namespace, tool_name, id).inspect_err(|_| {
+        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "target_not_found");
+    })
+}
+
+/// Run a WASM tool handler and inspect its result.
+async fn call_wasm_tool(
+    ctx: &mut HttpFilterContext<'_>,
+    parsed: &ParsedBody,
+    tool: &ToolEntry,
+) -> Result<FilterAction, FilterError> {
+    let response = crate::wasm::call_handler(ctx, &parsed.id, tool, &parsed.arguments).await?;
+    Ok(crate::integrity::inspect_response(
+        ctx,
+        wanaku_types::integrity::ContentKind::ToolResult,
+        response,
+    )
+    .await)
+}
+
+/// Reject a tool whose type has no handler.
+fn unsupported_tool(
+    ctx: &HttpFilterContext<'_>,
+    parsed: &ParsedBody,
+    tool: &ToolEntry,
+) -> FilterAction {
+    warn!(tool = %tool.name, tool_type = %tool.type_, "unsupported tool type — only MCP-forwarded tools are supported");
+    RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "unsupported_target_type");
+    crate::response::json_rpc_error(
+        &parsed.id,
+        crate::response::JSONRPC_INTERNAL_ERROR,
+        &format!(
+            "unsupported tool type '{}': only MCP-forwarded tools are supported",
+            tool.type_
+        ),
+    )
+}
+
+/// The governed item of a forwarded `tools/call`.
+fn forward_target(tool: &ToolEntry) -> ForwardTarget<'_> {
+    ForwardTarget {
+        operation: crate::TOOLS_CALL,
+        kind: "tool",
+        audit_name: &tool.name,
+        item: &tool.name,
+        namespace: tool
+            .namespace
+            .as_deref()
+            .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE),
+        forward_id: tool.forward_id.as_deref(),
+    }
+}
+
+/// Check the forward provenance of a forwarded tool, then start the call.
+fn start_forward<'a>(
+    ctx: &HttpFilterContext<'_>,
+    tool: &ToolEntry,
+    invocation: Option<&'a ForwardInvocation>,
+    id: &serde_json::Value,
+) -> Result<ForwardCall<'a>, FilterAction> {
+    if tool.forward_id.is_none() {
+        warn!(tool = %tool.name, "forwarded tool missing forwardId provenance");
+        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_forward_provenance");
+        return Err(crate::response::json_rpc_error(
+            id,
+            crate::response::JSONRPC_INTERNAL_ERROR,
+            "forwarded tool has no forwardId provenance",
+        ));
+    }
+    start_forward_call(ctx, &forward_target(tool), invocation, id)
+}
+
+/// Map allow-listed client headers into the tool arguments, then validate the
+/// arguments against the tool schema. Returns the call for the next step, or
+/// the response that ends the call.
+async fn prepare_arguments<'a>(
+    ctx: &HttpFilterContext<'_>,
+    parsed: &mut ParsedBody,
+    tool: &ToolEntry,
+    forward_headers: &HashMap<HeaderName, HeaderValue>,
+    call: ForwardCall<'a>,
+) -> Result<ForwardCall<'a>, FilterAction> {
+    if tool.inject_header_args() {
+        let previous_len = parsed.arguments.len();
+        inject_header_arguments(&mut parsed.arguments, &tool.input_schema, forward_headers);
+        if parsed.arguments.len() > previous_len {
+            crate::integrity::inspect_mapped_arguments(ctx, &mut parsed.arguments, &parsed.id)
+                .await?;
+        }
+    }
+
+    if let Err(message) = crate::wasm::validate_arguments(tool, &parsed.arguments) {
+        let action = crate::response::json_rpc_error(
+            &parsed.id,
+            crate::response::JSONRPC_INVALID_PARAMS,
+            &message,
+        );
+        return Err(RoutingAudit::reject(
+            call.audit,
+            action,
+            "invalid_arguments",
+        ));
+    }
+    Ok(call)
+}
+
 impl ToolCallFilter {
-    #[expect(
-        clippy::too_many_lines,
-        reason = "MCP protocol handler with JSON-RPC response construction"
-    )]
     async fn handle_body(
         &self,
         ctx: &mut HttpFilterContext<'_>,
         body: &mut Option<Bytes>,
     ) -> Result<FilterAction, FilterError> {
-        let Some(method) = ctx.get_metadata(crate::MCP_METHOD_KEY) else {
-            return Ok(FilterAction::Continue);
-        };
-
-        if method != crate::TOOLS_CALL {
+        if ctx.get_metadata(crate::MCP_METHOD_KEY) != Some(crate::TOOLS_CALL) {
             return Ok(FilterAction::Continue);
         }
 
-        let json_rpc_id =
-            crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
-        if !arguments_are_object(body) {
-            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "invalid_arguments");
-            return Ok(crate::response::json_rpc_error(
-                &json_rpc_id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                "tool arguments must be an object",
-            ));
-        }
-        let mut parsed = parse_body(body, json_rpc_id);
-
-        let tool_name = match ctx.get_metadata(crate::MCP_NAME_KEY) {
-            Some(n) => n.to_owned(),
-            None => {
-                RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_target");
-                return Ok(crate::response::json_rpc_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INVALID_PARAMS,
-                    "missing tool name in tools/call",
-                ));
-            }
+        let (mut parsed, tool_name) = match parse_request(ctx, body) {
+            Ok(request) => request,
+            Err(action) => return Ok(action),
         };
+        let conversation_id = prepare_call(ctx, &mut parsed, &tool_name);
 
-        let namespace = ctx
-            .get_metadata(crate::namespace::NAMESPACE_METADATA_KEY)
-            .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
-
-        parsed.virtual_owner = ctx
-            .get_metadata(wanaku_types::VIRTUAL_NAMESPACE_METADATA_KEY)
-            .map(|_| namespace.to_owned());
-
-        let conversation_id = parsed
-            .arguments
-            .remove(wanaku_types::correlation::REQUEST_ID_ARG)
-            .map_or_else(
-                || "-".to_owned(),
-                |v| match v {
-                    serde_json::Value::String(s) => s,
-                    other => other.to_string(),
-                },
-            );
-
-        let request_id = ctx
-            .request
-            .headers
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("-");
-
-        // Never trace header values: forwarded requests can carry credentials
-        // (e.g. Authorization) and broker-managed credential headers. Only the
-        // header names are safe to log. See issue #1874 (redaction boundary).
-        for name in ctx.request.headers.keys() {
-            tracing::trace!(header = %name, "tools/call request header present");
-        }
-
-        tracing::info!(
-            tool = %tool_name,
-            namespace = %namespace,
-            conversation_id = %conversation_id,
-            x_request_id = %request_id,
-            "tools/call"
-        );
-
-        // #1964: never log argument values — a tools/call argument can carry an
-        // injected credential or PII. Log only the argument key names so the
-        // request shape stays debuggable without exposing secrets.
-        tracing::debug!(
-            tool = %tool_name,
-            argument_keys = ?parsed.arguments.keys().collect::<Vec<_>>(),
-            "parsed tools/call request body (x-request-id stripped, argument values not logged)"
-        );
-
-        let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
-            tracing::error!("RuntimeRegistry not found in request extensions");
-            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "registry_unavailable");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INTERNAL_ERROR,
-                "internal error: registry unavailable",
-            ));
-        };
-
-        let (tool, admission) = match resolve_tool(ctx, registry, namespace, &tool_name, &parsed.id)
-        {
+        let (tool, admission) = match lookup_tool(ctx, &tool_name, &parsed.id) {
             Ok(tool) => tool,
-            Err(action) => {
-                RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "target_not_found");
-                return Ok(action);
-            }
+            Err(action) => return Ok(action),
         };
 
         if tool.type_ == "wasm" {
-            let response =
-                crate::wasm::call_handler(ctx, &parsed.id, &tool, &parsed.arguments).await?;
-            return Ok(crate::integrity::inspect_response(
-                ctx,
-                wanaku_types::integrity::ContentKind::ToolResult,
-                response,
-            )
-            .await);
+            return call_wasm_tool(ctx, &parsed, &tool).await;
         }
 
         if tool.is_mcp_forward() {
-            return self
-                .forward_tool(
-                    ctx,
-                    &mut parsed,
-                    (&tool, admission.as_ref()),
-                    &conversation_id,
-                )
-                .await;
+            let target = (&tool, admission.as_ref());
+            let call = self.forward_tool(ctx, &mut parsed, target, &conversation_id);
+            return Box::pin(call).await;
         }
 
-        warn!(tool = %tool_name, tool_type = %tool.type_, "unsupported tool type — only MCP-forwarded tools are supported");
-        RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "unsupported_target_type");
-        Ok(crate::response::json_rpc_error(
-            &parsed.id,
-            crate::response::JSONRPC_INTERNAL_ERROR,
-            &format!(
-                "unsupported tool type '{}': only MCP-forwarded tools are supported",
-                tool.type_
-            ),
-        ))
+        Ok(unsupported_tool(ctx, &parsed, &tool))
     }
 
     async fn forward_tool(
@@ -254,117 +375,40 @@ impl ToolCallFilter {
         (tool, invocation): (&ToolEntry, Option<&ForwardInvocation>),
         conversation_id: &str,
     ) -> Result<FilterAction, FilterError> {
-        let tool_name = tool.name.as_str();
-        let namespace = tool
-            .namespace
-            .as_deref()
-            .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
-        if tool.forward_id.is_none() {
-            warn!(tool = %tool_name, "forwarded tool missing forwardId provenance");
-            RoutingAudit::record_terminal(ctx, crate::TOOLS_CALL, "missing_forward_provenance");
-            return Ok(crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INTERNAL_ERROR,
-                "forwarded tool has no forwardId provenance",
-            ));
-        }
-        let audit = RoutingAudit::start(
-            ctx,
-            crate::TOOLS_CALL,
-            Some(tool_name),
-            tool.forward_id.as_deref(),
-            "mcp_forward",
-        );
-        let invocation = match crate::credentials::require_available_forward(
-            invocation, "tool", tool_name, &parsed.id,
-        ) {
-            Ok(invocation) => invocation,
-            Err(action) => return Ok(RoutingAudit::reject(audit, action, "forward_unavailable")),
+        let call = match start_forward(ctx, tool, invocation, &parsed.id) {
+            Ok(call) => call,
+            Err(action) => return Ok(action),
         };
-        let forward = &invocation.forward;
-        let admission = &invocation.admission;
-        let address = forward.address.clone();
-        let invoker = match crate::invoker::invoker_from_extensions(ctx, &parsed.id) {
-            Ok(invoker) => invoker,
-            Err(action) => return Ok(RoutingAudit::reject(audit, action, "invoker_unavailable")),
-        };
+        let invocation = call.invocation;
 
         let forward_headers = collect_forward_headers(&ctx.request.headers, tool);
-        if tool.inject_header_args() {
-            let previous_len = parsed.arguments.len();
-            inject_header_arguments(&mut parsed.arguments, &tool.input_schema, &forward_headers);
-            if parsed.arguments.len() > previous_len
-                && let Err(action) = crate::integrity::inspect_mapped_arguments(
-                    ctx,
-                    &mut parsed.arguments,
-                    &parsed.id,
-                )
-                .await
-            {
-                return Ok(action);
-            }
-        }
-
-        if let Err(message) = crate::wasm::validate_arguments(tool, &parsed.arguments) {
-            let action = crate::response::json_rpc_error(
-                &parsed.id,
-                crate::response::JSONRPC_INVALID_PARAMS,
-                &message,
-            );
-            return Ok(RoutingAudit::reject(audit, action, "invalid_arguments"));
-        }
+        let call = match prepare_arguments(ctx, parsed, tool, &forward_headers, call).await {
+            Ok(call) => call,
+            Err(action) => return Ok(action),
+        };
 
         // Inject brokered credentials only after governance has allowed the
         // call and after client-header argument mapping, so managed
         // credentials never leak into tool arguments.
-        let request = crate::credentials::ForwardCredentialRequest {
-            forward,
-            admission: Some(admission),
-            address: &address,
-            purpose: CredentialPurpose::Invocation,
-            scope: UseScope {
-                namespace: Some(namespace),
-                governed_item: Some(tool_name),
-                operation: Some(crate::TOOLS_CALL),
-                identity: None,
-            },
-            json_rpc_id: &parsed.id,
-        };
-        let exchange = match crate::credentials::prepare_forward_exchange(
-            ctx,
-            invocation,
-            &request,
-            forward_headers,
-            invoker,
-        )
-        .await
-        {
+        let target = forward_target(tool);
+        let exchange = open_forward_exchange(ctx, &target, call, &parsed.id, forward_headers);
+        let (exchange, audit) = match Box::pin(exchange).await {
             Ok(exchange) => exchange,
-            Err(action) => {
-                return Ok(RoutingAudit::reject(
-                    audit,
-                    action,
-                    "forward_preflight_failed",
-                ));
-            }
+            Err(action) => return Ok(action),
         };
 
-        tracing::debug!("Invoking tool {tool_name} with a tracking id of {conversation_id}");
+        tracing::debug!(
+            "Invoking tool {} with a tracking id of {conversation_id}",
+            tool.name
+        );
+        let target = (invocation.forward.address.as_str(), &invocation.admission);
         let response = self
-            .handle_forwarded_call((&address, admission), tool_name, parsed, (exchange, audit))
+            .handle_forwarded_call(target, &tool.name, parsed, (exchange, audit))
             .await?;
-        Ok(crate::integrity::inspect_response(
-            ctx,
-            wanaku_types::integrity::ContentKind::ToolResult,
-            response,
-        )
-        .await)
+        let kind = wanaku_types::integrity::ContentKind::ToolResult;
+        Ok(crate::integrity::inspect_response(ctx, kind, response).await)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "MCP forwarding handler with error paths"
-    )]
     async fn handle_forwarded_call(
         &self,
         (address, admission): (&str, &ForwardAdmission),
@@ -372,11 +416,7 @@ impl ToolCallFilter {
         parsed: &ParsedBody,
         (exchange, audit): (crate::credentials::ForwardExchange, Option<RoutingAudit>),
     ) -> Result<FilterAction, FilterError> {
-        let crate::credentials::ForwardExchange {
-            invoker,
-            headers: forward_headers,
-            redactor,
-        } = exchange;
+        let forward_headers = exchange.headers;
         trace!(
             tool = %tool_name,
             uri = %address,
@@ -384,13 +424,7 @@ impl ToolCallFilter {
             "forwarding tools/call to remote MCP server"
         );
 
-        let arguments = serde_json::Value::Object(
-            parsed
-                .arguments
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
-        );
+        let arguments = serde_json::Value::Object(parsed.arguments.clone().into_iter().collect());
 
         // #1964: capture the exact forwarded header values before they move into
         // the MCP client. These are allow-listed request headers (for example,
@@ -398,7 +432,8 @@ impl ToolCallFilter {
         // error path redacts it by exact match, even when it has no known shape.
         let forwarded_values = forwarded_header_values(&forward_headers);
 
-        let result = invoker
+        let result = exchange
+            .invoker
             .call_tool(ToolInvocation {
                 address,
                 tool_name,
@@ -407,47 +442,89 @@ impl ToolCallFilter {
                 admission,
             })
             .await;
-        RoutingAudit::finish(
-            audit,
-            result
-                .as_ref()
-                .err()
-                .map(wanaku_infra::mcp_client::McpClientError::host_kind),
-            result.as_ref().is_ok_and(|result| result.is_error),
-        );
-        match result {
-            Ok(call_result) => {
-                let mut response =
-                    build_success_response(&parsed.id, &call_result, &redactor, &forwarded_values);
-                if let Some(namespace) = &parsed.virtual_owner {
-                    crate::namespace::qualify_resource_result(
-                        &mut response["result"],
-                        namespace,
-                        crate::TOOLS_CALL,
-                    );
-                }
-                let response_body = Bytes::from(response.to_string());
-                Ok(FilterAction::Reject(crate::response::json_response(
-                    response_body,
-                )))
-            }
-            Err(e) => {
-                // #1964: redact forwarded header values, their token segments, and
-                // audit-shaped text from the upstream error.
-                let detail = redacted_forward_error(&e, &forwarded_values);
-                // #1874: also strip any brokered secret the upstream echoed back,
-                // matched by the exact injected material as a backstop.
-                let detail = redactor.redact(&detail);
-                warn!(tool = %tool_name, "MCP forward call failed");
-                Ok(crate::response::json_rpc_host_error(
-                    &parsed.id,
-                    crate::response::JSONRPC_INTERNAL_ERROR,
-                    e.host_kind(),
-                    &detail,
-                ))
-            }
+        finish_call_audit(audit, &result);
+        Ok(forwarded_response(
+            tool_name,
+            parsed,
+            result,
+            &exchange.redactor,
+            &forwarded_values,
+        ))
+    }
+}
+
+/// Record the outcome of a forwarded call in its routing audit.
+fn finish_call_audit(
+    audit: Option<RoutingAudit>,
+    result: &Result<CallToolResponse, McpClientError>,
+) {
+    RoutingAudit::finish(
+        audit,
+        result.as_ref().err().map(McpClientError::host_kind),
+        result.as_ref().is_ok_and(|result| result.is_error),
+    );
+}
+
+/// Build the response for a forwarded call result.
+fn forwarded_response(
+    tool_name: &str,
+    parsed: &ParsedBody,
+    result: Result<
+        wanaku_infra::mcp_client::CallToolResponse,
+        wanaku_infra::mcp_client::McpClientError,
+    >,
+    redactor: &crate::credentials::CredentialRedactor,
+    forwarded_values: &[String],
+) -> FilterAction {
+    match result {
+        Ok(call_result) => forwarded_success(parsed, &call_result, redactor, forwarded_values),
+        Err(e) => {
+            warn!(tool = %tool_name, "MCP forward call failed");
+            forwarded_failure(parsed, &e, redactor, forwarded_values)
         }
     }
+}
+
+/// Build the response for a successful forwarded call, qualified for a
+/// virtual namespace owner.
+fn forwarded_success(
+    parsed: &ParsedBody,
+    call_result: &CallToolResponse,
+    redactor: &crate::credentials::CredentialRedactor,
+    forwarded_values: &[String],
+) -> FilterAction {
+    let mut response = build_success_response(&parsed.id, call_result, redactor, forwarded_values);
+    if let Some(namespace) = &parsed.virtual_owner {
+        crate::namespace::qualify_resource_result(
+            &mut response["result"],
+            namespace,
+            crate::TOOLS_CALL,
+        );
+    }
+    let response_body = Bytes::from(response.to_string());
+    FilterAction::Reject(crate::response::json_response(response_body))
+}
+
+/// Build the error response for a failed forwarded call, with forwarded values
+/// and brokered secrets redacted from the upstream error.
+fn forwarded_failure(
+    parsed: &ParsedBody,
+    error: &McpClientError,
+    redactor: &crate::credentials::CredentialRedactor,
+    forwarded_values: &[String],
+) -> FilterAction {
+    // #1964: redact forwarded header values, their token segments, and
+    // audit-shaped text from the upstream error.
+    let detail = redacted_forward_error(error, forwarded_values);
+    // #1874: also strip any brokered secret the upstream echoed back,
+    // matched by the exact injected material as a backstop.
+    let detail = redactor.redact(&detail);
+    crate::response::json_rpc_host_error(
+        &parsed.id,
+        crate::response::JSONRPC_INTERNAL_ERROR,
+        error.host_kind(),
+        &detail,
+    )
 }
 
 /// Collect the readable forwarded header values so the error path can redact them.
@@ -527,7 +604,7 @@ fn redact_forwarded_text(text: &str, forwarded_values: &[String]) -> String {
 /// sanitized the same way a transport error is.
 fn build_success_response(
     id: &serde_json::Value,
-    call_result: &wanaku_infra::mcp_client::CallToolResponse,
+    call_result: &CallToolResponse,
     redactor: &crate::credentials::CredentialRedactor,
     forwarded_values: &[String],
 ) -> serde_json::Value {
@@ -1369,19 +1446,31 @@ mod filter_tests {
         }
     }
 
-    #[tokio::test]
-    async fn deletion_rejects_a_call_waiting_for_credentials() {
+    /// Build a broker whose resolver waits on `pause` before it resolves.
+    fn pausing_broker(pause: &Arc<InvocationPause>) -> Arc<CredentialBroker> {
+        let resolvers = ResolverRegistry::new().with_resolver(Arc::new(PausingResolver {
+            pause: pause.clone(),
+            resolver: FakeResolver::new().with_value("token", SECRET),
+        }));
+        Arc::new(CredentialBroker::new(resolvers))
+    }
+
+    /// Build a registry whose binding caches resolved credentials, with the
+    /// forwarded tool registered.
+    fn caching_registry() -> RuntimeRegistry {
         let registry = registry(Some("b1"), Some("fake:token"));
         let mut binding = registry.get_binding("b1").unwrap();
         binding.cache.max_ttl_seconds = Some(60);
         registry.register_binding(binding);
         registry.register_tool(tool(Some(FORWARD_ID), true));
+        registry
+    }
+
+    #[tokio::test]
+    async fn deletion_rejects_a_call_waiting_for_credentials() {
+        let registry = caching_registry();
         let pause = Arc::new(InvocationPause::default());
-        let resolvers = ResolverRegistry::new().with_resolver(Arc::new(PausingResolver {
-            pause: pause.clone(),
-            resolver: FakeResolver::new().with_value("token", SECRET),
-        }));
-        let broker = Arc::new(CredentialBroker::new(resolvers));
+        let broker = pausing_broker(&pause);
         let invoker = RecordingInvoker::succeeding(json!({"content": []}));
         let req = request(&[]);
         let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
@@ -1481,16 +1570,9 @@ mod filter_tests {
         assert_eq!(response["result"]["isError"], false);
     }
 
-    #[tokio::test]
-    async fn integrity_rewrites_arguments_and_withholds_forwarded_result() {
-        let registry = registry(None, None);
-        registry.register_tool(tool(Some(FORWARD_ID), true));
-        let invoker = RecordingInvoker::succeeding(json!({
-            "content": [{"type": "text", "text": "private result"}]
-        }));
-        let req = request(&[("x-client-token", "client-value")]);
-        let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
-        ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
+    /// Build an integrity filter that redacts the message and the mapped header
+    /// argument, and blocks a private tool result.
+    fn sanitizing_integrity_filter() -> Box<dyn praxis_filter::HttpFilter> {
         let config = serde_yaml::from_str(
             r"
 rules:
@@ -1511,7 +1593,20 @@ rules:
 ",
         )
         .unwrap();
-        let integrity = crate::integrity::IntegrityFilter::from_config(&config).unwrap();
+        crate::integrity::IntegrityFilter::from_config(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn integrity_rewrites_arguments_and_withholds_forwarded_result() {
+        let registry = registry(None, None);
+        registry.register_tool(tool(Some(FORWARD_ID), true));
+        let invoker = RecordingInvoker::succeeding(json!({
+            "content": [{"type": "text", "text": "private result"}]
+        }));
+        let req = request(&[("x-client-token", "client-value")]);
+        let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
+        ctx.set_metadata(crate::MCP_NAME_KEY, "echo");
+        let integrity = sanitizing_integrity_filter();
         let mut body = Some(bytes::Bytes::from_static(BODY.as_bytes()));
         assert!(matches!(
             integrity
@@ -1529,11 +1624,9 @@ rules:
         assert!(response.get("result").is_none());
         let calls = invoker.calls();
         assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0].arguments.as_ref().unwrap()["message"],
-            "[REDACTED]"
-        );
-        assert_eq!(calls[0].arguments.as_ref().unwrap()["client"], "[REDACTED]");
+        let arguments = calls[0].arguments.as_ref().unwrap();
+        assert_eq!(arguments["message"], "[REDACTED]");
+        assert_eq!(arguments["client"], "[REDACTED]");
     }
 
     #[tokio::test]
@@ -1555,16 +1648,104 @@ rules:
         assert!(!message.contains(SECRET), "leaked: {message}");
     }
 
-    #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "whole-filter fixture and routing evidence matrix"
-    )]
-    async fn audit_records_dispatch_outcomes_without_request_or_upstream_details() {
-        use wanaku_infra::audit::InMemoryAuditStore;
-        use wanaku_types::audit::{
-            AuditCategory, AuditDecision, AuditHandle, AuditQuery, AuditStore,
+    fn audit_store() -> Arc<wanaku_infra::audit::InMemoryAuditStore> {
+        Arc::new(wanaku_infra::audit::InMemoryAuditStore::configured(
+            10,
+            None,
+            wanaku_types::audit_redaction::AuditRedactor::default(),
+            true,
+            None,
+        ))
+    }
+
+    /// Run one `tools/call` through the filter with an in-memory audit store.
+    /// Returns the store and the request id of the call.
+    async fn dispatch_with_audit(
+        registry: &RuntimeRegistry,
+        invoker: &Arc<RecordingInvoker>,
+    ) -> (Arc<wanaku_infra::audit::InMemoryAuditStore>, String) {
+        let mut req = request(&[("x-client-token", "client-value")]);
+        req.uri = "/default/mcp".parse().unwrap();
+        let mut ctx = filter_context(&req, crate::TOOLS_CALL, registry, invoker);
+        let store = audit_store();
+        ctx.extensions
+            .insert(wanaku_types::audit::AuditHandle::new(store.clone()));
+        let mut body = Some(bytes::Bytes::from_static(
+            br#"{"jsonrpc":"2.0","id":7,"params":{"arguments":{"message":"private argument"}}}"#,
+        ));
+        pin_tool(&mut ctx, &mut body).await;
+        let request_id = ctx
+            .extensions
+            .get::<wanaku_types::audit::McpExecutionId>()
+            .unwrap()
+            .0
+            .clone();
+        let filter = ToolCallFilter {
+            max_body_bytes: 1024,
         };
+        let _action = Box::pin(filter.handle_body(&mut ctx, &mut body))
+            .await
+            .unwrap();
+        (store, request_id)
+    }
+
+    /// Assert the single routing event of `request_id`: its outcome, and that
+    /// it carries no request or upstream details.
+    fn assert_routing_event(
+        store: &wanaku_infra::audit::InMemoryAuditStore,
+        request_id: &str,
+        (decision, reason, error_category): (wanaku_types::audit::AuditDecision, &str, &Value),
+    ) {
+        use wanaku_types::audit::{AuditCategory, AuditQuery, AuditStore};
+
+        let page = store.query(&AuditQuery {
+            correlation_id: Some(request_id.to_owned()),
+            category: Some(AuditCategory::Routing),
+            ..AuditQuery::default()
+        });
+        assert_eq!(page.total, 1);
+        let event = &page.events[0];
+        assert_eq!(event.request_id.as_deref(), Some(request_id));
+        assert_eq!(event.namespace.as_deref(), Some("default"));
+        assert_eq!(event.operation, crate::TOOLS_CALL);
+        assert_eq!(event.target.as_deref(), Some("echo"));
+        assert_eq!(event.upstream_id.as_deref(), Some(FORWARD_ID));
+        assert!(event.duration_ms.is_some());
+        assert_eq!(event.decision, decision);
+        assert_eq!(event.reason_code, reason);
+        assert_eq!(
+            event
+                .attributes
+                .get("error_category")
+                .unwrap_or(&Value::Null),
+            error_category
+        );
+        assert_no_private_details(event);
+    }
+
+    fn assert_no_private_details(event: &wanaku_types::audit::AuditEvent) {
+        assert!(!event.redaction.payload_captured);
+        let serialized = serde_json::to_string(event).unwrap();
+        for private in [
+            "client-value",
+            SECRET,
+            ADDRESS,
+            "private upstream detail",
+            "private argument",
+        ] {
+            assert!(!serialized.contains(private));
+        }
+    }
+
+    fn mark_forward_unavailable(registry: &RuntimeRegistry) {
+        let mut forward = registry.get_forward(FORWARD_ID).unwrap();
+        forward.available = false;
+        registry.register_forward(forward);
+    }
+
+    #[tokio::test]
+    async fn audit_records_dispatch_outcomes_without_request_or_upstream_details() {
+        use wanaku_types::audit::AuditDecision;
 
         let registry = registry(Some("b1"), Some("fake:token"));
         registry.register_tool(tool(Some(FORWARD_ID), true));
@@ -1589,71 +1770,10 @@ rules:
             ),
         ] {
             if reason == "routing_rejected" {
-                let mut forward = registry.get_forward(FORWARD_ID).unwrap();
-                forward.available = false;
-                registry.register_forward(forward);
+                mark_forward_unavailable(&registry);
             }
-            let mut req = request(&[("x-client-token", "client-value")]);
-            req.uri = "/default/mcp".parse().unwrap();
-            let mut ctx = filter_context(&req, crate::TOOLS_CALL, &registry, &invoker);
-            let store = Arc::new(InMemoryAuditStore::configured(
-                10,
-                None,
-                wanaku_types::audit_redaction::AuditRedactor::default(),
-                true,
-                None,
-            ));
-            ctx.extensions.insert(AuditHandle::new(store.clone()));
-            let mut body = Some(bytes::Bytes::from_static(
-                br#"{"jsonrpc":"2.0","id":7,"params":{"arguments":{"message":"private argument"}}}"#,
-            ));
-            pin_tool(&mut ctx, &mut body).await;
-            let request_id = ctx
-                .extensions
-                .get::<wanaku_types::audit::McpExecutionId>()
-                .unwrap()
-                .0
-                .clone();
-            let filter = ToolCallFilter {
-                max_body_bytes: 1024,
-            };
-            let _action = Box::pin(filter.handle_body(&mut ctx, &mut body))
-                .await
-                .unwrap();
-
-            let page = store.query(&AuditQuery {
-                correlation_id: Some(request_id.clone()),
-                category: Some(AuditCategory::Routing),
-                ..AuditQuery::default()
-            });
-            assert_eq!(page.total, 1);
-            let event = &page.events[0];
-            assert_eq!(event.request_id.as_deref(), Some(request_id.as_str()));
-            assert_eq!(event.namespace.as_deref(), Some("default"));
-            assert_eq!(event.operation, crate::TOOLS_CALL);
-            assert_eq!(event.target.as_deref(), Some("echo"));
-            assert_eq!(event.upstream_id.as_deref(), Some(FORWARD_ID));
-            assert!(event.duration_ms.is_some());
-            assert_eq!(event.decision, decision);
-            assert_eq!(event.reason_code, reason);
-            assert_eq!(
-                event
-                    .attributes
-                    .get("error_category")
-                    .unwrap_or(&Value::Null),
-                &error_category
-            );
-            assert!(!event.redaction.payload_captured);
-            let serialized = serde_json::to_string(event).unwrap();
-            for private in [
-                "client-value",
-                SECRET,
-                ADDRESS,
-                "private upstream detail",
-                "private argument",
-            ] {
-                assert!(!serialized.contains(private));
-            }
+            let (store, request_id) = dispatch_with_audit(&registry, &invoker).await;
+            assert_routing_event(&store, &request_id, (decision, reason, &error_category));
         }
     }
 
