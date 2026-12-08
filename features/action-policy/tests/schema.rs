@@ -1,4 +1,4 @@
-use serde_json::json;
+use serde_json::{Value, json};
 use wanaku_feature_action_policy::{
     ActionPolicy, Effect, MatchExpression, MatchKind, Predicate, Rule, Selectors, TargetType,
     ValidationError,
@@ -222,49 +222,75 @@ fn rejects_prefix_target_name() {
     );
 }
 
-#[test]
-#[expect(clippy::too_many_lines, reason = "missing-value operator matrix")]
-fn missing_values_only_match_exists_false() -> Result<(), Box<dyn std::error::Error>> {
-    let document = json!({});
-    let predicates = vec![
-        Predicate::Exists {
-            pointer: "/missing".to_owned(),
-            value: false,
-        },
-        Predicate::Equals {
-            pointer: "/missing".to_owned(),
-            value: json!(null),
-        },
-        Predicate::NotEquals {
-            pointer: "/missing".to_owned(),
-            value: json!(null),
-        },
-        Predicate::OneOf {
-            pointer: "/missing".to_owned(),
-            values: vec![json!(null)],
-        },
-        Predicate::NotOneOf {
-            pointer: "/missing".to_owned(),
-            values: vec![json!(null)],
-        },
-    ];
-    let mut candidate = rule("missing");
+fn exists(pointer: &str, value: bool) -> Predicate {
+    Predicate::Exists {
+        pointer: pointer.to_owned(),
+        value,
+    }
+}
+
+fn equals(pointer: &str, value: Value) -> Predicate {
+    Predicate::Equals {
+        pointer: pointer.to_owned(),
+        value,
+    }
+}
+
+fn not_equals(pointer: &str, value: Value) -> Predicate {
+    Predicate::NotEquals {
+        pointer: pointer.to_owned(),
+        value,
+    }
+}
+
+fn one_of(pointer: &str, values: Vec<Value>) -> Predicate {
+    Predicate::OneOf {
+        pointer: pointer.to_owned(),
+        values,
+    }
+}
+
+fn not_one_of(pointer: &str, values: Vec<Value>) -> Predicate {
+    Predicate::NotOneOf {
+        pointer: pointer.to_owned(),
+        values,
+    }
+}
+
+/// Compile `predicates` into one rule and match each one against `document`.
+fn predicate_results(
+    id: &str,
+    predicates: Vec<Predicate>,
+    document: &Value,
+) -> Result<Vec<bool>, Box<dyn std::error::Error>> {
+    let mut candidate = rule(id);
     candidate.predicates = predicates;
     let compiled = ActionPolicy {
         rules: vec![candidate],
     }
     .compile()?;
-    let results: Vec<bool> = compiled.rules()[0]
+    Ok(compiled.rules()[0]
         .predicates()
         .iter()
-        .map(|predicate| predicate.matches(&document))
-        .collect();
+        .map(|predicate| predicate.matches(document))
+        .collect())
+}
+
+#[test]
+fn missing_values_only_match_exists_false() -> Result<(), Box<dyn std::error::Error>> {
+    let predicates = vec![
+        exists("/missing", false),
+        equals("/missing", json!(null)),
+        not_equals("/missing", json!(null)),
+        one_of("/missing", vec![json!(null)]),
+        not_one_of("/missing", vec![json!(null)]),
+    ];
+    let results = predicate_results("missing", predicates, &json!({}))?;
     assert_eq!(results, vec![true, false, false, false, false]);
     Ok(())
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "typed JSON value matrix")]
 fn comparisons_preserve_json_types_and_empty_values() -> Result<(), Box<dyn std::error::Error>> {
     let document = json!({
         "null": null,
@@ -274,135 +300,45 @@ fn comparisons_preserve_json_types_and_empty_values() -> Result<(), Box<dyn std:
         "empty_array": [],
         "empty_object": {}
     });
-    let values = [
-        ("/null", json!(null)),
-        ("/false", json!(false)),
-        ("/zero", json!(0)),
-        ("/empty_string", json!("")),
-        ("/empty_array", json!([])),
-        ("/empty_object", json!({})),
+    let predicates = vec![
+        equals("/null", json!(null)),
+        equals("/false", json!(false)),
+        equals("/zero", json!(0)),
+        equals("/empty_string", json!("")),
+        equals("/empty_array", json!([])),
+        equals("/empty_object", json!({})),
     ];
-    let mut candidate = rule("typed-values");
-    candidate.predicates = values
-        .into_iter()
-        .map(|(pointer, value)| Predicate::Equals {
-            pointer: pointer.to_owned(),
-            value,
-        })
-        .collect();
-    let compiled = ActionPolicy {
-        rules: vec![candidate],
-    }
-    .compile()?;
-    assert!(
-        compiled.rules()[0]
-            .predicates()
-            .iter()
-            .all(|predicate| predicate.matches(&document))
-    );
+    let results = predicate_results("typed-values", predicates, &document)?;
+    assert!(results.iter().all(|matched| *matched));
 
-    let wrong_type = Predicate::Equals {
-        pointer: "/zero".to_owned(),
-        value: json!("0"),
-    };
-    let mut candidate = rule("wrong-type");
-    candidate.predicates.push(wrong_type);
-    let compiled = ActionPolicy {
-        rules: vec![candidate],
-    }
-    .compile()?;
-    assert!(!compiled.rules()[0].predicates()[0].matches(&document));
+    let wrong_type = vec![equals("/zero", json!("0"))];
+    assert_eq!(
+        predicate_results("wrong-type", wrong_type, &document)?,
+        vec![false]
+    );
     Ok(())
 }
 
 #[test]
-#[expect(clippy::too_many_lines, reason = "present-value predicate truth table")]
 fn present_value_predicate_operators_match_and_reject_as_typed()
 -> Result<(), Box<dyn std::error::Error>> {
     let document = json!({"value": 7});
     let cases = [
-        (
-            Predicate::Exists {
-                pointer: "/value".to_owned(),
-                value: true,
-            },
-            true,
-        ),
-        (
-            Predicate::Exists {
-                pointer: "/value".to_owned(),
-                value: false,
-            },
-            false,
-        ),
-        (
-            Predicate::Equals {
-                pointer: "/value".to_owned(),
-                value: json!(7),
-            },
-            true,
-        ),
-        (
-            Predicate::Equals {
-                pointer: "/value".to_owned(),
-                value: json!(8),
-            },
-            false,
-        ),
-        (
-            Predicate::NotEquals {
-                pointer: "/value".to_owned(),
-                value: json!(8),
-            },
-            true,
-        ),
-        (
-            Predicate::NotEquals {
-                pointer: "/value".to_owned(),
-                value: json!(7),
-            },
-            false,
-        ),
-        (
-            Predicate::OneOf {
-                pointer: "/value".to_owned(),
-                values: vec![json!(6), json!(7)],
-            },
-            true,
-        ),
-        (
-            Predicate::OneOf {
-                pointer: "/value".to_owned(),
-                values: vec![json!(6), json!(8)],
-            },
-            false,
-        ),
-        (
-            Predicate::NotOneOf {
-                pointer: "/value".to_owned(),
-                values: vec![json!(6), json!(8)],
-            },
-            true,
-        ),
-        (
-            Predicate::NotOneOf {
-                pointer: "/value".to_owned(),
-                values: vec![json!(6), json!(7)],
-            },
-            false,
-        ),
+        (exists("/value", true), true),
+        (exists("/value", false), false),
+        (equals("/value", json!(7)), true),
+        (equals("/value", json!(8)), false),
+        (not_equals("/value", json!(8)), true),
+        (not_equals("/value", json!(7)), false),
+        (one_of("/value", vec![json!(6), json!(7)]), true),
+        (one_of("/value", vec![json!(6), json!(8)]), false),
+        (not_one_of("/value", vec![json!(6), json!(8)]), true),
+        (not_one_of("/value", vec![json!(6), json!(7)]), false),
     ];
     for (index, (predicate, expected)) in cases.into_iter().enumerate() {
-        let mut candidate = rule(&format!("predicate-{index}"));
-        candidate.predicates.push(predicate);
-        let compiled = ActionPolicy {
-            rules: vec![candidate],
-        }
-        .compile()?;
-        assert_eq!(
-            compiled.rules()[0].predicates()[0].matches(&document),
-            expected
-        );
+        let id = format!("predicate-{index}");
+        let results = predicate_results(&id, vec![predicate], &document)?;
+        assert_eq!(results, vec![expected]);
     }
     Ok(())
 }
