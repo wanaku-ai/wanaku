@@ -80,8 +80,8 @@ pub async fn execute(
         EvaluationEngine::Llm(def) => execute_llm(&evaluator.name, def, context).await,
         EvaluationEngine::TypesafeSystemOne(def) => execute_system_one(def, context).await,
         EvaluationEngine::Opa(def) => execute_opa(def, context).await,
-        EvaluationEngine::Patronus(def) => match snapshot.patronus(&def.model_dir) {
-            Some(runtime) => runtime.evaluate(def, context.arguments).await,
+        EvaluationEngine::Patronus(def) => match snapshot.patronus(def) {
+            Some(runtime) => runtime.evaluate(def.threshold, context.arguments).await,
             None => Err(EvaluationError::Inference),
         },
         EvaluationEngine::Passthrough => passthrough_input(context.mcp),

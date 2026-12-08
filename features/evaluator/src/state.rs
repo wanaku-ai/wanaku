@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use wanaku_infra::metrics::MetricsStore;
 
 use crate::config::{
-    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, SystemOneConnection,
+    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, PatronusDef, SystemOneConnection,
 };
 use crate::engine::CompiledEvaluator;
 use crate::engines::patronus::PatronusRuntime;
@@ -41,8 +41,11 @@ pub struct ActiveSnapshot {
 }
 
 impl ActiveSnapshot {
-    pub(crate) fn patronus(&self, path: &Path) -> Option<Arc<PatronusRuntime>> {
-        self.patronus.get(path).cloned()
+    pub(crate) fn patronus(&self, def: &PatronusDef) -> Option<Arc<PatronusRuntime>> {
+        self.patronus
+            .get(&def.model_dir)
+            .filter(|runtime| runtime.model == def.model)
+            .cloned()
     }
 
     /// Failures are limited to configured evaluators and belong to this revision.
@@ -279,6 +282,7 @@ impl EvaluatorState {
     /// revision stays as it was recorded; the failure is an operational
     /// condition of this host, surfaced through logs rather than history.
     fn reinstall_active_revision(&self) {
+        let _activation = self.lock_activation();
         let Some(active) = self.revisions.active_revision() else {
             return;
         };
@@ -286,7 +290,7 @@ impl EvaluatorState {
         let prepared = self
             .validate_definitions(&active.evaluators)
             .map_err(|error| error.to_string())
-            .and_then(|()| compile_snapshot(&active.evaluators));
+            .and_then(|()| compile_snapshot(&active.evaluators, &self.active_config()));
         let mut snapshot = match prepared {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -296,7 +300,6 @@ impl EvaluatorState {
             }
         };
         snapshot.revision_id = Some(revision_id);
-        let _activation = self.lock_activation();
         match self.active.write() {
             Ok(mut active) => {
                 self.update_metrics(&snapshot);
@@ -494,11 +497,8 @@ impl EvaluatorState {
     /// Validate, compile, and atomically activate a new evaluator
     /// configuration as a versioned revision.
     ///
-    /// Validation and compilation run without holding the activation lock
-    /// because they touch no shared state. The revision commit and the
-    /// snapshot installation run under the activation lock as a single
-    /// critical section, so revision metadata and the active snapshot are
-    /// always replaced together.
+    /// Serialize preparation and commit so each activation can reuse sessions
+    /// from the current snapshot. Requests keep using their existing snapshots.
     pub fn try_activate(
         &self,
         defs: Vec<EvaluatorDef>,
@@ -506,10 +506,13 @@ impl EvaluatorState {
         actor: Option<String>,
         expected_revision: Option<u64>,
     ) -> Result<Revision, RevisionError> {
-        self.try_active_config()
+        let _activation = self.lock_activation();
+        let active = self
+            .try_active_config()
             .map_err(|reason| RevisionError::ValidationFailed(reason.to_owned()))?;
         self.validate_definitions(&defs)?;
-        let prepared = compile_snapshot(&defs);
+        self.revisions.check_expected_revision(expected_revision)?;
+        let prepared = compile_snapshot(&defs, &active);
         let mut params = RecordRevisionParams {
             evaluators: defs,
             origin,
@@ -518,7 +521,6 @@ impl EvaluatorState {
             activate: true,
             failure_reason: None,
         };
-        let _activation = self.lock_activation();
         match prepared {
             Ok(snapshot) => self.commit_snapshot(snapshot, &params),
             Err(reason) => {
@@ -745,30 +747,57 @@ fn validate_opa_engine(
     })
 }
 
-fn compile_snapshot(defs: &[EvaluatorDef]) -> Result<ActiveSnapshot, String> {
+fn compile_snapshot(
+    defs: &[EvaluatorDef],
+    active: &ActiveSnapshot,
+) -> Result<ActiveSnapshot, String> {
     let (compiled, wasm_errors) = compile_wasm_map_with_errors(defs);
     let (schemas, schema_errors) = try_compile_schemas(defs);
     let errors = collect_errors(wasm_errors, schema_errors);
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
-    let mut patronus = HashMap::new();
-    for evaluator in defs {
-        if let EvaluationEngine::Patronus(def) = &evaluator.engine
-            && !patronus.contains_key(&def.model_dir)
-        {
-            let runtime = PatronusRuntime::load(&def.model_dir)
-                .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?;
-            patronus.insert(def.model_dir.clone(), Arc::new(runtime));
-        }
-    }
     Ok(ActiveSnapshot {
-        patronus,
+        patronus: prepare_patronus(defs, active)?,
         evaluators: defs.to_vec(),
         compiled,
         schemas,
         ..ActiveSnapshot::default()
     })
+}
+
+fn prepare_patronus(
+    defs: &[EvaluatorDef],
+    active: &ActiveSnapshot,
+) -> Result<HashMap<PathBuf, Arc<PatronusRuntime>>, String> {
+    use std::collections::hash_map::Entry;
+
+    let mut sessions = HashMap::<_, Arc<PatronusRuntime>>::new();
+    for evaluator in defs {
+        let EvaluationEngine::Patronus(def) = &evaluator.engine else {
+            continue;
+        };
+        match sessions.entry(def.model_dir.clone()) {
+            Entry::Occupied(entry) if entry.get().model != def.model => {
+                return Err(format!(
+                    "evaluator '{}': Patronus model directory is shared across different models",
+                    evaluator.name
+                ));
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                let runtime = match active.patronus(def) {
+                    Some(runtime) => runtime,
+                    None => Arc::new(
+                        PatronusRuntime::load(def)
+                            .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?,
+                    ),
+                };
+                entry.insert(runtime);
+            }
+        }
+    }
+    Ok(sessions)
 }
 
 /// Best-effort WASM compilation, silently dropping any module that fails.

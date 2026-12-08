@@ -198,14 +198,14 @@ impl Feature for EvaluatorFeature {
             }
             EvaluatorRoute::ListEvaluators => handle_list_evaluators(&self.state),
             EvaluatorRoute::UpdateEvaluators => {
-                handle_update_evaluators(&self.state, ctx.body.unwrap_or(""))
+                handle_update_evaluators(&self.state, ctx.body.unwrap_or("")).await
             }
             EvaluatorRoute::ListLlmConnections => handle_list_llm_connections(&self.state),
             EvaluatorRoute::ListRevisions => handle_list_revisions(&self.state),
             EvaluatorRoute::ActiveRevision => handle_active_revision(&self.state),
             EvaluatorRoute::GetRevision(id) => handle_get_revision(&self.state, id),
             EvaluatorRoute::ActivateRevision(id) => {
-                handle_activate_revision(&self.state, id, ctx.body.unwrap_or(""))
+                handle_activate_revision(&self.state, id, ctx.body.unwrap_or("")).await
             }
             EvaluatorRoute::NotFound => return None,
         };

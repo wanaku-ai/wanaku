@@ -356,7 +356,7 @@ evaluators:
       path: /wasm/patronus-block.wasm
 ```
 
-Wanaku loads the tokenizer and model when it prepares an evaluator revision. A load error rejects that configuration. Inference accepts one input of up to 32 KiB of serialized JSON and 2,048 tokens including special tokens. If either limit is exceeded, evaluation fails. Wanaku permits up to two concurrent Patronus evaluations per process and one per loaded session. The inference deadline is two seconds. A timed-out operation holds its slot until the operation returns.
+Wanaku checks the file sizes and SHA-256 digests of new model and tokenizer files before it loads them. A mismatch or load error rejects the configuration. Use a separate directory for each model. Activation reuses the verified session when the model and directory match the active revision. Management updates and rollbacks prepare one revision at a time on a blocking worker. Inference accepts one input of up to 32 KiB of serialized JSON and 2,048 tokens including special tokens. If either limit is exceeded, evaluation fails. Wanaku permits up to two concurrent Patronus evaluations per process and one per loaded session. The inference deadline is two seconds. A timed-out operation holds its slot until the operation returns.
 
 Over-limit input, overload, timeouts, and invalid inference output produce `evaluator_patronus_inference_failed`. Wanaku skips the processor and applies the namespace's `on_failure` policy. In enforcement mode the default is `deny`. Basic audit can run this local engine. Offline policy simulation reports `evaluator_local_engine_skipped`.
 

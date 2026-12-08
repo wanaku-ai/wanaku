@@ -1,9 +1,12 @@
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ort::{session::Session, value::Tensor};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokenizers::Tokenizer;
 use tokio::sync::Semaphore;
 
@@ -15,7 +18,7 @@ const MAX_TOKENS: usize = 2048;
 const TIMEOUT: Duration = Duration::from_secs(2);
 static INFERENCE_SLOTS: Semaphore = Semaphore::const_new(2);
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum PatronusModel {
@@ -56,20 +59,32 @@ impl PatronusDef {
 }
 
 pub(crate) struct PatronusRuntime {
+    pub(crate) model: PatronusModel,
     session: Mutex<Session>,
     tokenizer: Tokenizer,
 }
 
 impl PatronusRuntime {
-    pub(crate) fn load(dir: &Path) -> Result<Self, String> {
-        let mut tokenizer = Tokenizer::from_file(dir.join("tokenizer.json"))
-            .map_err(|error| format!("failed to load Patronus tokenizer: {error}"))?;
+    pub(crate) fn load(def: &PatronusDef) -> Result<Self, String> {
+        let (size, digest) = match def.model {
+            PatronusModel::WolfDefender => (
+                563_140_601,
+                "ab3fa3c0b08c3d99fdd25c6b3a2e6e8655a5ce09d1b0f4a75ea891fd50b70ccb",
+            ),
+            PatronusModel::TigerGuard => (
+                562_659_889,
+                "333fb58f398768b45eacd289d8470f8cd81a85ce5a3d348fc91eae5d232cf2e9",
+            ),
+        };
+        let model = read_artifact(&def.model_dir.join("model.onnx"), size, digest)?;
+        let mut tokenizer = load_tokenizer(&def.model_dir)?;
         tokenizer
             .with_truncation(None)
             .map_err(|error| format!("failed to disable Patronus tokenizer truncation: {error}"))?;
         tokenizer.with_padding(None);
-        let session = load_session(&dir.join("model.onnx"))?;
+        let session = load_session(&model)?;
         Ok(Self {
+            model: def.model,
             session: Mutex::new(session),
             tokenizer,
         })
@@ -77,7 +92,7 @@ impl PatronusRuntime {
 
     pub(crate) async fn evaluate(
         self: Arc<Self>,
-        definition: &PatronusDef,
+        threshold: f64,
         arguments: &serde_json::Value,
     ) -> Result<String, EvaluationError> {
         let text = arguments.to_string();
@@ -87,13 +102,10 @@ impl PatronusRuntime {
         let permit = INFERENCE_SLOTS
             .try_acquire()
             .map_err(|_| EvaluationError::Inference)?;
-        let PatronusDef {
-            model, threshold, ..
-        } = *definition;
         let job = tokio::task::spawn_blocking(move || {
             // A timed-out task retains this slot until native inference returns.
             let _permit = permit;
-            self.infer(&text, model, threshold)
+            self.infer(&text, threshold)
         });
         tokio::time::timeout(TIMEOUT, job)
             .await
@@ -101,12 +113,7 @@ impl PatronusRuntime {
             .map_err(|_| EvaluationError::Inference)?
     }
 
-    fn infer(
-        &self,
-        text: &str,
-        model: PatronusModel,
-        threshold: f64,
-    ) -> Result<String, EvaluationError> {
+    fn infer(&self, text: &str, threshold: f64) -> Result<String, EvaluationError> {
         let mut session = self
             .session
             .try_lock()
@@ -132,11 +139,46 @@ impl PatronusRuntime {
         if **shape != [1, 2] {
             return Err(EvaluationError::Inference);
         }
-        decision(model, threshold, logits)
+        decision(self.model, threshold, logits)
     }
 }
 
-fn load_session(path: &Path) -> Result<Session, String> {
+fn load_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
+    // Both pinned exports use the same tokenizer.
+    let bytes = read_artifact(
+        &dir.join("tokenizer.json"),
+        34_363_188,
+        "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+    )?;
+    Tokenizer::from_bytes(bytes)
+        .map_err(|error| format!("failed to load Patronus tokenizer: {error}"))
+}
+
+fn read_artifact(path: &Path, size: usize, digest: &str) -> Result<Vec<u8>, String> {
+    let read_error = |error| {
+        format!(
+            "failed to read Patronus artifact {}: {error}",
+            path.display()
+        )
+    };
+    let metadata = std::fs::metadata(path).map_err(read_error)?;
+    let mismatch = || format!("Patronus artifact identity mismatch: {}", path.display());
+    if !metadata.is_file() || metadata.len() != size as u64 {
+        return Err(mismatch());
+    }
+    let mut file = File::open(path).map_err(read_error)?;
+    // Verify the exact bytes passed to ONNX Runtime and the tokenizer.
+    let mut bytes = vec![0; size];
+    file.read_exact(&mut bytes).map_err(read_error)?;
+    if file.read(&mut [0]).map_err(read_error)? != 0
+        || format!("{:x}", Sha256::digest(&bytes)) != digest
+    {
+        return Err(mismatch());
+    }
+    Ok(bytes)
+}
+
+fn load_session(model: &[u8]) -> Result<Session, String> {
     let library = std::env::var_os("ORT_DYLIB_PATH")
         .filter(|path| !path.is_empty())
         .ok_or("set ORT_DYLIB_PATH to the ONNX Runtime shared library")?;
@@ -145,7 +187,7 @@ fn load_session(path: &Path) -> Result<Session, String> {
         .commit();
     let session = Session::builder()
         .and_then(|builder| builder.with_intra_threads(1).map_err(Into::into))
-        .and_then(|mut builder| builder.commit_from_file(path))
+        .and_then(|mut builder| builder.commit_from_memory(model))
         .map_err(|error| format!("failed to load Patronus ONNX model: {error}"))?;
     let mut inputs = session
         .inputs()
@@ -231,6 +273,17 @@ mod tests {
             definition.threshold = threshold;
             assert!(definition.validate("test").is_err());
         }
+    }
+
+    #[test]
+    fn artifact_identity_checks_content_even_when_size_matches() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(file.path(), b"abc").unwrap();
+        let digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert_eq!(read_artifact(file.path(), 3, digest).unwrap(), b"abc");
+        std::fs::write(file.path(), b"abd").unwrap();
+        let error = read_artifact(file.path(), 3, digest).unwrap_err();
+        assert!(error.contains("artifact identity mismatch"), "{error}");
     }
 
     #[test]

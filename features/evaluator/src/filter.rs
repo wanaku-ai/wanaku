@@ -855,9 +855,14 @@ fn protected_routing_metadata(key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/filter_context.rs"]
+mod test_context;
+
+#[cfg(test)]
 mod tests {
     #[path = "scope_tests.rs"]
     mod scope_tests;
+    use super::test_context::make_filter_context;
     use super::*;
     use crate::engine::EvaluatorExecutionError;
     use crate::evaluation::EvaluationError;
@@ -867,66 +872,6 @@ mod tests {
     use wanaku_types::registry::ToolRegistry;
     static EMPTY_SCOPE: std::sync::LazyLock<AuthorizedScope> =
         std::sync::LazyLock::new(AuthorizedScope::default);
-    static TEST_ID_GENERATOR: std::sync::LazyLock<praxis_core::id::IdGenerator> =
-        std::sync::LazyLock::new(|| praxis_core::id::IdGenerator::with_seed(0));
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Praxis test context requires every field explicitly"
-    )]
-    fn make_filter_context(req: &Request) -> HttpFilterContext<'_> {
-        HttpFilterContext {
-            buffered_request_body: None,
-            body_done_indices: Vec::new(),
-            branch_iterations: std::collections::HashMap::new(),
-            client_addr: None,
-            cluster: None,
-            current_filter_id: None,
-            downstream_tls: false,
-            extensions: praxis_filter::RequestExtensions::default(),
-            executed_branch_filters: Vec::new(),
-            executed_filter_indices: Vec::new(),
-            extra_request_headers: Vec::new(),
-            request_headers_to_remove: Vec::new(),
-            request_headers_to_set: Vec::new(),
-            filter_metadata: std::collections::HashMap::new(),
-            prior_pre_read_mutations: Vec::new(),
-            pre_read_mutations: Vec::new(),
-            structured_metadata: std::collections::HashMap::new(),
-            filter_results: std::collections::HashMap::new(),
-            filter_state: std::collections::HashMap::new(),
-            grpc_completion: None,
-            health_registry: None,
-            hedge_policy: None,
-            id_generator: &TEST_ID_GENERATOR,
-            kv_stores: None,
-            session_stores: None,
-            metrics_route: None,
-            peer_identity: None,
-            subrequest_client: None,
-            subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
-            request: req,
-            request_body_bytes: 0,
-            request_body_mode: praxis_filter::BodyMode::Stream,
-            request_start: std::time::Instant::now(),
-            response_body_bytes: 0,
-            response_body_mode: praxis_filter::BodyMode::Stream,
-            response_header: None,
-            response_headers_modified: false,
-            upstream_reached: false,
-            rewritten_path: None,
-            selected_endpoint_index: None,
-            attempted_endpoints: Vec::new(),
-            retry_policy: None,
-            route_retry_policy: None,
-            cluster_retry_state: None,
-            cluster_retry_state_released: false,
-            endpoint_reselector: None,
-            pinned_endpoint_address: None,
-            time_source: &praxis_core::time::SystemTimeSource,
-            upstream: None,
-        }
-    }
-
     fn test_filter() -> EvaluatorFilter {
         EvaluatorFilter {
             max_body_bytes: 1024,
