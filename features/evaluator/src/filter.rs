@@ -261,7 +261,7 @@ async fn run_engine(
         trace,
         crate::evaluation::execute(
             &selected.evaluator,
-            &selected.evaluator.engine,
+            &selected.config,
             &crate::evaluation::EvaluationContext {
                 state: &selected.state,
                 mcp: &mcp,
@@ -1929,7 +1929,7 @@ mod tests {
     }
 
     /// Every engine type with its expected external execution capability.
-    const ENGINE_CASES: [(&str, bool); 4] = [
+    const ENGINE_CASES: [(&str, bool); 5] = [
         (
             r#"{"type":"llm","connection":"remote","operation":"classify","prompt":"t"}"#,
             true,
@@ -1943,6 +1943,10 @@ mod tests {
             true,
         ),
         (r#"{"type":"passthrough"}"#, false),
+        (
+            r#"{"type":"patronus","model":"wolf-defender","model_dir":"models/wolf"}"#,
+            false,
+        ),
     ];
 
     /// Run one `tools/call` request without a registry extension. An executed
@@ -2004,6 +2008,71 @@ mod tests {
                     "engine {engine} with {mode:?}/{audit_level:?}"
                 );
             }
+        }
+    }
+
+    async fn patronus_result(
+        state: &EvaluatorState,
+        posture: GovernancePosture,
+    ) -> (FilterAction, AuditEvent) {
+        let request = request();
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "finance");
+        ctx.extensions.insert(GovernanceConfig {
+            default: posture,
+            ..GovernanceConfig::default()
+        });
+        ctx.extensions.insert(state.clone());
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        let store = InMemoryAuditStore::new(10);
+        ctx.extensions
+            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
+        let action = EvaluatorFilter {
+            max_body_bytes: 1024,
+        }
+        .handle_body(&mut ctx, &mut None)
+        .await
+        .unwrap();
+        let event = store
+            .query(&wanaku_types::audit::AuditQuery::default())
+            .events
+            .remove(0);
+        (action, event)
+    }
+
+    #[tokio::test]
+    async fn patronus_inference_failure_follows_governance() {
+        let state = EvaluatorState::new();
+        let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
+        // The test helper seeds the definition without a runtime, simulating an
+        // engine that cannot supply a decision. The processor would pass if run.
+        state.load_evaluators(vec![crate::config::EvaluatorDef {
+            name: "patronus".to_owned(),
+            trigger: crate::config::TriggerDef {
+                method: wanaku_types::TOOLS_CALL.to_owned(),
+                namespace: Some("finance".to_owned()),
+            },
+            engine: EvaluationEngine::Patronus(crate::config::PatronusDef {
+                model: crate::config::PatronusModel::WolfDefender,
+                model_dir: "missing".into(),
+                threshold: 0.5,
+            }),
+            processor: crate::config::ProcessorRef { path: wasm },
+        }]);
+        for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
+            let posture = GovernancePosture {
+                on_failure: failure,
+                ..GovernancePosture::default()
+            };
+            let (action, event) = Box::pin(patronus_result(&state, posture)).await;
+            assert_eq!(
+                matches!(action, FilterAction::Continue),
+                failure == FailureBehavior::Allow
+            );
+            assert_eq!(event.reason_code, "evaluator_patronus_inference_failed");
+            assert!(event.attributes["processor_outcome"].is_null());
         }
     }
 

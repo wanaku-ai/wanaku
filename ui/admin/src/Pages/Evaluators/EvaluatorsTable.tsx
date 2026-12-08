@@ -14,8 +14,16 @@ import {
 import { Add, Edit, TrashCan } from '@carbon/icons-react';
 import React from 'react';
 import { EvaluatorDef } from '../../hooks/api/use-evaluators';
-import type { LlmDef, SystemOneDef } from '../../models';
+import type { EvaluationEngine, LlmDef, SystemOneDef } from '../../models';
 import { TableEmptyState } from '../EmptyTableState';
+
+const ENGINE_LABELS: Record<EvaluationEngine['type'], string> = {
+  llm: 'LLM',
+  'typesafe-system-one': 'TypeSafe System One',
+  opa: 'Open Policy Agent',
+  patronus: 'Patronus Protect',
+  passthrough: 'Passthrough',
+};
 
 interface EvaluatorsTableProps {
   evaluators: EvaluatorDef[];
@@ -52,25 +60,19 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
       const llmConfiguration = getLlmConfiguration(ev);
       const systemOneConfiguration = getSystemOneConfiguration(ev);
       const opaConfiguration = ev.engine?.type === 'opa' ? ev.engine : undefined;
+      const patronusConfiguration = ev.engine?.type === 'patronus' ? ev.engine : undefined;
       return {
         id: ev.name,
         name: ev.name,
         method: ev.trigger.method,
         namespace: ev.trigger.namespace || '—',
-        engine:
-          ev.engine?.type === 'llm'
-            ? 'LLM'
-            : ev.engine?.type === 'typesafe-system-one'
-              ? 'TypeSafe System One'
-              : ev.engine?.type === 'opa'
-                ? 'Open Policy Agent'
-                : ev.engine?.type === 'passthrough'
-                  ? 'Passthrough'
-                  : '—',
+        engine: ev.engine ? (ENGINE_LABELS[ev.engine.type] ?? '—') : '—',
         operation:
           llmConfiguration?.operation ||
           (systemOneConfiguration ? `Noul: ${systemOneConfiguration.noul.id}` : '') ||
-          (opaConfiguration ? `Decision: ${opaConfiguration.decision_path}` : '—'),
+          (opaConfiguration ? `Decision: ${opaConfiguration.decision_path}` : '') ||
+          patronusConfiguration?.model ||
+          '—',
         connection:
           llmConfiguration?.connection ||
           systemOneConfiguration?.connection ||

@@ -1,6 +1,6 @@
 ---
 title: Evaluator engines
-description: "Configure the Wanaku evaluator engines: LLM connections and fields, TypeSafe System One, Open Policy Agent, and the passthrough engine."
+description: "Configure the Wanaku evaluator engines: LLM connections and fields, TypeSafe System One, Open Policy Agent, Patronus Protect, and the passthrough engine."
 ---
 
 # Evaluator engines
@@ -15,6 +15,7 @@ for guest ABI compatibility.
 | `passthrough` | Does not make a network call. It provides JSON with `method`, `tool_name`, `arguments`, `tools`, and `history`. |
 | `typesafe-system-one` | Calls a TypeSafe System One Noul primitive and provides a normalized typed result. |
 | `opa` | Queries an Open Policy Agent decision through the REST Data API and provides a normalized decision. See [Open Policy Agent](#open-policy-agent). |
+| `patronus` | Classifies MCP arguments with a local CPU ONNX model. See [Patronus Protect](#patronus-protect). |
 
 Each engine type declares two execution capabilities. Basic audit uses the
 external capability. Policy simulation uses the offline simulation capability.
@@ -27,6 +28,7 @@ automatically.
 | `passthrough` | No | Yes |
 | `typesafe-system-one` | Yes | No |
 | `opa` | Yes | No |
+| `patronus` | No | No |
 
 Use this configuration for a processor that needs the normalized request context:
 
@@ -300,3 +302,69 @@ For a runnable policy, Rego tests, and configuration, see [`examples/opa`](https
 - [Evaluators](evaluators.md): attach an engine to a trigger and a processor.
 - [Gate tool calls with OPA](gate-calls-with-opa.md): run a complete OPA example.
 - [Wanaku configuration file](../reference/wanaku-yaml.md): see where the connection sections go.
+
+## Patronus Protect
+
+The `patronus` engine runs a Small FP32 ONNX model on the CPU. It scores the compact JSON representation of the MCP request's `params.arguments` object. A request without an arguments object supplies `{}`. The trigger selects the MCP method and, optionally, the namespace. To inspect tool inputs, select `tools/call`.
+
+| `model` | Task | Class 0 | Class 1 |
+|---|---|---|---|
+| `wolf-defender` | Prompt injection detection | `BENIGN` | `INJECTION` |
+| `tiger-guard` | Content moderation | `SAFE` | `UNSAFE` |
+
+### Install the runtime and model
+
+1. Install the [ONNX Runtime 1.24.4 CPU shared library](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.4) for the server's platform.
+2. Set `ORT_DYLIB_PATH` to the absolute path to that library in the Wanaku process environment.
+3. Download the two files for each model you use. The evaluator form in the admin UI also provides these download links.
+4. Put each pair in a separate directory readable by the server. Use the file names `model.onnx` and `tokenizer.json`. For a container, mount the library and model directories into the container.
+5. Set `model_dir` to the model directory as seen by the server. Keep model directories unchanged while they are referenced by active or historical configurations.
+
+| Model | FP32 model | Matching tokenizer |
+|---|---|---|
+| Wolf Defender Small | [model.onnx](https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small/resolve/1e522b77a5ed1e9360feaef583f5a5533fd8278d/onnx/onnx_fp32/model.onnx) | [tokenizer.json](https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small/resolve/1e522b77a5ed1e9360feaef583f5a5533fd8278d/tokenizer.json) |
+| Tiger Guard Small | [model.onnx](https://huggingface.co/patronus-studio/tiger-guard-content-moderation-small/resolve/588909aede38da44a3480724b581003a433c78d0/onnx/onnx_fp32/model.onnx) | [tokenizer.json](https://huggingface.co/patronus-studio/tiger-guard-content-moderation-small/resolve/588909aede38da44a3480724b581003a433c78d0/tokenizer.json) |
+
+### Configure the policy
+
+The engine applies softmax to the two logits. The `score` is the probability of class 1. Set `threshold` between 0 and 1, inclusive. The default is 0.5. If the score exceeds the threshold, `label` is the class 1 label and `allow` is false. Otherwise, `label` is the class 0 label and `allow` is true.
+
+The processor receives JSON such as `{"label":"INJECTION","score":0.95,"allow":false}` in `ctx.llmResult`. The example processor in `actions/js-examples/patronus-block.js` proposes pass for `allow: true` and block otherwise. Build it with the [JavaScript action instructions](../extend/evaluator-actions-js.md#step-5-compile-to-wasm), then set `processor.path` to the compiled file. The namespace governance posture determines whether Wanaku enforces the processor's proposed action.
+
+```yaml
+evaluators:
+  - name: injection-gate
+    trigger:
+      method: tools/call
+      namespace: agents
+    engine:
+      type: patronus
+      model: wolf-defender
+      model_dir: /models/wolf-defender
+    processor:
+      path: /wasm/patronus-block.wasm
+  - name: moderation-gate
+    trigger:
+      method: tools/call
+      namespace: publishing
+    engine:
+      type: patronus
+      model: tiger-guard
+      model_dir: /models/tiger-guard
+      threshold: 0.7
+    processor:
+      path: /wasm/patronus-block.wasm
+```
+
+Wanaku loads the tokenizer and model when it prepares an evaluator revision. A load error rejects that configuration. Inference accepts one input of up to 32 KiB of serialized JSON and 2,048 tokens including special tokens. If either limit is exceeded, evaluation fails. Wanaku permits up to two concurrent Patronus evaluations per process and one per loaded session. The inference deadline is two seconds. A timed-out operation holds its slot until the operation returns.
+
+Over-limit input, overload, timeouts, and invalid inference output produce `evaluator_patronus_inference_failed`. Wanaku skips the processor and applies the namespace's `on_failure` policy. In enforcement mode the default is `deny`. Basic audit can run this local engine. Offline policy simulation reports `evaluator_local_engine_skipped`.
+
+The CPU smoke test uses the installed model pairs and compiled example processor. Run it from the repository root with the same `ORT_DYLIB_PATH` as the server.
+
+```bash
+PATRONUS_WOLF_DIR=/models/wolf-defender \
+PATRONUS_TIGER_DIR=/models/tiger-guard \
+PATRONUS_PROCESSOR=/wasm/patronus-block.wasm \
+cargo test -p wanaku-feature-evaluator --test patronus_cpu -- --ignored
+```

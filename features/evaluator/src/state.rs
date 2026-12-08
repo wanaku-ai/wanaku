@@ -4,8 +4,11 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use wanaku_infra::metrics::MetricsStore;
 
-use crate::config::{EvaluatorDef, LlmConnection, OpaConnection, SystemOneConnection};
+use crate::config::{
+    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, SystemOneConnection,
+};
 use crate::engine::CompiledEvaluator;
+use crate::engines::patronus::PatronusRuntime;
 use crate::revision::{
     RecordRevisionParams, Revision, RevisionError, RevisionOrigin, RevisionStore,
 };
@@ -13,17 +16,17 @@ use crate::runner::ProcessorRunner;
 use crate::schema::CompiledSchema;
 
 /// Immutable bundle of the runtime state derived from one evaluator
-/// configuration: the evaluator definitions, the compiled WASM modules, and
-/// the compiled result schemas.
+/// configuration: the evaluator definitions, compiled WASM modules, result
+/// schemas, and local inference sessions.
 ///
-/// All three are replaced together as a single `Arc` swap so that readers
+/// These are replaced together as a single `Arc` swap so that readers
 /// always observe a self-consistent configuration. A concurrent activation can
 /// never expose evaluator definitions from one revision alongside compiled
 /// modules or schemas from another.
 ///
 /// A request captures one snapshot at its start via
 /// [`EvaluatorState::active_config`] and resolves its evaluator definition,
-/// result schema, and WASM processor from that same snapshot. This guarantees a
+/// result schema, engine session, and WASM processor from that same snapshot. This guarantees a
 /// request never mixes artifacts from different revisions, even if an activation
 /// swaps in a new snapshot while the request awaits the LLM.
 #[derive(Default)]
@@ -34,9 +37,14 @@ pub struct ActiveSnapshot {
     evaluators: Vec<EvaluatorDef>,
     compiled: HashMap<PathBuf, Arc<CompiledEvaluator>>,
     schemas: HashMap<String, Arc<CompiledSchema>>,
+    patronus: HashMap<PathBuf, Arc<PatronusRuntime>>,
 }
 
 impl ActiveSnapshot {
+    pub(crate) fn patronus(&self, path: &Path) -> Option<Arc<PatronusRuntime>> {
+        self.patronus.get(path).cloned()
+    }
+
     /// Failures are limited to configured evaluators and belong to this revision.
     pub fn record_failure(&self, evaluator: &str) {
         if self.evaluators.iter().any(|entry| entry.name == evaluator) {
@@ -645,6 +653,7 @@ impl EvaluatorState {
             evaluators,
             compiled,
             schemas,
+            ..ActiveSnapshot::default()
         });
         let mut guard = self.active.write().map_err(|_| "runtime_unavailable")?;
         self.update_metrics(&snapshot);
@@ -683,12 +692,10 @@ impl EvaluatorState {
         let opa_clients = read_registry(&self.opa_clients, "OPA")?;
         for def in defs {
             match &def.engine {
-                crate::config::EvaluationEngine::Llm(llm)
-                    if !llm_connections.contains_key(&llm.connection) =>
-                {
+                EvaluationEngine::Llm(llm) if !llm_connections.contains_key(&llm.connection) => {
                     return Err(unknown_connection(&def.name, "llm", &llm.connection));
                 }
-                crate::config::EvaluationEngine::TypesafeSystemOne(system_one)
+                EvaluationEngine::TypesafeSystemOne(system_one)
                     if !system_one_connections.contains_key(&system_one.connection) =>
                 {
                     let connection = &system_one.connection;
@@ -698,9 +705,10 @@ impl EvaluatorState {
                         connection,
                     ));
                 }
-                crate::config::EvaluationEngine::Opa(opa) => {
+                EvaluationEngine::Opa(opa) => {
                     validate_opa_engine(&def.name, opa, &opa_clients)?;
                 }
+                EvaluationEngine::Patronus(patronus) => patronus.validate(&def.name)?,
                 _ => {}
             }
         }
@@ -744,7 +752,18 @@ fn compile_snapshot(defs: &[EvaluatorDef]) -> Result<ActiveSnapshot, String> {
     if !errors.is_empty() {
         return Err(errors.join("; "));
     }
+    let mut patronus = HashMap::new();
+    for evaluator in defs {
+        if let EvaluationEngine::Patronus(def) = &evaluator.engine
+            && !patronus.contains_key(&def.model_dir)
+        {
+            let runtime = PatronusRuntime::load(&def.model_dir)
+                .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?;
+            patronus.insert(def.model_dir.clone(), Arc::new(runtime));
+        }
+    }
     Ok(ActiveSnapshot {
+        patronus,
         evaluators: defs.to_vec(),
         compiled,
         schemas,

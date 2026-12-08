@@ -23,8 +23,8 @@ use wanaku_feature_evaluator::api::{
     EvaluatorRevisionResponse, EvaluatorStatus, UpdateEvaluatorsRequest,
 };
 use wanaku_feature_evaluator::config::{
-    EvaluatorDef, LlmDef, LlmOperation, NoulCriteria, NoulDef, OpaDef, ProcessorRef, SystemOneDef,
-    SystemOneState, TriggerDef,
+    EvaluatorDef, LlmDef, LlmOperation, NoulCriteria, NoulDef, OpaDef, PatronusDef, PatronusModel,
+    ProcessorRef, SystemOneDef, SystemOneState, TriggerDef,
 };
 use wanaku_feature_plugins::api::{
     ConfigurePluginRequest, InstallPluginRequest, InstallPluginResponse, PluginCatalogEntry,
@@ -931,6 +931,8 @@ const fn delete_policy_replay() {}
         NoulDef,
         NoulCriteria,
         OpaDef,
+        PatronusDef,
+        PatronusModel,
         ProcessorRef,
         UpdateEvaluatorsRequest,
         ActivateEvaluatorRevisionRequest,
@@ -1474,13 +1476,15 @@ mod tests {
     ];
 
     /// Plugin, evaluator, action-policy, error, and audit schemas.
-    const GOVERNANCE_SCHEMAS: [&str; 20] = [
+    const GOVERNANCE_SCHEMAS: [&str; 22] = [
         "PluginManifest",
         "PluginCatalogEntry",
         "InstallPluginRequest",
         "ConfigurePluginRequest",
         "EvaluatorDef",
         "OpaDef",
+        "PatronusDef",
+        "PatronusModel",
         "EvaluatorStatus",
         "EvaluatorReadiness",
         "GovernanceMetric",

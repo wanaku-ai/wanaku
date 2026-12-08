@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::engines::llm::{LlmConnection, LlmDef, LlmOperation};
 pub use crate::engines::opa::{OpaConnection, OpaDef};
+pub use crate::engines::patronus::{PatronusDef, PatronusModel};
 pub use crate::engines::system_one::{
     NoulCriteria, NoulDef, SystemOneConnection, SystemOneDef, SystemOneState,
 };
@@ -41,6 +42,8 @@ pub enum EvaluationEngine {
     TypesafeSystemOne(SystemOneDef),
     /// Open Policy Agent decision through the REST Data API.
     Opa(OpaDef),
+    /// Local CPU classification using a Patronus Protect ONNX model.
+    Patronus(PatronusDef),
     /// Pass the normalized MCP context directly to the processor.
     Passthrough,
 }
@@ -53,6 +56,7 @@ impl EvaluationEngine {
             Self::Llm(_) => "llm",
             Self::TypesafeSystemOne(_) => "typesafe-system-one",
             Self::Opa(_) => "opa",
+            Self::Patronus(_) => "patronus",
             Self::Passthrough => "passthrough",
         }
     }
@@ -64,7 +68,7 @@ impl EvaluationEngine {
     pub const fn is_external(&self) -> bool {
         match self {
             Self::Llm(_) | Self::TypesafeSystemOne(_) | Self::Opa(_) => true,
-            Self::Passthrough => false,
+            Self::Passthrough | Self::Patronus(_) => false,
         }
     }
 
@@ -77,7 +81,7 @@ impl EvaluationEngine {
     #[must_use]
     pub const fn supports_offline_simulation(&self) -> bool {
         match self {
-            Self::Llm(_) | Self::TypesafeSystemOne(_) | Self::Opa(_) => false,
+            Self::Llm(_) | Self::TypesafeSystemOne(_) | Self::Opa(_) | Self::Patronus(_) => false,
             Self::Passthrough => true,
         }
     }

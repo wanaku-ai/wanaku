@@ -4466,6 +4466,29 @@
             "description": "Open Policy Agent decision through the REST Data API."
           },
           {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PatronusDef",
+                "description": "Local CPU classification using a Patronus Protect ONNX model."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "patronus"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Local CPU classification using a Patronus Protect ONNX model."
+          },
+          {
             "type": "object",
             "description": "Pass the normalized MCP context directly to the processor.",
             "required": [
@@ -5263,6 +5286,37 @@
           }
         },
         "additionalProperties": false
+      },
+      "PatronusDef": {
+        "type": "object",
+        "required": [
+          "model",
+          "model_dir"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/PatronusModel"
+          },
+          "model_dir": {
+            "type": "string",
+            "description": "Directory containing the matching model.onnx and tokenizer.json."
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "default": 0.5,
+            "maximum": 1,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PatronusModel": {
+        "type": "string",
+        "enum": [
+          "wolf-defender",
+          "tiger-guard"
+        ]
       },
       "PipelineSnapshot": {
         "type": "object",

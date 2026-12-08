@@ -1,5 +1,6 @@
 import {
   ActionableNotification,
+  Button,
   InlineNotification,
   Modal,
   Select,
@@ -15,11 +16,19 @@ import type {
   LlmDef,
   LlmOperation,
   OpaDef,
+  PatronusModel,
   SystemOneDef,
   SystemOneState,
 } from '../../models';
 
-type EngineType = 'llm' | 'passthrough' | 'typesafe-system-one' | 'opa';
+type EngineType = EvaluationEngine['type'];
+
+const PATRONUS_DOWNLOADS: Record<PatronusModel, string> = {
+  'wolf-defender':
+    'https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small/resolve/1e522b77a5ed1e9360feaef583f5a5533fd8278d',
+  'tiger-guard':
+    'https://huggingface.co/patronus-studio/tiger-guard-content-moderation-small/resolve/588909aede38da44a3480724b581003a433c78d0',
+};
 
 const getLlmConfiguration = (evaluator?: EvaluatorDef): LlmDef | undefined =>
   evaluator?.engine?.type === 'llm' ? evaluator.engine : undefined;
@@ -147,18 +156,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const llmConfiguration = getLlmConfiguration(evaluator);
   const systemOneConfiguration = getSystemOneConfiguration(evaluator);
   const opaConfiguration = getOpaConfiguration(evaluator);
+  const patronusConfiguration =
+    evaluator?.engine?.type === 'patronus' ? evaluator.engine : undefined;
   const [name, setName] = useState(evaluator?.name || '');
   const [triggerMethod, setTriggerMethod] = useState(evaluator?.trigger.method || 'tools/call');
   const [triggerNamespace, setTriggerNamespace] = useState(evaluator?.trigger.namespace || '');
-  const [engineType, setEngineType] = useState<EngineType>(
-    evaluator?.engine?.type === 'passthrough'
-      ? 'passthrough'
-      : evaluator?.engine?.type === 'typesafe-system-one'
-        ? 'typesafe-system-one'
-        : evaluator?.engine?.type === 'opa'
-          ? 'opa'
-          : 'llm',
-  );
+  const [engineType, setEngineType] = useState<EngineType>(evaluator?.engine?.type ?? 'llm');
   const [llmOperation, setLlmOperation] = useState<LlmOperation>(
     llmConfiguration?.operation || 'classify',
   );
@@ -186,6 +189,13 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   );
   const [opaConnection, setOpaConnection] = useState(opaConfiguration?.connection || '');
   const [opaDecisionPath, setOpaDecisionPath] = useState(opaConfiguration?.decision_path || '');
+  const [patronusModel, setPatronusModel] = useState<PatronusModel>(
+    patronusConfiguration?.model ?? 'wolf-defender',
+  );
+  const [patronusModelDir, setPatronusModelDir] = useState(patronusConfiguration?.model_dir ?? '');
+  const [patronusThreshold, setPatronusThreshold] = useState(
+    patronusConfiguration?.threshold?.toString() ?? '',
+  );
   const [processorPath, setProcessorPath] = useState(evaluator?.processor.path || '');
 
   const trimmedName = name.trim();
@@ -194,6 +204,8 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const hasIncompleteNoulCriteria =
     Boolean(noulTrueCriteria.trim()) !== Boolean(noulFalseCriteria.trim());
   const isDecisionPathValid = DECISION_PATH_PATTERN.test(opaDecisionPath.trim());
+  const threshold = patronusThreshold === '' ? undefined : Number(patronusThreshold);
+  const isThresholdValid = threshold === undefined || (threshold >= 0 && threshold <= 1);
 
   const handleSubmit = () => {
     const engine: EvaluationEngine =
@@ -224,7 +236,14 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 connection: opaConnection.trim(),
                 decision_path: opaDecisionPath.trim(),
               }
-            : { type: 'passthrough' };
+            : engineType === 'patronus'
+              ? {
+                  type: 'patronus',
+                  model: patronusModel,
+                  model_dir: patronusModelDir.trim(),
+                  threshold,
+                }
+              : { type: 'passthrough' };
 
     onSubmit({
       name: trimmedName,
@@ -255,7 +274,8 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
         noulId.trim() &&
         noulInstructions.trim() &&
         !hasIncompleteNoulCriteria) ||
-      (engineType === 'opa' && opaConnection.trim() && isDecisionPathValid)) &&
+      (engineType === 'opa' && opaConnection.trim() && isDecisionPathValid) ||
+      (engineType === 'patronus' && patronusModelDir.trim() && isThresholdValid)) &&
     processorPath.trim();
 
   return (
@@ -344,6 +364,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           <SelectItem value="llm" text="LLM" />
           <SelectItem value="typesafe-system-one" text="TypeSafe System One" />
           <SelectItem value="opa" text="Open Policy Agent" />
+          <SelectItem value="patronus" text="Patronus Protect" />
           <SelectItem value="passthrough" text="Passthrough" />
         </Select>
 
@@ -438,6 +459,69 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               invalidText="Use path segments of letters, digits, and underscores separated by /"
               helperText="Wanaku queries POST /v1/data/<decision path>"
               required
+            />
+          </>
+        )}
+
+        {engineType === 'patronus' && (
+          <>
+            <Select
+              id="patronus-model"
+              labelText="Model"
+              value={patronusModel}
+              onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
+                setPatronusModel(e.target.value as PatronusModel)
+              }
+            >
+              <SelectItem value="wolf-defender" text="Wolf Defender Small" />
+              <SelectItem value="tiger-guard" text="Tiger Guard Small" />
+            </Select>
+            <Stack orientation="horizontal" gap={3}>
+              <Button
+                kind="tertiary"
+                size="sm"
+                as="a"
+                href={`${PATRONUS_DOWNLOADS[patronusModel]}/onnx/onnx_fp32/model.onnx?download=true`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Download ONNX model
+              </Button>
+              <Button
+                kind="tertiary"
+                size="sm"
+                as="a"
+                href={`${PATRONUS_DOWNLOADS[patronusModel]}/tokenizer.json?download=true`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Download tokenizer
+              </Button>
+            </Stack>
+            <TextInput
+              id="patronus-model-dir"
+              labelText="Model Directory"
+              value={patronusModelDir}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setPatronusModelDir(e.target.value)
+              }
+              helperText="Place model.onnx and tokenizer.json together in this directory on the Wanaku server"
+              required
+            />
+            <TextInput
+              id="patronus-threshold"
+              type="number"
+              min={0}
+              max={1}
+              step="any"
+              labelText="Threshold (optional)"
+              value={patronusThreshold}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setPatronusThreshold(e.target.value)
+              }
+              invalid={!isThresholdValid}
+              invalidText="Enter a number between 0 and 1"
+              helperText="Defaults to 0.5"
             />
           </>
         )}

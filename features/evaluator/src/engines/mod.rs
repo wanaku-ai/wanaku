@@ -4,4 +4,5 @@
 
 pub mod llm;
 pub mod opa;
+pub mod patronus;
 pub mod system_one;

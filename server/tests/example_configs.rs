@@ -118,7 +118,7 @@ fn check_evaluators(path: &Path, root: &Value) {
             EvaluationEngine::Llm(def) => &def.connection,
             EvaluationEngine::TypesafeSystemOne(def) => &def.connection,
             EvaluationEngine::Opa(def) => &def.connection,
-            EvaluationEngine::Passthrough => continue,
+            EvaluationEngine::Passthrough | EvaluationEngine::Patronus(_) => continue,
         };
         assert!(
             connections.contains(connection),

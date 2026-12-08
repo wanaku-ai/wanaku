@@ -176,6 +176,8 @@ export * from "./noulCriteria";
 export * from "./noulDef";
 export * from "./noulDefCriteria";
 export * from "./opaDef";
+export * from "./patronusDef";
+export * from "./patronusModel";
 export * from "./pipelineSnapshot";
 export * from "./pluginCatalogEntry";
 export * from "./pluginCatalogEntryMetadata";

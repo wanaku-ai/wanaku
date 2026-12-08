@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test';
 import { EvaluatorsPage } from '../pages/evaluators.page';
 import { ApiHelper } from '../helpers/api-helpers';
-import { evaluatorData, opaEvaluatorData } from '../helpers/test-data';
+import { mockEvaluators } from '../helpers/evaluator-mock';
+import { evaluatorData, evaluatorRevision, opaEvaluatorData } from '../helpers/test-data';
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? 'http://localhost:8080';
 
@@ -114,6 +115,88 @@ test.describe('Evaluators', () => {
     } finally {
       await api.setEvaluators(original);
     }
+  });
+
+  test('configures, edits, and deletes a Patronus evaluator', async ({ page }) => {
+    const evaluator = {
+      name: 'patronus-test',
+      trigger: { method: 'tools/call', namespace: 'support' },
+      engine: {
+        type: 'patronus',
+        model: 'tiger-guard',
+        model_dir: '/models/tiger',
+        threshold: 0.7,
+      },
+      processor: { path: '/actions/patronus.wasm' },
+    };
+    const added = { revision: evaluatorRevision({ id: 1 }), evaluators: [evaluator] };
+    const edited = {
+      revision: evaluatorRevision({ id: 2 }),
+      evaluators: [{ ...evaluator, engine: { ...evaluator.engine, threshold: 0.8 } }],
+    };
+    const deleted = { revision: evaluatorRevision({ id: 3 }), evaluators: [] };
+    const { updateRequests } = await mockEvaluators(page, {
+      revisions: [],
+      updates: [added, edited, deleted].map((entry) => ({
+        json: { data: entry },
+        apply: (state) => {
+          state.revisions = [entry];
+          state.activeId = entry.revision.id;
+        },
+      })),
+    });
+
+    await evaluators.goto();
+    await evaluators.clickAddEvaluator();
+    await evaluators.selectEngine('patronus');
+    const modal = evaluators.modal();
+    const model = modal.getByLabel('Model', { exact: true });
+    const modelDownload = modal.getByRole('link', { name: 'Download ONNX model' });
+    const tokenizerDownload = modal.getByRole('link', { name: 'Download tokenizer' });
+    await expect(model).toHaveValue('wolf-defender');
+    await expect(modelDownload).toHaveAttribute(
+      'href',
+      /wolf-defender-prompt-injection-small\/resolve\/[a-f0-9]{40}\/onnx\/onnx_fp32\/model\.onnx\?download=true$/,
+    );
+    await model.selectOption('tiger-guard');
+    await expect(modelDownload).toHaveAttribute(
+      'href',
+      /tiger-guard-content-moderation-small\/resolve\/[a-f0-9]{40}\/onnx\/onnx_fp32\/model\.onnx\?download=true$/,
+    );
+    await expect(tokenizerDownload).toHaveAttribute(
+      'href',
+      /tiger-guard-content-moderation-small\/resolve\/[a-f0-9]{40}\/tokenizer\.json\?download=true$/,
+    );
+
+    await modal.getByLabel('Name', { exact: true }).fill(evaluator.name);
+    await modal.getByLabel('Trigger Namespace (optional)').fill('support');
+    await modal.getByLabel('Processor Path').fill(evaluator.processor.path);
+    const submit = modal.getByRole('button', { name: 'Add', exact: true });
+    await expect(submit).toBeDisabled();
+    await modal.getByLabel('Model Directory').fill(evaluator.engine.model_dir);
+    const threshold = modal.getByLabel('Threshold (optional)');
+    await threshold.fill('1.1');
+    await expect(submit).toBeDisabled();
+    await threshold.fill('0.7');
+    await evaluators.submitModal();
+
+    const row = evaluators.evaluatorRow(evaluator.name);
+    await expect(row).toContainText('Patronus Protect');
+    await expect(row).toContainText('tiger-guard');
+    expect(updateRequests[0]).toMatchObject({ evaluators: [evaluator] });
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(model).toHaveValue('tiger-guard');
+    await expect(modal.getByLabel('Model Directory')).toHaveValue(evaluator.engine.model_dir);
+    await expect(threshold).toHaveValue('0.7');
+    await threshold.fill('0.8');
+    await evaluators.submitModal();
+    await expect(evaluators.activeRevision()).toContainText('Revision 2');
+    expect(updateRequests[1]).toMatchObject({ evaluators: edited.evaluators, expected_revision: 1 });
+
+    await evaluators.deleteEvaluator(evaluator.name);
+    await expect(row).toHaveCount(0);
+    expect(updateRequests[2]).toMatchObject({ evaluators: [], expected_revision: 2 });
   });
 
 });
