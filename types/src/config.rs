@@ -245,13 +245,7 @@ fn parse_upstream(raw: &str) -> ParsedUpstream {
         };
     };
 
-    let (authority, path) = match host_and_rest.find('/') {
-        Some(i) => (
-            &host_and_rest[..i],
-            host_and_rest[i..].trim_end_matches('/'),
-        ),
-        None => (host_and_rest, ""),
-    };
+    let (authority, path) = split_path(host_and_rest);
 
     let (hostname, port) = split_authority(authority);
     let host_port = match port {
@@ -267,6 +261,18 @@ fn parse_upstream(raw: &str) -> ParsedUpstream {
         } else {
             None
         },
+    }
+}
+
+/// Splits `host[:port][/path]` into the authority and the path without a
+/// trailing `/`.
+fn split_path(host_and_rest: &str) -> (&str, &str) {
+    match host_and_rest.find('/') {
+        Some(i) => (
+            &host_and_rest[..i],
+            host_and_rest[i..].trim_end_matches('/'),
+        ),
+        None => (host_and_rest, ""),
     }
 }
 
