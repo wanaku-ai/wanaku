@@ -134,7 +134,16 @@ test.describe('Evaluator revisions', () => {
     const llm = llmEvaluatorData();
     const current = { ...active, evaluators: [llm, audit] };
     const concurrentSchema = { ...llm.engine.result_schema, additionalProperties: false };
-    const concurrentLlm = { ...llm, engine: { ...llm.engine, result_schema: concurrentSchema } };
+    const concurrentLlm = {
+      ...llm,
+      engine: {
+        ...llm.engine,
+        operation: 'filter',
+        prompt: 'Identify records to redact.',
+        connection: 'concurrent-llm',
+        result_schema: concurrentSchema,
+      },
+    };
     const editedProcessor = { path: 'actions/edited.wasm' };
     const concurrent: RevisionEntry = {
       revision: evaluatorRevision({ id: 4, origin: 'api', checksum: 'checksum-four' }),
@@ -147,6 +156,7 @@ test.describe('Evaluator revisions', () => {
     const { updateRequests } = await mockEvaluators(page, {
       revisions: [current],
       activeId: 2,
+      connections: [llm.engine.connection, concurrentLlm.engine.connection],
       updates: [
         {
           status: 409,
@@ -188,6 +198,13 @@ test.describe('Evaluator revisions', () => {
     await modal.getByRole('button', { name: 'Load latest revision' }).click();
     await expect(evaluators.activeRevision()).toContainText('Revision 4');
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
+    await expect(modal.getByRole('combobox', { name: 'LLM Operation' })).toHaveValue(
+      concurrentLlm.engine.operation,
+    );
+    await expect(modal.getByRole('textbox', { name: 'LLM Prompt' })).toHaveValue(
+      concurrentLlm.engine.prompt,
+    );
+    await expect(evaluators.connectionSelect()).toHaveValue(concurrentLlm.engine.connection);
     await expect(evaluators.resultSchemaInput()).toHaveValue(JSON.stringify(concurrentSchema, null, 2));
 
     await evaluators.submitModal();

@@ -1,3 +1,4 @@
+import { stringify } from 'lossless-json';
 import {
   Accordion,
   AccordionItem,
@@ -28,7 +29,7 @@ interface EvaluatorRevisionsProps {
 }
 
 const display = (value: unknown): string =>
-  value === undefined ? '—' : typeof value === 'string' ? value : JSON.stringify(value);
+  typeof value === 'string' ? value : (stringify(value) ?? '—');
 
 const kindTagType = (kind: 'added' | 'removed' | 'changed'): 'green' | 'red' | 'blue' => {
   if (kind === 'added') return 'green';

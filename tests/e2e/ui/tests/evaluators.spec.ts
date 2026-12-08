@@ -124,6 +124,73 @@ test.describe('Evaluators', () => {
     await expect(schemaInput).toHaveValue('');
   });
 
+  test('round trips exact JSON Schema numbers through formatting and saving', async ({ page }) => {
+    const rawJSON = (JSON as typeof JSON & { rawJSON: (text: string) => object }).rawJSON;
+    const integer = '9007199254740993';
+    const originalFraction = '0.12345678901234567890123456789';
+    const editedFraction = '0.12345678901234567890123456788';
+    const evaluator = llmEvaluatorData();
+    const schemas = [originalFraction, editedFraction].map((fraction) => ({
+      enum: [rawJSON(integer), rawJSON(fraction)],
+    }));
+    const updatedPrompt = 'Check the exact result.';
+    const revisions = [schemas[0], ...schemas].map((schema, index) => ({
+      revision: evaluatorRevision({ id: index + 1 }),
+      evaluators: [
+        {
+          ...evaluator,
+          engine: {
+            ...evaluator.engine,
+            prompt: index === 0 ? evaluator.engine.prompt : updatedPrompt,
+            result_schema: schema,
+          },
+        },
+      ],
+    }));
+    await mockEvaluators(page, {
+      revisions: [revisions[0]],
+      activeId: 1,
+      updates: revisions.slice(1).map((revision) => ({
+        json: { data: revision },
+        apply: (state) => {
+          state.revisions.push(revision);
+          state.activeId = revision.revision.id;
+        },
+      })),
+    });
+    const updateBodies: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PUT' && new URL(request.url()).pathname === '/api/v1/evaluators') {
+        updateBodies.push(request.postData() ?? '');
+      }
+    });
+    await evaluators.goto();
+
+    const schemaInput = evaluators.resultSchemaInput();
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(JSON.stringify(schemas[0], null, 2));
+    await evaluators.modal().getByRole('textbox', { name: 'LLM Prompt' }).fill(updatedPrompt);
+    await evaluators.submitModal();
+
+    await evaluators.editEvaluator(evaluator.name);
+    await schemaInput.fill(`{"enum":[${integer},${editedFraction}]}`);
+    await evaluators.modal().getByRole('button', { name: 'Format JSON' }).click();
+    const formatted = JSON.stringify(schemas[1], null, 2);
+    await expect(schemaInput).toHaveValue(formatted);
+
+    await evaluators.submitModal();
+    expect(updateBodies).toHaveLength(2);
+    expect(updateBodies[0].replace(/\s/g, '')).toContain(
+      `"result_schema":{"enum":[${integer},${originalFraction}]}`,
+    );
+    expect(updateBodies[1].replace(/\s/g, '')).toContain(
+      `"result_schema":{"enum":[${integer},${editedFraction}]}`,
+    );
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(formatted);
+  });
+
   test('shows JSON and schema errors beside the editor and disables saving', async ({ page }) => {
     const evaluator = llmEvaluatorData();
     const { updateRequests } = await mockEvaluators(page, { revisions: [] });

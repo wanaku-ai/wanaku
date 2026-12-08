@@ -3,6 +3,7 @@ import Ajv2019 from 'ajv/dist/2019';
 import Ajv2020 from 'ajv/dist/2020';
 import draft6 from 'ajv/dist/refs/json-schema-draft-06.json';
 import AjvDraft04 from 'ajv-draft-04';
+import { isSafeNumber, LosslessNumber, parse } from 'lossless-json';
 
 const draft7Validator = new Ajv().addMetaSchema(draft6);
 const draft2020Validator = new Ajv2020();
@@ -19,13 +20,23 @@ export function parseResultSchema(text: string): { value?: unknown; error?: stri
   if (!text.trim()) return {};
 
   let value: unknown;
+  let hasLossyNumbers = false;
   try {
-    value = JSON.parse(text);
+    value = parse(text, undefined, {
+      parseNumber: (source) => {
+        hasLossyNumbers ||= !isSafeNumber(source);
+        return new LosslessNumber(source);
+      },
+      onDuplicateKey: ({ newValue }) => newValue,
+    });
   } catch {
     return { error: 'Invalid JSON. Check the JSON syntax.' };
   }
 
-  if (typeof value !== 'boolean' && (!value || typeof value !== 'object' || Array.isArray(value))) {
+  if (
+    typeof value !== 'boolean' &&
+    (!value || typeof value !== 'object' || Array.isArray(value) || value instanceof LosslessNumber)
+  ) {
     return { value, error: 'Invalid JSON Schema. Enter an object or a boolean.' };
   }
 
@@ -36,9 +47,10 @@ export function parseResultSchema(text: string): { value?: unknown; error?: stri
   const metaSchemaId = (dialect ?? defaultDialect).replace(/#$/, '');
   const validator = validators.get(metaSchemaId);
   // Use only bundled metaschemas. The server resolves references and validates other dialects.
-  if (validator) {
+  // Ajv uses JavaScript numbers. Leave validation of exact numbers to the server.
+  if (validator && !hasLossyNumbers) {
     const validate = validator.getSchema(metaSchemaId);
-    if (validate && !validate(value)) {
+    if (validate && !validate(JSON.parse(text))) {
       return { value, error: `Invalid JSON Schema. ${validator.errorsText(validate.errors)}` };
     }
   }

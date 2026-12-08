@@ -12,6 +12,7 @@ import {
 } from '@carbon/react';
 import { ApiError } from '../../custom-fetch';
 import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
+import { stringify } from 'lossless-json';
 import React, { useMemo, useState } from 'react';
 import type {
   EvaluationEngine,
@@ -109,8 +110,8 @@ const ResultSchemaField: React.FC<ResultSchemaFieldProps> = ({ text, value, erro
         type="button"
         disabled={value === undefined}
         onClick={() => {
-          const formatted = JSON.stringify(value, null, 2);
-          if (formatted !== text) onChange(formatted);
+          const formatted = stringify(value, null, 2);
+          if (formatted !== undefined && formatted !== text) onChange(formatted);
         }}
       >
         Format JSON
@@ -199,7 +200,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   onRequestClose,
   onSubmit,
 }) => {
-  const llmConfiguration = getLlmConfiguration(evaluator);
+  const llmConfiguration = getLlmConfiguration(latestEvaluator) ?? getLlmConfiguration(evaluator);
   const systemOneConfiguration = getSystemOneConfiguration(evaluator);
   const opaConfiguration = getOpaConfiguration(evaluator);
   const patronusConfiguration =
@@ -208,13 +209,11 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const [triggerMethod, setTriggerMethod] = useState(evaluator?.trigger.method || 'tools/call');
   const [triggerNamespace, setTriggerNamespace] = useState(evaluator?.trigger.namespace || '');
   const [engineType, setEngineType] = useState<EngineType>(evaluator?.engine?.type ?? 'llm');
-  const [llmOperation, setLlmOperation] = useState<LlmOperation>(
-    llmConfiguration?.operation || 'classify',
-  );
-  const [llmPrompt, setLlmPrompt] = useState(llmConfiguration?.prompt || '');
+  const [operationDraft, setLlmOperation] = useState<LlmOperation>();
+  const [promptDraft, setLlmPrompt] = useState<string>();
   const [schemaDraft, setSchemaDraft] = useState<string>();
   const [submittedSchemaText, setSubmittedSchemaText] = useState<string>();
-  const [llmConnection, setLlmConnection] = useState(llmConfiguration?.connection || '');
+  const [connectionDraft, setLlmConnection] = useState<string>();
   const [systemOneConnection, setSystemOneConnection] = useState(
     systemOneConfiguration?.connection || '',
   );
@@ -270,9 +269,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       setInstallStatus({ error: errorMessage(error, 'Installation failed') });
     }
   };
-  const savedSchema = getLlmConfiguration(latestEvaluator ?? evaluator)?.result_schema;
+  const llmOperation = operationDraft ?? llmConfiguration?.operation ?? 'classify';
+  const llmPrompt = promptDraft ?? llmConfiguration?.prompt ?? '';
+  const llmConnection = connectionDraft ?? llmConfiguration?.connection ?? '';
+  const savedSchema = llmConfiguration?.result_schema;
   const schemaText =
-    schemaDraft ?? (savedSchema == null ? '' : JSON.stringify(savedSchema, null, 2));
+    schemaDraft ?? (savedSchema == null ? '' : (stringify(savedSchema, null, 2) ?? ''));
   const parsedSchema = useMemo(
     () => (engineType === 'llm' ? parseResultSchema(schemaText) : {}),
     [engineType, schemaText],

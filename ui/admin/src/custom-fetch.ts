@@ -1,11 +1,11 @@
-const getBody = <T>(c: Response | Request): Promise<T> => {
+const getBody = async (c: Response, parseJsonBody: (text: string) => unknown): Promise<unknown> => {
   const contentType = c.headers.get('content-type');
 
   if (contentType && contentType.includes('application/json')) {
-    return c.json();
+    return parseJsonBody(await c.text());
   }
 
-  return c.text() as Promise<T>;
+  return c.text();
 };
 
 // NOTE: Update just base url
@@ -72,7 +72,11 @@ const toApiError = async (response: Response): Promise<ApiError> => {
   return new ApiError(message, response.status, data);
 };
 
-export const customFetch = async <T>(url: string, options: RequestInit): Promise<T> => {
+export const customFetch = async <T>(
+  url: string,
+  options: RequestInit,
+  parseJsonBody: (text: string) => unknown = JSON.parse,
+): Promise<T> => {
   const requestUrl = getUrl(url);
   const requestHeaders = getHeaders(options.headers);
 
@@ -98,7 +102,7 @@ export const customFetch = async <T>(url: string, options: RequestInit): Promise
   if (!response.ok) throw await toApiError(response);
   sessionStorage.removeItem(REDIRECT_TS_KEY);
 
-  const body = await getBody<Record<string, unknown>>(response);
+  const body = (await getBody(response, parseJsonBody)) as Record<string, unknown> | null;
   const data = body?.data !== undefined ? body.data : body;
 
   return { status: response.status, data, headers: response.headers } as T;
