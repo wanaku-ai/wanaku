@@ -415,11 +415,44 @@ async fn legacy_binding_id_can_be_read_updated_and_deleted() -> TestResult {
     Ok(())
 }
 
+/// Each invalid field in an update is rejected with 400.
+async fn assert_invalid_updates_rejected(app: &App, binding: &Value) {
+    for (field, invalid) in [
+        ("origin", json!("file:///unusable")),
+        ("secretRefs", json!([SECRETS[0]])),
+        ("secretValue", json!(SECRETS[0])),
+        ("mechanism", json!({"type":"basic"})),
+        ("id", json!("different-id")),
+    ] {
+        let mut invalid_body = binding.clone();
+        invalid_body[field] = invalid;
+        assert_eq!(
+            dispatch(app, "PUT", BINDING, Some(&invalid_body))
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+/// Updates and deletes of an unknown binding return 404.
+async fn assert_missing_binding_not_found(app: &App, mut binding: Value) {
+    binding["id"] = json!("missing");
+    assert_eq!(
+        dispatch(app, "PUT", "/api/v1/bindings/missing", Some(&binding))
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        dispatch(app, "DELETE", "/api/v1/bindings/missing", None)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
 #[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "covers the binding mutation error matrix"
-)]
 async fn mutation_errors_are_redacted_and_preserve_the_existing_binding() -> TestResult {
     let app = app(Arc::new(AtomicUsize::new(0)))?;
     let mut binding = definition("https://API.example.net");
@@ -444,37 +477,10 @@ async fn mutation_errors_are_redacted_and_preserve_the_existing_binding() -> Tes
     );
 
     binding["forwardId"] = json!("upstream");
-    for (field, invalid) in [
-        ("origin", json!("file:///unusable")),
-        ("secretRefs", json!([SECRETS[0]])),
-        ("secretValue", json!(SECRETS[0])),
-        ("mechanism", json!({"type":"basic"})),
-        ("id", json!("different-id")),
-    ] {
-        let mut invalid_body = binding.clone();
-        invalid_body[field] = invalid;
-        assert_eq!(
-            dispatch(&app, "PUT", BINDING, Some(&invalid_body))
-                .await
-                .status(),
-            StatusCode::BAD_REQUEST
-        );
-    }
+    assert_invalid_updates_rejected(&app, &binding).await;
     let unchanged = dispatch(&app, "GET", BINDING, None).await;
     assert_eq!(serde_json::from_slice::<Value>(unchanged.body())?, data);
 
-    binding["id"] = json!("missing");
-    assert_eq!(
-        dispatch(&app, "PUT", "/api/v1/bindings/missing", Some(&binding))
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
-    assert_eq!(
-        dispatch(&app, "DELETE", "/api/v1/bindings/missing", None)
-            .await
-            .status(),
-        StatusCode::NOT_FOUND
-    );
+    assert_missing_binding_not_found(&app, binding).await;
     Ok(())
 }

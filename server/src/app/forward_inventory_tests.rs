@@ -57,9 +57,7 @@ async fn upstream(new: Arc<AtomicBool>) -> MockServer {
     server
 }
 
-#[expect(clippy::too_many_lines, reason = "MCP responses for the test upstream")]
 fn upstream_response(body: &Value, version: &str) -> ResponseTemplate {
-    let names = (0..COUNT).map(|index| format!("{version}-{index}"));
     let result = match body["method"].as_str() {
         Some("initialize") => json!({
             "protocolVersion": "2025-11-25",
@@ -67,7 +65,27 @@ fn upstream_response(body: &Value, version: &str) -> ResponseTemplate {
             "serverInfo": {"name": version, "version": "1"}
         }),
         Some("notifications/initialized") => return ResponseTemplate::new(202),
-        Some("tools/list") => {
+        Some(method @ ("tools/list" | "resources/list" | "prompts/list")) => {
+            list_result(method, version)
+        }
+        Some("resources/templates/list") => json!({"resourceTemplates": []}),
+        Some("tools/call") => json!({"content":[{"type":"text","text":version}]}),
+        Some("resources/read") => json!({"contents":[{"uri":"test://notes","text":version}]}),
+        Some("prompts/get") => {
+            json!({"messages":[{"role":"user","content":{"type":"text","text":version}}]})
+        }
+        _ => return ResponseTemplate::new(400),
+    };
+    ResponseTemplate::new(200)
+        .set_body_json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+}
+
+/// Result of a `tools/list`, `resources/list` or `prompts/list` call: `COUNT`
+/// versioned entries plus one stable entry.
+fn list_result(method: &str, version: &str) -> Value {
+    let names = (0..COUNT).map(|index| format!("{version}-{index}"));
+    match method {
+        "tools/list" => {
             let tools: Vec<_> = names
                 .chain(["echo".to_owned()])
                 .map(|name| {
@@ -78,34 +96,21 @@ fn upstream_response(body: &Value, version: &str) -> ResponseTemplate {
                 .collect();
             json!({"tools": tools})
         }
-        Some("resources/list") => {
+        "resources/list" => {
             let resources: Vec<_> = names
                 .chain(["notes".to_owned()])
-                .map(|name| {
-                    json!({
-                        "name": name, "uri": format!("test://{name}")
-                    })
-                })
+                .map(|name| json!({"name": name, "uri": format!("test://{name}")}))
                 .collect();
             json!({"resources": resources})
         }
-        Some("resources/templates/list") => json!({"resourceTemplates": []}),
-        Some("prompts/list") => {
+        _ => {
             let prompts: Vec<_> = names
                 .chain(["greet".to_owned()])
                 .map(|name| json!({"name": name}))
                 .collect();
             json!({"prompts": prompts})
         }
-        Some("tools/call") => json!({"content":[{"type":"text","text":version}]}),
-        Some("resources/read") => json!({"contents":[{"uri":"test://notes","text":version}]}),
-        Some("prompts/get") => {
-            json!({"messages":[{"role":"user","content":{"type":"text","text":version}}]})
-        }
-        _ => return ResponseTemplate::new(400),
-    };
-    ResponseTemplate::new(200)
-        .set_body_json(json!({"jsonrpc":"2.0", "id":body["id"], "result":result}))
+    }
 }
 
 fn app() -> Result<App, TestError> {
