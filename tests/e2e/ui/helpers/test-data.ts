@@ -106,6 +106,23 @@ export function opaEvaluatorData() {
   };
 }
 
+export function llmEvaluatorData() {
+  return {
+    ...evaluatorData(),
+    engine: {
+      type: 'llm' as const,
+      operation: 'classify' as const,
+      prompt: 'Classify the request.',
+      connection: 'local-llama',
+      result_schema: {
+        type: 'object',
+        properties: { allowed: { type: 'boolean' } },
+        required: ['allowed'],
+      },
+    },
+  };
+}
+
 export const evaluatorRevision = (
   overrides?: Partial<{
     id: number;
