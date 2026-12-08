@@ -66,6 +66,7 @@ macro_rules! body_filter_boilerplate {
                 }
                 let start = std::time::Instant::now();
                 let result = self.handle_body(ctx, body).await;
+                wanaku_infra::trace::RequestTrace::terminal(ctx, &result);
                 if let Some(store) = ctx.extensions.get::<wanaku_infra::metrics::MetricsStore>() {
                     let filter_result = match &result {
                         Ok(praxis_filter::FilterAction::Continue) => wanaku_infra::metrics::FilterResult::Continue,
@@ -97,6 +98,7 @@ pub mod response;
 mod routing_audit;
 pub mod tool_call;
 pub mod tool_list;
+pub mod trace;
 pub mod wasm;
 
 pub use mcp_id::McpIdFilter;

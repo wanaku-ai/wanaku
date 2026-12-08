@@ -1,3 +1,6 @@
+use wanaku_infra::trace::RequestTrace;
+use wanaku_types::trace::{SpanCategory, SpanStatus};
+
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use serde_json::Value;
@@ -165,6 +168,7 @@ fn pin_tool(ctx: &mut HttpFilterContext<'_>) {
         .insert(wanaku_types::wasm::ToolResolutionComplete);
     ctx.extensions.remove::<wanaku_types::wasm::ResolvedTool>();
     ctx.extensions.remove::<ForwardInvocation>();
+    let span = RequestTrace::child(ctx, SpanCategory::ToolResolution);
     let selection = ctx
         .extensions
         .get::<RuntimeRegistry>()
@@ -174,6 +178,13 @@ fn pin_tool(ctx: &mut HttpFilterContext<'_>) {
                 ctx.get_metadata(crate::MCP_NAME_KEY)?,
             )
         });
+    if let Some(span) = span {
+        span.finish(if selection.is_some() {
+            SpanStatus::Ok
+        } else {
+            SpanStatus::Error
+        });
+    }
     if let Some((tool, forward)) = selection {
         if let Some(forward) = forward {
             ctx.extensions.insert(forward);

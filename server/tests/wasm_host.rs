@@ -86,7 +86,7 @@ impl McpInvoker for RecordingInvoker {
         &self,
         address: &str,
         _uri: &str,
-        _headers: HashMap<HeaderName, HeaderValue>,
+        _request: wanaku_infra::mcp_client::ForwardRequest,
     ) -> Result<Value, McpClientError> {
         Err(McpClientError::Connection {
             url: address.to_owned(),
@@ -99,7 +99,7 @@ impl McpInvoker for RecordingInvoker {
         address: &str,
         _name: &str,
         _arguments: Option<serde_json::Map<String, Value>>,
-        _headers: HashMap<HeaderName, HeaderValue>,
+        _request: wanaku_infra::mcp_client::ForwardRequest,
     ) -> Result<Value, McpClientError> {
         Err(McpClientError::Connection {
             url: address.to_owned(),
@@ -215,6 +215,10 @@ fn virtual_request() -> Result<praxis_filter::Request, Error> {
         "x-request-id",
         HeaderValue::from_static("wasm-host-correlation"),
     );
+    headers.insert(
+        "x-conversation-id",
+        HeaderValue::from_static("wasm-host-session"),
+    );
     Ok(praxis_filter::Request {
         method: http::Method::POST,
         uri: "/virtual-ns/integration/mcp".parse()?,
@@ -318,6 +322,7 @@ async fn wasm_dispatch_preserves_typed_arguments_results_credentials_and_target_
     for is_error in [false, true] {
         assert_tool_dispatch(&app, is_error).await?;
     }
+    assert_nested_trace(&app).await?;
     let events = manage(&app, "GET", "/api/v1/audit/events", None).await?;
     let events = events["data"]["events"]
         .as_array()
@@ -329,6 +334,32 @@ async fn wasm_dispatch_preserves_typed_arguments_results_credentials_and_target_
             && event["attributes"]["virtual_namespace"] == "integration"),
         "{events:?}"
     );
+    Ok(())
+}
+
+async fn assert_nested_trace(app: &App) -> TestResult {
+    let timeline = manage(app, "GET", "/api/v1/conversations/wasm-host-session", None).await?;
+    let spans = timeline["data"]["spans"]
+        .as_array()
+        .ok_or("missing spans")?;
+    let tools: Vec<_> = spans
+        .iter()
+        .filter(|span| span["category"] == "forwarded_tool")
+        .collect();
+    assert_eq!(tools.len(), 2);
+    for tool in tools {
+        let nested = spans
+            .iter()
+            .find(|span| span["span_id"] == tool["parent_span_id"])
+            .ok_or("missing nested MCP span")?;
+        let wasm = spans
+            .iter()
+            .find(|span| span["span_id"] == nested["parent_span_id"])
+            .ok_or("missing WASM parent span")?;
+        assert_eq!(nested["category"], "mcp_request");
+        assert_eq!(wasm["category"], "wasm_action");
+        assert_eq!(wasm["trace_id"], tool["trace_id"]);
+    }
     Ok(())
 }
 
@@ -502,8 +533,9 @@ impl McpInvoker for ProtocolInvoker {
         &self,
         address: &str,
         uri: &str,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: wanaku_infra::mcp_client::ForwardRequest,
     ) -> Result<Value, McpClientError> {
+        let headers = request.headers;
         self.record(
             "resources/read",
             Invocation {
@@ -520,8 +552,9 @@ impl McpInvoker for ProtocolInvoker {
         address: &str,
         name: &str,
         arguments: Option<serde_json::Map<String, Value>>,
-        headers: HashMap<HeaderName, HeaderValue>,
+        request: wanaku_infra::mcp_client::ForwardRequest,
     ) -> Result<Value, McpClientError> {
+        let headers = request.headers;
         self.record(
             "prompts/get",
             Invocation {

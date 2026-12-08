@@ -315,8 +315,12 @@ mod tests {
                 .respond_with(template)
                 .mount(&server)
                 .await;
-            let client = OpaClient::new(&server.uri(), None, Duration::from_millis(200), None)
-                .expect("client");
+            let timeout = if expected == EvaluationError::RemoteTimeout {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs(5)
+            };
+            let client = OpaClient::new(&server.uri(), None, timeout, None).expect("client");
             let definition = OpaDef {
                 connection: "opa".to_owned(),
                 decision_path: "wanaku/allow".to_owned(),

@@ -28,6 +28,7 @@ import type {
   GetActionPolicyRevision200,
   GetActiveActionPolicyRevision200,
   GetActiveEvaluatorRevision200,
+  GetConversationTimelineParams,
   GetEffectiveActionPolicy200,
   GetEvaluatorRevision200,
   GetEvaluatorStatus200,
@@ -38,12 +39,14 @@ import type {
   GetResourceParams,
   GetToolHandler200,
   GetToolParams,
+  GetTraceTimelineParams,
   HandlerDefinition,
   InstallPlugin200,
   InstallPluginRequest,
   ListActionPolicyRevisions200Item,
   ListAgentsParams,
   ListAuditEventsParams,
+  ListConversationsParams,
   ListEvaluatorRevisions200Item,
   ListEvaluators200Item,
   ListPluginCatalog200Item,
@@ -72,8 +75,11 @@ import type {
   WanakuResponseAuditEvent,
   WanakuResponseAuditHealth,
   WanakuResponseAuditPage,
+  WanakuResponseBool,
+  WanakuResponseConversationPage,
   WanakuResponseSemanticAuditAcceptance,
   WanakuResponseSimulationError,
+  WanakuResponseTimeline,
   WanakuResponseValue,
   WanakuResponseVecAgentView,
 } from "../models";
@@ -1229,6 +1235,119 @@ export const deleteBinding = async (
     ...options,
     method: "DELETE",
   });
+};
+
+export type listConversationsResponse200 = {
+  data: WanakuResponseConversationPage;
+  status: 200;
+};
+
+export type listConversationsResponse400 = {
+  data: ManagementErrorResponse;
+  status: 400;
+};
+
+export type listConversationsResponseSuccess = listConversationsResponse200 & {
+  headers: Headers;
+};
+export type listConversationsResponseError = listConversationsResponse400 & {
+  headers: Headers;
+};
+
+export type listConversationsResponse =
+  | listConversationsResponseSuccess
+  | listConversationsResponseError;
+
+export const getListConversationsUrl = (params?: ListConversationsParams) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/conversations?${stringifiedParams}`
+    : `/api/v1/conversations`;
+};
+
+export const listConversations = async (
+  params?: ListConversationsParams,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<listConversationsResponse> => {
+  return customFetch<listConversationsResponse>(
+    getListConversationsUrl(params),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
+};
+
+export type getConversationTimelineResponse200 = {
+  data: WanakuResponseTimeline;
+  status: 200;
+};
+
+export type getConversationTimelineResponse400 = {
+  data: ManagementErrorResponse;
+  status: 400;
+};
+
+export type getConversationTimelineResponse404 = {
+  data: ManagementErrorResponse;
+  status: 404;
+};
+
+export type getConversationTimelineResponseSuccess =
+  getConversationTimelineResponse200 & {
+    headers: Headers;
+  };
+export type getConversationTimelineResponseError = (
+  | getConversationTimelineResponse400
+  | getConversationTimelineResponse404
+) & {
+  headers: Headers;
+};
+
+export type getConversationTimelineResponse =
+  | getConversationTimelineResponseSuccess
+  | getConversationTimelineResponseError;
+
+export const getGetConversationTimelineUrl = (
+  id: string,
+  params?: GetConversationTimelineParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/conversations/${id}?${stringifiedParams}`
+    : `/api/v1/conversations/${id}`;
+};
+
+export const getConversationTimeline = async (
+  id: string,
+  params?: GetConversationTimelineParams,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<getConversationTimelineResponse> => {
+  return customFetch<getConversationTimelineResponse>(
+    getGetConversationTimelineUrl(id, params),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
 };
 
 export type listEvaluatorsResponse200 = {
@@ -3636,6 +3755,91 @@ export const enableTool = async (
     ...options,
     method: "PUT",
   });
+};
+
+export type clearTracesResponse200 = {
+  data: WanakuResponseBool;
+  status: 200;
+};
+
+export type clearTracesResponseSuccess = clearTracesResponse200 & {
+  headers: Headers;
+};
+export type clearTracesResponse = clearTracesResponseSuccess;
+
+export const getClearTracesUrl = () => {
+  return `/api/v1/traces`;
+};
+
+export const clearTraces = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<clearTracesResponse> => {
+  return customFetch<clearTracesResponse>(getClearTracesUrl(), {
+    ...options,
+    method: "DELETE",
+  });
+};
+
+export type getTraceTimelineResponse200 = {
+  data: WanakuResponseTimeline;
+  status: 200;
+};
+
+export type getTraceTimelineResponse400 = {
+  data: ManagementErrorResponse;
+  status: 400;
+};
+
+export type getTraceTimelineResponse404 = {
+  data: ManagementErrorResponse;
+  status: 404;
+};
+
+export type getTraceTimelineResponseSuccess = getTraceTimelineResponse200 & {
+  headers: Headers;
+};
+export type getTraceTimelineResponseError = (
+  | getTraceTimelineResponse400
+  | getTraceTimelineResponse404
+) & {
+  headers: Headers;
+};
+
+export type getTraceTimelineResponse =
+  | getTraceTimelineResponseSuccess
+  | getTraceTimelineResponseError;
+
+export const getGetTraceTimelineUrl = (
+  id: string,
+  params?: GetTraceTimelineParams,
+) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? "null" : String(value));
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0
+    ? `/api/v1/traces/${id}?${stringifiedParams}`
+    : `/api/v1/traces/${id}`;
+};
+
+export const getTraceTimeline = async (
+  id: string,
+  params?: GetTraceTimelineParams,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<getTraceTimelineResponse> => {
+  return customFetch<getTraceTimelineResponse>(
+    getGetTraceTimelineUrl(id, params),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
 };
 
 export type healthzResponse200 = {

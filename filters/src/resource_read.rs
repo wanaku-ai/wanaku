@@ -327,7 +327,14 @@ impl ResourceReadFilter {
 
         let result = exchange
             .invoker
-            .read_resource(&address, resource_uri, exchange.headers)
+            .read_resource(
+                &address,
+                resource_uri,
+                wanaku_infra::mcp_client::ForwardRequest {
+                    headers: exchange.headers,
+                    trace_meta: exchange.trace_meta,
+                },
+            )
             .await;
         let error_kind = result.as_ref().err().map(McpClientError::host_kind);
         RoutingAudit::finish(audit, error_kind, false);

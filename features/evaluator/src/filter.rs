@@ -1,3 +1,6 @@
+use wanaku_infra::trace::{RequestTrace, Span};
+use wanaku_types::trace::SpanCategory;
+
 use crate::action::ActionResult;
 use crate::config::EvaluationEngine;
 use crate::outcome::{Allowance, EvaluatorFailure, Outcome, Skip};
@@ -214,16 +217,24 @@ async fn run_selected(
         .config
         .get_compiled_schema(&selected.evaluator.name);
     let metrics = ctx.extensions.get::<MetricsStore>();
+    let evaluation = RequestTrace::child(ctx, SpanCategory::Evaluator)
+        .map(|span| span.with_component(&selected.evaluator.name));
     let engine = Box::pin(run_engine(
         selected,
         audit,
         &request,
         schema.as_deref(),
         metrics,
+        evaluation.as_ref(),
     ));
     let llm_result = match engine.await {
         Ok(result) => result,
-        Err(outcome) => return outcome,
+        Err(error) => {
+            if let Some(span) = evaluation {
+                span.finish(error.trace_status());
+            }
+            return Outcome::Failure(EvaluatorFailure::Engine(error));
+        }
     };
     let eval_ctx = request.into_evaluation_context(audit, llm_result);
     let processor = ProcessorRun {
@@ -232,7 +243,7 @@ async fn run_selected(
         inputs,
         schema,
     };
-    Box::pin(processor.run(audit, eval_ctx)).await
+    Box::pin(processor.run(audit, eval_ctx, evaluation)).await
 }
 
 /// Runs the evaluation engine (for example an LLM) of the selected evaluator. A failure
@@ -243,26 +254,28 @@ async fn run_engine(
     request: &RequestInputs,
     schema: Option<&crate::schema::CompiledSchema>,
     metrics: Option<&MetricsStore>,
-) -> Result<String, Outcome> {
+    trace: Option<&Span>,
+) -> Result<String, crate::evaluation::EvaluationError> {
     let mcp = request.mcp_context(audit.method);
-    crate::evaluation::execute(
-        &selected.evaluator,
-        &selected.evaluator.engine,
-        &crate::evaluation::EvaluationContext {
-            state: &selected.state,
-            mcp: &mcp,
-            namespace: audit.namespace,
-            arguments: &request.raw_arguments,
-            schema_retry: Some(&audit.schema_retry),
-            compiled_schema: schema,
-            metrics,
-        },
+    Span::instrument(
+        trace,
+        crate::evaluation::execute(
+            &selected.evaluator,
+            &selected.evaluator.engine,
+            &crate::evaluation::EvaluationContext {
+                state: &selected.state,
+                mcp: &mcp,
+                namespace: audit.namespace,
+                arguments: &request.raw_arguments,
+                schema_retry: Some(&audit.schema_retry),
+                compiled_schema: schema,
+                metrics,
+                trace,
+            },
+        ),
     )
     .await
-    .map_err(|error| {
-        selected.config.record_failure(&selected.evaluator.name);
-        Outcome::Failure(EvaluatorFailure::Engine(error))
-    })
+    .inspect_err(|_| selected.config.record_failure(&selected.evaluator.name))
 }
 
 /// The parsed request data that the engine and the processor read.
@@ -348,6 +361,7 @@ impl ProcessorRun<'_> {
         self,
         audit: &RequestAudit<'_>,
         eval_ctx: crate::host::types::EvaluationContext,
+        evaluation: Option<Span>,
     ) -> Outcome {
         let SelectedEvaluator {
             state,
@@ -359,7 +373,7 @@ impl ProcessorRun<'_> {
         let wasm_start = std::time::Instant::now();
         let result = state
             .processor_runner()
-            .run(compiled, execution, eval_ctx)
+            .run_traced(compiled, execution, eval_ctx, evaluation)
             .await;
         if let Some(metrics) = metrics {
             metrics.record_wasm_execution(&evaluator.name, wasm_start.elapsed());
@@ -1443,6 +1457,117 @@ mod tests {
         assert!(matches!(action, FilterAction::Continue));
         assert_eq!(ctx.get_metadata("wanaku.risk_level"), Some("high"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn live_evaluator_traces_schema_correction_and_wasm() {
+        use wanaku_infra::trace::TraceStore;
+        use wanaku_types::trace::{SpanStatus, TimelineQuery, TracePage};
+        let server = wiremock::MockServer::start().await;
+        let state = traced_llm_state(&server).await;
+        let request = request();
+        let store = TraceStore::new(32);
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.extensions.insert(state);
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        ctx.extensions.insert(store.clone());
+        RequestTrace::start(
+            &mut ctx,
+            SpanCategory::McpRequest,
+            None,
+            Some("evaluation-session"),
+        );
+        let action = Box::pin(
+            EvaluatorFilter {
+                max_body_bytes: 1024,
+            }
+            .handle_body(&mut ctx, &mut None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+        drop(ctx);
+
+        let timeline = store
+            .timeline(
+                TimelineQuery::Conversation("evaluation-session"),
+                TracePage {
+                    offset: 0,
+                    limit: 100,
+                },
+            )
+            .unwrap();
+        let span = |category| {
+            timeline
+                .spans
+                .iter()
+                .find(|span| span.category == category)
+                .unwrap()
+        };
+        let evaluator = span(SpanCategory::Evaluator);
+        let retry = span(SpanCategory::SchemaRetry);
+        assert_eq!(retry.parent_span_id.as_ref(), Some(&evaluator.span_id));
+        assert_eq!(retry.status, SpanStatus::Ok);
+        assert_eq!(
+            span(SpanCategory::WasmAction).parent_span_id.as_ref(),
+            Some(&evaluator.span_id)
+        );
+        for category in [SpanCategory::EvaluatorLlm, SpanCategory::SchemaValidation] {
+            let spans: Vec<_> = timeline
+                .spans
+                .iter()
+                .filter(|span| span.category == category)
+                .collect();
+            assert_eq!(spans.len(), 2);
+            assert!(
+                spans
+                    .iter()
+                    .any(|span| span.parent_span_id.as_ref() == Some(&retry.span_id)
+                        && span.status == SpanStatus::Ok)
+            );
+        }
+        assert_eq!(
+            span(SpanCategory::SchemaValidation).status,
+            SpanStatus::Error
+        );
+        server.verify().await;
+    }
+
+    async fn traced_llm_state(server: &wiremock::MockServer) -> EvaluatorState {
+        for content in ["{}", r#"{"allowed":true}"#] {
+            wiremock::Mock::given(wiremock::matchers::method("POST"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"choices":[{"message":{"content":content}}]}),
+                ))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(server)
+                .await;
+        }
+        let state = EvaluatorState::new();
+        state
+            .load_llm_connections(vec![crate::config::LlmConnection {
+                name: "remote".into(),
+                url: server.uri(),
+                model: "test".into(),
+                api_key: String::new(),
+            }])
+            .unwrap();
+        let processor =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
+        state.load_evaluators(vec![
+            serde_json::from_value(serde_json::json!({
+                "name":"trace-test",
+                "trigger":{"method":"tools/call"},
+                "engine":{"type":"llm","connection":"remote","operation":"classify","prompt":"test",
+                          "result_schema":{"type":"object","required":["allowed"]}},
+                "processor":{"path":processor}
+            }))
+            .unwrap(),
+        ]);
+        state
     }
 
     fn looping_evaluator() -> EvaluatorState {

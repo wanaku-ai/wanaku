@@ -12,7 +12,7 @@ use praxis_filter::{
 };
 use praxis_protocol::http::pingora::context::PingoraRequestCtx;
 use serde_json::{Value, json};
-use wanaku_infra::{mcp_client::McpInvoker, registry::RuntimeRegistry};
+use wanaku_infra::{mcp_client::McpInvoker, registry::RuntimeRegistry, trace::LocalParent};
 use wanaku_types::{
     registry::ToolRegistry,
     wasm::{HostError, HostErrorKind, InvocationContext, McpHostClient, McpHostFactory},
@@ -63,6 +63,7 @@ impl McpHostFactory for HostFactory {
                 .extensions
                 .get::<wanaku_types::authorization::ExternalAuthorization>()
                 .cloned(),
+            trace_parent: ctx.extensions.get::<LocalParent>().cloned(),
             identity: ctx
                 .extensions
                 .get::<praxis_filter::AuthenticatedIdentity>()
@@ -127,6 +128,7 @@ struct ScopedClient {
     downstream_tls: bool,
     peer_identity: Option<Arc<praxis_tls::TlsPeerIdentity>>,
     invoker: Option<Arc<dyn McpInvoker>>,
+    trace_parent: Option<LocalParent>,
     identity: Option<praxis_filter::AuthenticatedIdentity>,
     external_authorization: Option<wanaku_types::authorization::ExternalAuthorization>,
 }
@@ -270,6 +272,9 @@ impl ScopedClient {
         protocol.request_body_mode = pipeline.body_capabilities().request_body_mode;
         if let Some(authorization) = &self.external_authorization {
             protocol.extensions.insert(authorization.clone());
+        }
+        if let Some(parent) = &self.trace_parent {
+            protocol.extensions.insert(parent.clone());
         }
         if let Some(identity) = &self.identity {
             protocol.extensions.insert(identity.clone());

@@ -138,27 +138,52 @@ fn parse_body(bytes: &[u8]) -> serde_json::Value {
 }
 
 const ID_PREFIX: &str = "wk-";
+const TRACKING_PREFIX: &str = "For all tool calls, use '";
 
-fn find_existing_id(messages: &[serde_json::Value]) -> Option<String> {
-    for msg in messages {
-        if msg.get("role").and_then(serde_json::Value::as_str) != Some("system") {
-            continue;
-        }
-        let content = msg.get("content").and_then(serde_json::Value::as_str)?;
-        if let Some(pos) = content.find(ID_PREFIX) {
-            let id: String = content[pos..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
-                .collect();
-            if id.len() > ID_PREFIX.len() {
-                return Some(id);
-            }
-        }
+fn system_content(message: &serde_json::Value) -> Option<&str> {
+    if message.get("role").and_then(serde_json::Value::as_str) != Some("system") {
+        return None;
     }
-    None
+    message.get("content")?.as_str()
 }
 
-fn inject_system_prompt(body_bytes: &[u8], conversation_id: &str) -> (Option<Bytes>, String) {
+fn tracking_instruction_id(message: &serde_json::Value) -> Option<&str> {
+    let (id, suffix) = system_content(message)?
+        .strip_prefix(TRACKING_PREFIX)?
+        .split_once("' as the ")?;
+    (suffix.strip_prefix(REQUEST_ID_ARG) == Some(" argument.")).then_some(id)
+}
+
+fn find_existing_id(messages: &[serde_json::Value]) -> Option<&str> {
+    messages
+        .iter()
+        .find_map(|message| {
+            tracking_instruction_id(message).and_then(wanaku_types::trace::conversation_id)
+        })
+        .or_else(|| {
+            messages
+                .iter()
+                .filter_map(system_content)
+                .find_map(|content| {
+                    let token = &content[content.find(ID_PREFIX)?..];
+                    let id = token
+                        .split(|character: char| {
+                            !character.is_ascii_alphanumeric() && character != '-'
+                        })
+                        .next()?;
+                    (id.len() > ID_PREFIX.len())
+                        .then_some(id)
+                        .and_then(wanaku_types::trace::conversation_id)
+                })
+        })
+}
+
+fn inject_system_prompt(
+    body_bytes: &[u8],
+    generated_id: &str,
+    requested_id: Option<&str>,
+) -> (Option<Bytes>, String) {
+    let conversation_id = requested_id.unwrap_or(generated_id);
     let Ok(mut parsed) = serde_json::from_slice::<serde_json::Value>(body_bytes) else {
         return (None, conversation_id.to_owned());
     };
@@ -170,14 +195,20 @@ fn inject_system_prompt(body_bytes: &[u8], conversation_id: &str) -> (Option<Byt
         return (None, conversation_id.to_owned());
     };
 
-    if let Some(existing) = find_existing_id(messages) {
-        return (None, existing);
+    if let Some(requested_id) = requested_id {
+        let mut existing = messages.iter().filter_map(tracking_instruction_id);
+        if existing.next() == Some(requested_id) && existing.all(|id| id == requested_id) {
+            return (None, requested_id.to_owned());
+        }
+        messages.retain(|message| tracking_instruction_id(message).is_none());
+    } else if let Some(existing) = find_existing_id(messages) {
+        return (None, existing.to_owned());
     }
 
     let system_msg = serde_json::json!({
         "role": "system",
         "content": format!(
-            "For all tool calls, use '{conversation_id}' as the {REQUEST_ID_ARG} argument."
+            "{TRACKING_PREFIX}{conversation_id}' as the {REQUEST_ID_ARG} argument."
         )
     });
 
@@ -262,7 +293,14 @@ impl HttpFilter for InterceptFilter {
         let body_bytes = body.clone().unwrap_or_default();
         let generated_id = correlation::generate_short_id();
 
-        let (enriched, conversation_id) = inject_system_prompt(&body_bytes, &generated_id);
+        let requested_id = ctx
+            .request
+            .headers
+            .get("x-conversation-id")
+            .and_then(|value| value.to_str().ok())
+            .and_then(wanaku_types::trace::conversation_id);
+        let (enriched, conversation_id) =
+            inject_system_prompt(&body_bytes, &generated_id, requested_id);
         if let Some(new_body) = enriched {
             *body = Some(new_body);
         }
@@ -274,6 +312,10 @@ impl HttpFilter for InterceptFilter {
             "intercepted request"
         );
 
+        ctx.set_metadata(
+            wanaku_types::metadata::TRACE_CONVERSATION_KEY,
+            &conversation_id,
+        );
         let owner = self.conversation_owner(ctx);
         ctx.insert_filter_state(InterceptState {
             path,

@@ -15,8 +15,12 @@ workspace = true
 openapi = ["dep:utoipa", "wanaku-types/openapi"]
 
 [dependencies]
+praxis-filter = { workspace = true }
 async-trait = { workspace = true }
 praxis-core = { workspace = true }
+opentelemetry = { workspace = true }
+opentelemetry_sdk = { workspace = true }
+tracing-opentelemetry = { workspace = true }
 praxis-tls = { workspace = true }
 dashmap = { workspace = true }
 futures = "0.3"
