@@ -91,57 +91,45 @@ fn required_labels_are_a_subset_of_context_labels() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+/// A deny rule whose selectors start empty, so only the selector that
+/// `select` sets can make it match.
+fn selector_rule(id: &str, select: impl FnOnce(&mut Selectors)) -> Rule {
+    let mut selectors = Selectors::default();
+    select(&mut selectors);
+    let mut candidate = rule(id, Effect::Deny);
+    candidate.selectors = selectors;
+    candidate
+}
+
+fn exact(value: &str) -> Option<MatchExpression> {
+    Some(MatchExpression {
+        matcher: MatchKind::Exact,
+        value: value.to_owned(),
+    })
+}
+
+/// One deny rule for each selector, each set to a value the context does not have.
+fn selector_mismatch_rules() -> Vec<Rule> {
+    vec![
+        selector_rule("namespace", |selectors| {
+            selectors.namespace = Some("development".to_owned());
+        }),
+        selector_rule("operation", |selectors| {
+            selectors.operation = Some("resources/read".to_owned());
+        }),
+        selector_rule("type", |selectors| {
+            selectors.target_type = Some(TargetType::Resource);
+        }),
+        selector_rule("name", |selectors| {
+            selectors.target_name = exact("reports/write");
+        }),
+        selector_rule("uri", |selectors| selectors.uri = exact("tool://other")),
+    ]
+}
+
 #[test]
-#[expect(clippy::too_many_lines, reason = "selector mismatch matrix")]
 fn selector_and_predicate_mismatches_produce_no_match() -> Result<(), Box<dyn std::error::Error>> {
-    let mut rules = Vec::new();
-    for (id, selectors) in [
-        (
-            "namespace",
-            Selectors {
-                namespace: Some("development".to_owned()),
-                ..Selectors::default()
-            },
-        ),
-        (
-            "operation",
-            Selectors {
-                operation: Some("resources/read".to_owned()),
-                ..Selectors::default()
-            },
-        ),
-        (
-            "type",
-            Selectors {
-                target_type: Some(TargetType::Resource),
-                ..Selectors::default()
-            },
-        ),
-        (
-            "name",
-            Selectors {
-                target_name: Some(MatchExpression {
-                    matcher: MatchKind::Exact,
-                    value: "reports/write".to_owned(),
-                }),
-                ..Selectors::default()
-            },
-        ),
-        (
-            "uri",
-            Selectors {
-                uri: Some(MatchExpression {
-                    matcher: MatchKind::Exact,
-                    value: "tool://other".to_owned(),
-                }),
-                ..Selectors::default()
-            },
-        ),
-    ] {
-        let mut candidate = rule(id, Effect::Deny);
-        candidate.selectors = selectors;
-        rules.push(candidate);
-    }
+    let mut rules = selector_mismatch_rules();
     let mut labels = rule("labels", Effect::Deny);
     labels
         .selectors
