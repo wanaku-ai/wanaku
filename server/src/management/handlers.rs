@@ -308,20 +308,36 @@ pub(super) fn handle_binding_delete(registry: &RuntimeRegistry, id: &str) -> Res
     }
 }
 
-pub(super) fn handle_namespace_create(registry: &RuntimeRegistry, body: &str) -> Response<Vec<u8>> {
-    let namespace: NamespaceEntry = match serde_json::from_str(body) {
-        Ok(n) => n,
-        Err(e) => {
-            warn!(error = %e, "invalid namespace JSON");
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid namespace JSON: {e}"),
-            );
-        }
-    };
+fn parse_namespace(body: &str) -> Result<NamespaceEntry, String> {
+    serde_json::from_str(body).map_err(|e| {
+        warn!(error = %e, "invalid namespace JSON");
+        format!("invalid namespace JSON: {e}")
+    })
+}
 
-    if let Err(reason) = wanaku_types::registry::validate_namespace_name(&namespace.name) {
-        warn!(name = %namespace.name, reason = %reason, "namespace name validation failed");
+fn validate_namespace(name: &str) -> Result<(), String> {
+    wanaku_types::registry::validate_namespace_name(name).inspect_err(|reason| {
+        warn!(name = %name, reason = %reason, "namespace name validation failed");
+    })
+}
+
+/// Return the stored namespace after a create or an update (`action`).
+fn stored_namespace(registry: &RuntimeRegistry, name: &str, action: &str) -> Response<Vec<u8>> {
+    match registry.get_namespace(name) {
+        Some(entry) => json_ok(&serde_json::json!(entry)),
+        None => json_err(
+            StatusCode::NOT_FOUND,
+            &format!("namespace not found after {action}: {name}"),
+        ),
+    }
+}
+
+pub(super) fn handle_namespace_create(registry: &RuntimeRegistry, body: &str) -> Response<Vec<u8>> {
+    let namespace = match parse_namespace(body) {
+        Ok(namespace) => namespace,
+        Err(error) => return json_err(StatusCode::BAD_REQUEST, &error),
+    };
+    if let Err(reason) = validate_namespace(&namespace.name) {
         return json_err(StatusCode::BAD_REQUEST, &reason);
     }
 
@@ -337,13 +353,7 @@ pub(super) fn handle_namespace_create(registry: &RuntimeRegistry, body: &str) ->
         return json_err(StatusCode::BAD_REQUEST, &error);
     }
     info!(namespace = %name, "registered namespace via management API");
-    match registry.get_namespace(&name) {
-        Some(entry) => json_ok(&serde_json::json!(entry)),
-        None => json_err(
-            StatusCode::NOT_FOUND,
-            &format!("namespace not found after registration: {name}"),
-        ),
-    }
+    stored_namespace(registry, &name, "registration")
 }
 
 pub(super) fn handle_namespace_update(
@@ -351,19 +361,11 @@ pub(super) fn handle_namespace_update(
     path_name: &str,
     body: &str,
 ) -> Response<Vec<u8>> {
-    let mut namespace: NamespaceEntry = match serde_json::from_str(body) {
-        Ok(n) => n,
-        Err(e) => {
-            warn!(error = %e, "invalid namespace JSON");
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid namespace JSON: {e}"),
-            );
-        }
+    let mut namespace = match parse_namespace(body) {
+        Ok(namespace) => namespace,
+        Err(error) => return json_err(StatusCode::BAD_REQUEST, &error),
     };
-
-    if let Err(reason) = wanaku_types::registry::validate_namespace_name(path_name) {
-        warn!(name = %path_name, reason = %reason, "namespace name validation failed");
+    if let Err(reason) = validate_namespace(path_name) {
         return json_err(StatusCode::BAD_REQUEST, &reason);
     }
 
@@ -372,13 +374,7 @@ pub(super) fn handle_namespace_update(
         return json_err(StatusCode::BAD_REQUEST, &error);
     }
     info!(namespace = %path_name, "updated namespace via management API");
-    match registry.get_namespace(path_name) {
-        Some(entry) => json_ok(&serde_json::json!(entry)),
-        None => json_err(
-            StatusCode::NOT_FOUND,
-            &format!("namespace not found after update: {path_name}"),
-        ),
-    }
+    stored_namespace(registry, path_name, "update")
 }
 
 pub(super) fn handle_namespace_delete(registry: &RuntimeRegistry, name: &str) -> Response<Vec<u8>> {
@@ -864,90 +860,141 @@ fn tool_entries(forward: &ForwardEntry, tools: &[serde_json::Value]) -> Vec<Tool
     let namespace = forward_namespace(forward);
     tools
         .iter()
-        .filter_map(|tool_json| {
-            let Some(name) = required_str(tool_json, "name") else {
-                warn!(forward = %forward.name, "skipping forwarded tool with missing or empty name");
-                return None;
-            };
-            let mcp = match wanaku_types::registry::ToolDefinitionMetadata::from_mcp_definition(tool_json) {
-                Ok(metadata) => metadata,
-                Err(error) => {
-                    warn!(tool = %name, forward = %forward.name, %error, "skipping forwarded tool with invalid definition metadata");
-                    return None;
-                }
-            };
-            info!(tool = %name, forward = %forward.name, "discovered forwarded tool");
-            Some(ToolEntry {
-                name: name.to_owned(),
-                description: optional_str(tool_json, "description").to_owned(),
-                uri: forward.address.clone(),
-                type_: MCP_FORWARD_TYPE.to_owned(),
-                mcp,
-                input_schema: tool_json
-                    .get("inputSchema")
-                    .cloned()
-                    .unwrap_or(serde_json::json!({"type": "object"})),
-                labels: forward.labels.clone(),
-                id: None,
-                namespace: Some(namespace.clone()),
-                forward_id: Some(forward.forward_id().to_owned()),
-                enabled: true,
-            })
-        })
+        .filter_map(|tool_json| tool_entry(forward, &namespace, tool_json))
         .collect()
+}
+
+fn tool_entry(
+    forward: &ForwardEntry,
+    namespace: &str,
+    tool_json: &serde_json::Value,
+) -> Option<ToolEntry> {
+    let Some(name) = required_str(tool_json, "name") else {
+        warn!(forward = %forward.name, "skipping forwarded tool with missing or empty name");
+        return None;
+    };
+    let mcp = match wanaku_types::registry::ToolDefinitionMetadata::from_mcp_definition(tool_json) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            warn!(tool = %name, forward = %forward.name, %error, "skipping forwarded tool with invalid definition metadata");
+            return None;
+        }
+    };
+    info!(tool = %name, forward = %forward.name, "discovered forwarded tool");
+    Some(ToolEntry {
+        name: name.to_owned(),
+        description: optional_str(tool_json, "description").to_owned(),
+        uri: forward.address.clone(),
+        type_: MCP_FORWARD_TYPE.to_owned(),
+        mcp,
+        input_schema: tool_json
+            .get("inputSchema")
+            .cloned()
+            .unwrap_or(serde_json::json!({"type": "object"})),
+        labels: forward.labels.clone(),
+        id: None,
+        namespace: Some(namespace.to_owned()),
+        forward_id: Some(forward.forward_id().to_owned()),
+        enabled: true,
+    })
 }
 
 /// Convert discovered resources and resource templates into registry entries.
 /// Items without a name or a URI (or URI template) are skipped.
-#[expect(clippy::too_many_lines, reason = "resource and template conversion")]
 fn resource_entries(
     forward: &ForwardEntry,
     resources: &[serde_json::Value],
     templates: &[serde_json::Value],
 ) -> Vec<ResourceEntry> {
     let namespace = forward_namespace(forward);
-    let entry = |item: &serde_json::Value, name: &str, location: &str, labels| ResourceEntry {
-        name: name.to_owned(),
+    let plain = resources
+        .iter()
+        .filter_map(|res_json| plain_resource_entry(forward, &namespace, res_json));
+    let templated = templates
+        .iter()
+        .filter_map(|tmpl_json| template_resource_entry(forward, &namespace, tmpl_json));
+    plain.chain(templated).collect()
+}
+
+fn plain_resource_entry(
+    forward: &ForwardEntry,
+    namespace: &str,
+    res_json: &serde_json::Value,
+) -> Option<ResourceEntry> {
+    match (
+        required_str(res_json, "name"),
+        required_str(res_json, "uri"),
+    ) {
+        (Some(name), Some(uri)) => {
+            info!(resource = %name, forward = %forward.name, "discovered forwarded resource");
+            let location = ResourceLocation {
+                name,
+                location: uri,
+                labels: HashMap::new(),
+            };
+            Some(resource_entry(forward, namespace, res_json, location))
+        }
+        _ => {
+            warn!(forward = %forward.name, "skipping forwarded resource with missing or empty name or uri");
+            None
+        }
+    }
+}
+
+fn template_resource_entry(
+    forward: &ForwardEntry,
+    namespace: &str,
+    tmpl_json: &serde_json::Value,
+) -> Option<ResourceEntry> {
+    match (
+        required_str(tmpl_json, "name"),
+        required_str(tmpl_json, "uriTemplate"),
+    ) {
+        (Some(name), Some(uri_template)) => {
+            info!(template = %name, uri_template = %uri_template, forward = %forward.name, "discovered forwarded resource template");
+            let labels = HashMap::from([(
+                wanaku_types::registry::IS_TEMPLATE_LABEL.to_owned(),
+                "true".to_owned(),
+            )]);
+            let location = ResourceLocation {
+                name,
+                location: uri_template,
+                labels,
+            };
+            Some(resource_entry(forward, namespace, tmpl_json, location))
+        }
+        _ => {
+            warn!(forward = %forward.name, "skipping forwarded template with missing or empty name or uriTemplate");
+            None
+        }
+    }
+}
+
+/// Name, location and labels of a discovered resource or resource template.
+struct ResourceLocation<'a> {
+    name: &'a str,
+    location: &'a str,
+    labels: HashMap<String, String>,
+}
+
+fn resource_entry(
+    forward: &ForwardEntry,
+    namespace: &str,
+    item: &serde_json::Value,
+    location: ResourceLocation<'_>,
+) -> ResourceEntry {
+    ResourceEntry {
+        name: location.name.to_owned(),
         description: optional_str(item, "description").to_owned(),
-        location: location.to_owned(),
+        location: location.location.to_owned(),
         type_: MCP_FORWARD_TYPE.to_owned(),
         mime_type: optional_str(item, "mimeType").to_owned(),
-        labels,
+        labels: location.labels,
         id: None,
-        namespace: Some(namespace.clone()),
+        namespace: Some(namespace.to_owned()),
         forward_id: Some(forward.forward_id().to_owned()),
         enabled: true,
-    };
-
-    let plain = resources.iter().filter_map(|res_json| {
-        match (required_str(res_json, "name"), required_str(res_json, "uri")) {
-            (Some(name), Some(uri)) => {
-                info!(resource = %name, forward = %forward.name, "discovered forwarded resource");
-                Some(entry(res_json, name, uri, HashMap::new()))
-            }
-            _ => {
-                warn!(forward = %forward.name, "skipping forwarded resource with missing or empty name or uri");
-                None
-            }
-        }
-    });
-    let templated = templates.iter().filter_map(|tmpl_json| {
-        match (required_str(tmpl_json, "name"), required_str(tmpl_json, "uriTemplate")) {
-            (Some(name), Some(uri_template)) => {
-                info!(template = %name, uri_template = %uri_template, forward = %forward.name, "discovered forwarded resource template");
-                let labels = HashMap::from([(
-                    wanaku_types::registry::IS_TEMPLATE_LABEL.to_owned(),
-                    "true".to_owned(),
-                )]);
-                Some(entry(tmpl_json, name, uri_template, labels))
-            }
-            _ => {
-                warn!(forward = %forward.name, "skipping forwarded template with missing or empty name or uriTemplate");
-                None
-            }
-        }
-    });
-    plain.chain(templated).collect()
+    }
 }
 
 /// Convert discovered prompts into registry entries. Items without a name are
@@ -1048,6 +1095,26 @@ mod forward_helpers_tests {
         names
     }
 
+    /// A discovered item that has only a name.
+    fn named(name: &str) -> serde_json::Value {
+        serde_json::json!({ "name": name })
+    }
+
+    fn assert_owner(registry: &RuntimeRegistry, name: &str, forward: &str) {
+        assert_eq!(owner(registry, "default", name).as_deref(), Some(forward));
+    }
+
+    /// Apply `found` as a refresh of the forward named `name`.
+    fn apply_refresh(
+        registry: &RuntimeRegistry,
+        name: &str,
+        found: ForwardDiscovery,
+    ) -> Result<PublishedForwardUpdate, ForwardPublicationError> {
+        let request = registry.begin_forward_refresh(name).expect("probe");
+        let result = prepare_from_discovery(request.target(), found);
+        apply_forward_update(registry, PreparedForwardUpdate { request, result })
+    }
+
     fn prepared_probe(registry: &RuntimeRegistry, succeeded: bool) -> PreparedForwardUpdate {
         let request = registry
             .begin_forward_refresh("remote")
@@ -1117,6 +1184,19 @@ mod forward_helpers_tests {
         }
     }
 
+    /// A discovery bearer binding named `credential` for the `remote` forward.
+    fn discovery_binding() -> wanaku_types::credentials::CredentialBinding {
+        serde_json::from_value(serde_json::json!({
+            "id": "credential",
+            "forwardId": "remote",
+            "origin": "http://remote:8080",
+            "secretRefs": ["env:OLD_TOKEN"],
+            "mechanism": {"type": "bearer"},
+            "allowedPurposes": ["discovery"]
+        }))
+        .expect("binding")
+    }
+
     #[test]
     fn probe_result_rejects_a_referenced_binding_change() {
         for succeeded in [true, false] {
@@ -1126,16 +1206,7 @@ mod forward_helpers_tests {
                 .credential_bindings
                 .insert(CredentialPurpose::Discovery, "credential".to_owned());
             registry.register_forward(forward);
-            let binding: wanaku_types::credentials::CredentialBinding =
-                serde_json::from_value(serde_json::json!({
-                    "id": "credential",
-                    "forwardId": "remote",
-                    "origin": "http://remote:8080",
-                    "secretRefs": ["env:OLD_TOKEN"],
-                    "mechanism": {"type": "bearer"},
-                    "allowedPurposes": ["discovery"]
-                }))
-                .expect("binding");
+            let binding = discovery_binding();
             registry.register_binding(binding.clone());
             let prepared = prepared_probe(&registry, succeeded);
 
@@ -1172,6 +1243,18 @@ mod forward_helpers_tests {
         assert_eq!(tool_names(&registry), ["stale-tool"]);
     }
 
+    /// MCP tool definition fields that discovery must keep.
+    const MCP_TOOL_FIELDS: [&str; 8] = [
+        "name",
+        "description",
+        "inputSchema",
+        "outputSchema",
+        "annotations",
+        "title",
+        "_meta",
+        "icons",
+    ];
+
     #[test]
     fn discovery_preserves_complete_tool_definition_without_trusting_ownership() {
         let forward = forward_at("remote", "http://remote:8080/mcp");
@@ -1199,16 +1282,7 @@ mod forward_helpers_tests {
         assert_eq!(tool.namespace.as_deref(), Some("default"));
         assert_eq!(tool.forward_id.as_deref(), Some("remote"));
         let exposed = tool.mcp_definition();
-        for key in [
-            "name",
-            "description",
-            "inputSchema",
-            "outputSchema",
-            "annotations",
-            "title",
-            "_meta",
-            "icons",
-        ] {
+        for key in MCP_TOOL_FIELDS {
             assert_eq!(exposed[key], definition[key], "lost MCP field: {key}");
         }
         assert!(exposed.get("namespace").is_none());
@@ -1315,29 +1389,21 @@ mod forward_helpers_tests {
     fn incomplete_listing_keeps_previous_capabilities_and_marks_unavailable() {
         let registry = RuntimeRegistry::new();
         let forward = forward_at("remote", "http://remote:8080/mcp");
-        let tools = [
-            serde_json::json!({"name": "a"}),
-            serde_json::json!({"name": "b"}),
-        ];
         publish(
             &registry,
             &forward,
-            &tools,
-            &[serde_json::json!({"name": "p"})],
+            &[named("a"), named("b")],
+            &[named("p")],
         );
 
         // The second page of prompts failed: the replacement must not publish
         // the partial tool or prompt list.
         let found = discovery(
-            complete(&[serde_json::json!({"name": "a"})]),
+            complete(&[named("a")]),
             Listing::Unsupported,
             Listing::Incomplete("prompts/list failed: page 2".to_owned()),
         );
-        let request = registry
-            .begin_forward_refresh(&forward.name)
-            .expect("probe");
-        let result = prepare_from_discovery(request.target(), found);
-        let counts = apply_forward_update(&registry, PreparedForwardUpdate { request, result })
+        let counts = apply_refresh(&registry, &forward.name, found)
             .expect("publish")
             .counts;
 
@@ -1424,16 +1490,11 @@ mod forward_helpers_tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let registry = RuntimeRegistry::new();
         let original = forward_in("backend", "kafka");
-        publish(
-            &registry,
-            &original,
-            &[serde_json::json!({"name":"original"})],
-            &[],
-        );
+        publish(&registry, &original, &[named("original")], &[]);
         let request =
             registry.begin_forward_registration(forward_in("backend", "integration"), true)?;
         let found = discovery(
-            complete(&[serde_json::json!({"name":"replacement"})]),
+            complete(&[named("replacement")]),
             Listing::Unsupported,
             Listing::Unsupported,
         );
@@ -1488,41 +1549,23 @@ mod forward_helpers_tests {
     }
 
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "covers conflict, refresh, and removal"
-    )]
     fn same_name_in_one_namespace_is_not_overwritten_and_is_reported() {
         let registry = RuntimeRegistry::new();
         let broker = CredentialBroker::new(wanaku_types::credentials::ResolverRegistry::new());
         let first = forward_at("first", "http://one:8080/mcp");
         let second = forward_at("second", "http://two:8080/mcp");
-        publish(
-            &registry,
-            &first,
-            &[serde_json::json!({"name": "echo"})],
-            &[],
-        );
+        publish(&registry, &first, &[named("echo")], &[]);
 
         let counts = publish(
             &registry,
             &second,
-            &[
-                serde_json::json!({"name": "echo"}),
-                serde_json::json!({"name": "only-second"}),
-            ],
+            &[named("echo"), named("only-second")],
             &[],
         );
 
         assert_eq!(counts.tools, 1);
-        assert_eq!(
-            owner(&registry, "default", "echo").as_deref(),
-            Some("first")
-        );
-        assert_eq!(
-            owner(&registry, "default", "only-second").as_deref(),
-            Some("second")
-        );
+        assert_owner(&registry, "echo", "first");
+        assert_owner(&registry, "only-second", "second");
         let stored = registry.get_forward("second").expect("forward");
         assert!(stored.available);
         let status = stored.status_message.expect("conflict status");
@@ -1531,22 +1574,11 @@ mod forward_helpers_tests {
 
         // A refresh of the first forward keeps its entry; removing the second
         // forward does not delete the entry of the first forward.
-        publish(
-            &registry,
-            &first,
-            &[serde_json::json!({"name": "echo"})],
-            &[],
-        );
-        assert_eq!(
-            owner(&registry, "default", "echo").as_deref(),
-            Some("first")
-        );
+        publish(&registry, &first, &[named("echo")], &[]);
+        assert_owner(&registry, "echo", "first");
         let response = handle_forward_delete(&registry, &broker, "second", None);
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(
-            owner(&registry, "default", "echo").as_deref(),
-            Some("first")
-        );
+        assert_owner(&registry, "echo", "first");
         assert!(registry.get_tool("default", "only-second").is_none());
     }
 
@@ -1631,37 +1663,40 @@ mod forward_helpers_tests {
         assert!(stored.status_message.is_some());
     }
 
+    /// Wait for the refresh probe to connect, then replace `forward` at the
+    /// same address before the probe gets an answer.
+    async fn replace_during_probe(
+        listener: tokio::net::TcpListener,
+        registry: &RuntimeRegistry,
+        mut forward: ForwardEntry,
+    ) {
+        let (connection, _) = listener.accept().await.expect("accept probe");
+        forward
+            .labels
+            .insert("owner".to_owned(), "replacement".to_owned());
+        let registry = registry.clone();
+        tokio::task::spawn_blocking(move || {
+            publish(&registry, &forward, &[named("replacement")], &[]);
+        })
+        .await
+        .expect("replace while discovery is in progress");
+        drop(connection);
+        drop(listener);
+    }
+
     #[tokio::test]
     async fn manual_refresh_discards_a_failure_after_same_address_replacement() {
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
             .expect("bind fixture");
         let address = listener.local_addr().expect("fixture address");
-        let mut forward = forward_at("remote", &format!("http://{address}/mcp"));
+        let forward = forward_at("remote", &format!("http://{address}/mcp"));
         let registry = RuntimeRegistry::new();
         registry.register_forward(forward.clone());
 
         let broker = CredentialBroker::new(wanaku_types::credentials::ResolverRegistry::new());
         let refresh = handle_forward_refresh(&registry, &broker, None, "remote");
-        let replace = async {
-            let (connection, _) = listener.accept().await.expect("accept probe");
-            forward
-                .labels
-                .insert("owner".to_owned(), "replacement".to_owned());
-            let registry = registry.clone();
-            tokio::task::spawn_blocking(move || {
-                publish(
-                    &registry,
-                    &forward,
-                    &[serde_json::json!({"name": "replacement"})],
-                    &[],
-                );
-            })
-            .await
-            .expect("replace while discovery is in progress");
-            drop(connection);
-            drop(listener);
-        };
+        let replace = replace_during_probe(listener, &registry, forward);
         let (response, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
             tokio::join!(refresh, replace)
         })
@@ -2425,21 +2460,14 @@ mod tests {
         assert_eq!(handle_forward_get(&registry, "del-fwd").status(), 404);
     }
 
-    #[tokio::test]
-    async fn forward_delete_succeeds_while_upstream_tool_response_is_pending() {
-        use serde_json::{Value, json};
-        use std::sync::{Arc, Mutex, mpsc};
-        use std::time::Duration;
-        use tokio::sync::Notify;
-        use wanaku_infra::mcp_client::{McpInvoker, RmcpInvoker, ToolInvocation};
-        use wiremock::matchers::{body_partial_json, method};
-        use wiremock::{Mock, MockServer, Request, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        let address = server.uri();
-        let registry = RuntimeRegistry::new();
+    /// Register the `upstream` forward at `address` with a forwarded `echo`
+    /// tool, and admit one invocation of it.
+    fn admitted_echo(
+        registry: &RuntimeRegistry,
+        address: &str,
+    ) -> wanaku_infra::registry::ForwardAdmission {
         let mut forward = cached_forward("upstream");
-        forward.address.clone_from(&address);
+        forward.address = address.to_owned();
         registry.register_forward(forward);
         let mut tool = test_tool("echo");
         tool.forward_id = Some("upstream".to_owned());
@@ -2448,57 +2476,118 @@ mod tests {
         let (_, admission) = registry
             .select_tool_for_invocation("default", "echo")
             .expect("tool selection");
-        let admission = admission.expect("forward admission");
+        admission.expect("forward admission")
+    }
 
-        let reply = |request: &Request, result: Value| {
-            let request: Value = serde_json::from_slice(&request.body).expect("JSON-RPC request");
-            ResponseTemplate::new(200)
-                .set_body_json(json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }))
-        };
+    fn json_rpc_reply(
+        request: &wiremock::Request,
+        result: &serde_json::Value,
+    ) -> wiremock::ResponseTemplate {
+        let request: serde_json::Value =
+            serde_json::from_slice(&request.body).expect("JSON-RPC request");
+        wiremock::ResponseTemplate::new(200).set_body_json(
+            serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result }),
+        )
+    }
+
+    /// Answer the MCP `initialize` handshake of the client.
+    async fn mount_mcp_handshake(server: &wiremock::MockServer) {
+        use serde_json::json;
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, Request, ResponseTemplate};
+
         Mock::given(method("POST"))
             .and(body_partial_json(json!({ "method": "initialize" })))
             .respond_with(move |request: &Request| {
-                reply(
+                json_rpc_reply(
                     request,
-                    json!({
+                    &json!({
                         "protocolVersion": "2025-11-25",
                         "capabilities": { "tools": {} },
                         "serverInfo": { "name": "upstream", "version": "1.0.0" }
                     }),
                 )
             })
-            .mount(&server)
+            .mount(server)
             .await;
         Mock::given(method("POST"))
             .and(body_partial_json(
                 json!({ "method": "notifications/initialized" }),
             ))
             .respond_with(ResponseTemplate::new(202))
-            .mount(&server)
+            .mount(server)
             .await;
+    }
 
-        let received = Arc::new(Notify::new());
+    /// Answer one `tools/call` only after a value is sent on the returned
+    /// channel. `received` is notified when the call arrives.
+    async fn mount_held_tool_call(
+        server: &wiremock::MockServer,
+        received: std::sync::Arc<tokio::sync::Notify>,
+    ) -> std::sync::mpsc::Sender<()> {
+        use serde_json::json;
+        use std::sync::{Mutex, mpsc};
+        use std::time::Duration;
+        use wiremock::matchers::{body_partial_json, method};
+        use wiremock::{Mock, Request};
+
         let (release, response_pending) = mpsc::channel();
         let response_pending = Mutex::new(response_pending);
-        let received_by_upstream = Arc::clone(&received);
         Mock::given(method("POST"))
             .and(body_partial_json(json!({ "method": "tools/call" })))
             .respond_with(move |request: &Request| {
-                received_by_upstream.notify_one();
+                received.notify_one();
                 // Wiremock serves requests on its own thread.
                 response_pending
                     .lock()
                     .expect("response barrier")
                     .recv_timeout(Duration::from_secs(10))
                     .expect("release upstream response after deletion");
-                reply(
+                json_rpc_reply(
                     request,
-                    json!({"content": [{"type": "text", "text": "echo"}]}),
+                    &json!({"content": [{"type": "text", "text": "echo"}]}),
                 )
             })
             .expect(1)
-            .mount(&server)
+            .mount(server)
             .await;
+        release
+    }
+
+    /// Delete the `upstream` forward once its held tool call arrives, then
+    /// release the upstream response.
+    async fn delete_while_call_is_held(
+        registry: RuntimeRegistry,
+        received: &tokio::sync::Notify,
+        release: &std::sync::mpsc::Sender<()>,
+    ) {
+        received.notified().await;
+        let response = tokio::task::spawn_blocking(move || {
+            handle_forward_delete(&registry, &test_broker(), "upstream", None)
+        })
+        .await
+        .expect("deletion task");
+        assert_eq!(response.status(), http::StatusCode::OK);
+        release
+            .send(())
+            .expect("upstream response is still pending");
+    }
+
+    #[tokio::test]
+    async fn forward_delete_succeeds_while_upstream_tool_response_is_pending() {
+        use serde_json::json;
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::sync::Notify;
+        use wanaku_infra::mcp_client::{McpInvoker, RmcpInvoker, ToolInvocation};
+
+        let server = wiremock::MockServer::start().await;
+        let address = server.uri();
+        let registry = RuntimeRegistry::new();
+        let admission = admitted_echo(&registry, &address);
+        mount_mcp_handshake(&server).await;
+        let received = Arc::new(Notify::new());
+        let release = mount_held_tool_call(&server, Arc::clone(&received)).await;
 
         let call = RmcpInvoker.call_tool(ToolInvocation {
             address: &address,
@@ -2507,18 +2596,7 @@ mod tests {
             headers: Default::default(),
             admission: &admission,
         });
-        let delete = async {
-            received.notified().await;
-            let response = tokio::task::spawn_blocking(move || {
-                handle_forward_delete(&registry, &test_broker(), "upstream", None)
-            })
-            .await
-            .expect("deletion task");
-            assert_eq!(response.status(), http::StatusCode::OK);
-            release
-                .send(())
-                .expect("upstream response is still pending");
-        };
+        let delete = delete_while_call_is_held(registry, &received, &release);
         let (result, ()) =
             tokio::time::timeout(Duration::from_secs(5), async { tokio::join!(call, delete) })
                 .await
@@ -2619,20 +2697,14 @@ mod tests {
         ));
     }
 
-    /// Build a broker holding one cached credential for `forward_id`.
-    fn broker_with_cached_forward(forward_id: &str) -> CredentialBroker {
-        use std::sync::Arc;
-        use wanaku_types::credentials::binding::UseScope;
-        use wanaku_types::credentials::fake_resolver::FakeResolver;
+    /// A cacheable bearer binding for `forward_id` at `https://api.example.com`.
+    fn cacheable_binding(forward_id: &str) -> wanaku_types::credentials::CredentialBinding {
         use wanaku_types::credentials::{
             BindingRestrictions, CacheRules, CredentialBinding, CredentialPurpose,
-            InjectionMechanism, NormalizedOrigin, ResolverRegistry, SecretRef,
+            InjectionMechanism, NormalizedOrigin, SecretRef,
         };
 
-        let resolvers = ResolverRegistry::new()
-            .with_resolver(Arc::new(FakeResolver::new().with_value("token", "s3cr3t")));
-        let broker = CredentialBroker::new(resolvers);
-        let binding = CredentialBinding {
+        CredentialBinding {
             id: "b1".to_owned(),
             forward_id: forward_id.to_owned(),
             origin: NormalizedOrigin::from_address("https://api.example.com")
@@ -2648,7 +2720,20 @@ mod tests {
             },
             revision: 1,
             cache_generation: 0,
-        };
+        }
+    }
+
+    /// Build a broker holding one cached credential for `forward_id`.
+    fn broker_with_cached_forward(forward_id: &str) -> CredentialBroker {
+        use std::sync::Arc;
+        use wanaku_types::credentials::binding::UseScope;
+        use wanaku_types::credentials::fake_resolver::FakeResolver;
+        use wanaku_types::credentials::{CredentialPurpose, ResolverRegistry};
+
+        let resolvers = ResolverRegistry::new()
+            .with_resolver(Arc::new(FakeResolver::new().with_value("token", "s3cr3t")));
+        let broker = CredentialBroker::new(resolvers);
+        let binding = cacheable_binding(forward_id);
 
         let runtime = tokio::runtime::Builder::new_current_thread()
             .build()
