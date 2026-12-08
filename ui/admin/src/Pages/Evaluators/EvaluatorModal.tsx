@@ -10,9 +10,9 @@ import {
   TextInput,
   Toggle,
 } from '@carbon/react';
-import React, { useState } from 'react';
 import { ApiError } from '../../custom-fetch';
 import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
+import React, { useMemo, useState } from 'react';
 import type {
   EvaluationEngine,
   LlmDef,
@@ -23,6 +23,7 @@ import type {
   SystemOneState,
 } from '../../models';
 import { usePatronusDownloads } from './use-patronus-downloads';
+import { parseResultSchema } from './result-schema';
 
 type EngineType = EvaluationEngine['type'];
 
@@ -41,6 +42,12 @@ const getOpaConfiguration = (evaluator?: EvaluatorDef): OpaDef | undefined =>
 
 const DECISION_PATH_PATTERN = /^[A-Za-z0-9_]+(\/[A-Za-z0-9_]+)*$/;
 
+const LLM_OPERATION_HELP: Record<LlmOperation, string> = {
+  classify: 'Ask the LLM to choose a label for the request.',
+  filter: 'Ask the LLM to return structured data from the available tools.',
+  augment: 'Ask the LLM to enrich the prompt with additional information.',
+};
+
 /** Why the last save failed. `conflict` is a stale revision and `validation` is a rejection. */
 export interface SaveFailure {
   kind: 'conflict' | 'validation' | 'other';
@@ -49,6 +56,7 @@ export interface SaveFailure {
 
 interface EvaluatorModalProps {
   evaluator?: EvaluatorDef;
+  latestEvaluator?: EvaluatorDef;
   existingNames: string[];
   connections: string[];
   /** The failure of the last save. The modal keeps the edits when a save fails. */
@@ -73,6 +81,43 @@ interface SystemOneFieldsProps {
   onTrueCriteriaChange: (value: string) => void;
   onFalseCriteriaChange: (value: string) => void;
 }
+
+interface ResultSchemaFieldProps {
+  text: string;
+  value: unknown;
+  error?: string;
+  onChange: (text: string) => void;
+}
+
+const ResultSchemaField: React.FC<ResultSchemaFieldProps> = ({ text, value, error, onChange }) => (
+  <Stack gap={3}>
+    <TextArea
+      id="llm-result-schema"
+      labelText="Result Schema (optional)"
+      helperText="Validate the LLM output against this JSON Schema. Clear the field to remove the schema."
+      value={text}
+      onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => onChange(e.target.value)}
+      invalid={Boolean(error)}
+      invalidText={error}
+      spellCheck={false}
+      rows={6}
+    />
+    <div>
+      <Button
+        kind="tertiary"
+        size="sm"
+        type="button"
+        disabled={value === undefined}
+        onClick={() => {
+          const formatted = JSON.stringify(value, null, 2);
+          if (formatted !== text) onChange(formatted);
+        }}
+      >
+        Format JSON
+      </Button>
+    </div>
+  </Stack>
+);
 
 const SystemOneFields: React.FC<SystemOneFieldsProps> = ({
   connection,
@@ -146,6 +191,7 @@ const SystemOneFields: React.FC<SystemOneFieldsProps> = ({
 
 export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   evaluator,
+  latestEvaluator,
   existingNames,
   connections,
   failure,
@@ -166,6 +212,8 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
     llmConfiguration?.operation || 'classify',
   );
   const [llmPrompt, setLlmPrompt] = useState(llmConfiguration?.prompt || '');
+  const [schemaDraft, setSchemaDraft] = useState<string>();
+  const [submittedSchemaText, setSubmittedSchemaText] = useState<string>();
   const [llmConnection, setLlmConnection] = useState(llmConfiguration?.connection || '');
   const [systemOneConnection, setSystemOneConnection] = useState(
     systemOneConfiguration?.connection || '',
@@ -222,8 +270,26 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       setInstallStatus({ error: errorMessage(error, 'Installation failed') });
     }
   };
+  const savedSchema = getLlmConfiguration(latestEvaluator ?? evaluator)?.result_schema;
+  const schemaText =
+    schemaDraft ?? (savedSchema == null ? '' : JSON.stringify(savedSchema, null, 2));
+  const parsedSchema = useMemo(
+    () => (engineType === 'llm' ? parseResultSchema(schemaText) : {}),
+    [engineType, schemaText],
+  );
+  const validationMessage = failure?.kind === 'validation' ? failure.message : '';
+  const schemaCompilationError = `evaluator '${trimmedName}': result schema compilation failed`;
+  const schemaError = engineType === 'llm' && validationMessage.includes(schemaCompilationError);
+  const isOnlySchemaError =
+    schemaError && validationMessage === `configuration rejected: ${schemaCompilationError}`;
+  const serverSchemaError =
+    schemaError && schemaText === submittedSchemaText
+      ? 'Invalid JSON Schema. The server could not compile this schema. Check its keywords and references.'
+      : undefined;
 
   const handleSubmit = () => {
+    if (engineType === 'llm' && parsedSchema.error) return;
+    setSubmittedSchemaText(schemaText);
     const engine: EvaluationEngine =
       engineType === 'llm'
         ? {
@@ -231,7 +297,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
             operation: llmOperation,
             prompt: llmPrompt,
             connection: llmConnection,
-            result_schema: llmConfiguration?.result_schema,
+            result_schema: schemaDraft === undefined ? savedSchema : parsedSchema.value,
           }
         : engineType === 'typesafe-system-one'
           ? {
@@ -284,7 +350,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
     !isDuplicate &&
     triggerMethod &&
     (engineType === 'passthrough' ||
-      (engineType === 'llm' && llmPrompt.trim() && llmConnection) ||
+      (engineType === 'llm' && llmPrompt.trim() && llmConnection && !parsedSchema.error) ||
       (engineType === 'typesafe-system-one' &&
         systemOneConnection.trim() &&
         noulId.trim() &&
@@ -318,7 +384,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
             onActionButtonClick={onReloadLatest}
           />
         )}
-        {failure?.kind === 'validation' && (
+        {failure?.kind === 'validation' && !isOnlySchemaError && (
           <InlineNotification
             kind="error"
             title="The server rejected the configuration"
@@ -395,6 +461,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
                 setLlmOperation(e.target.value as LlmOperation)
               }
+              helperText={`${LLM_OPERATION_HELP[llmOperation]} The WASM processor decides what action to take.`}
             >
               <SelectItem value="classify" text="Classify" />
               <SelectItem value="filter" text="Filter" />
@@ -432,6 +499,13 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 </>
               )}
             </Select>
+
+            <ResultSchemaField
+              text={schemaText}
+              value={parsedSchema.value}
+              error={parsedSchema.error ?? serverSchemaError}
+              onChange={setSchemaDraft}
+            />
           </>
         )}
 
@@ -577,6 +651,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           helperText="Path to the WASM action script"
           required
         />
+        <p>
+          In enforce mode, the effective global or namespace governance posture controls evaluation
+          failures. Set <code>on_failure: allow</code> to continue the request (formerly{' '}
+          <code>on_error=continue</code>). Set <code>on_failure: deny</code> to block the request
+          (formerly <code>on_error=block</code>). The default is <code>deny</code>.
+        </p>
       </Stack>
     </Modal>
   );

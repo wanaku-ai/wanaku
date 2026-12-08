@@ -199,6 +199,7 @@ const EvaluatorsPage: React.FC = () => {
       {isEvaluatorModalOpen && (
         <EvaluatorModal
           evaluator={openedEvaluator}
+          latestEvaluator={evaluators.find((ev) => ev.name === openedEvaluator?.name)}
           existingNames={evaluators.map((ev) => ev.name)}
           connections={connections}
           failure={saveFailure}

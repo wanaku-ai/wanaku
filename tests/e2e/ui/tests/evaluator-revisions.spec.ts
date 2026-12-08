@@ -1,7 +1,7 @@
 import { test, expect } from '@playwright/test';
 import { EvaluatorsPage } from '../pages/evaluators.page';
 import { mockEvaluators, type RevisionEntry } from '../helpers/evaluator-mock';
-import { evaluatorRevision } from '../helpers/test-data';
+import { evaluatorRevision, llmEvaluatorData } from '../helpers/test-data';
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? 'http://localhost:8080';
 
@@ -131,16 +131,21 @@ test.describe('Evaluator revisions', () => {
   test('keeps the edits after a 409 conflict and saves them on the latest revision', async ({
     page,
   }) => {
+    const llm = llmEvaluatorData();
+    const current = { ...active, evaluators: [llm, audit] };
+    const concurrentSchema = { ...llm.engine.result_schema, additionalProperties: false };
+    const concurrentLlm = { ...llm, engine: { ...llm.engine, result_schema: concurrentSchema } };
+    const editedProcessor = { path: 'actions/edited.wasm' };
     const concurrent: RevisionEntry = {
       revision: evaluatorRevision({ id: 4, origin: 'api', checksum: 'checksum-four' }),
-      evaluators: [gateNew, audit, evaluator('extra', 'actions/extra.wasm')],
+      evaluators: [concurrentLlm, audit, evaluator('extra', 'actions/extra.wasm')],
     };
     const saved: RevisionEntry = {
       revision: evaluatorRevision({ id: 5, origin: 'api', checksum: 'checksum-five' }),
-      evaluators: [evaluator('gate', 'actions/edited.wasm'), audit, concurrent.evaluators[2]],
+      evaluators: [{ ...concurrentLlm, processor: editedProcessor }, ...concurrent.evaluators.slice(1)],
     };
     const { updateRequests } = await mockEvaluators(page, {
-      revisions: [active],
+      revisions: [current],
       activeId: 2,
       updates: [
         {
@@ -148,7 +153,7 @@ test.describe('Evaluator revisions', () => {
           json: { error: 'expected active revision 2, but current is 4' },
           apply: (state) => {
             state.revisions = [
-              { ...active, revision: { ...active.revision, status: 'superseded' } },
+              { ...current, revision: { ...current.revision, status: 'superseded' } },
               concurrent,
             ];
             state.activeId = 4;
@@ -171,8 +176,8 @@ test.describe('Evaluator revisions', () => {
     });
     await evaluators.goto();
 
-    await evaluators.editEvaluator('gate');
-    await evaluators.modal().locator('#processor-path').fill('actions/edited.wasm');
+    await evaluators.editEvaluator(llm.name);
+    await evaluators.modal().locator('#processor-path').fill(editedProcessor.path);
     await evaluators.clickModalPrimary();
 
     const modal = evaluators.modal();
@@ -183,6 +188,7 @@ test.describe('Evaluator revisions', () => {
     await modal.getByRole('button', { name: 'Load latest revision' }).click();
     await expect(evaluators.activeRevision()).toContainText('Revision 4');
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
+    await expect(evaluators.resultSchemaInput()).toHaveValue(JSON.stringify(concurrentSchema, null, 2));
 
     await evaluators.submitModal();
     expect(updateRequests).toHaveLength(2);
