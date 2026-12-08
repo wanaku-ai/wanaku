@@ -1,3 +1,4 @@
+import { stringify } from 'lossless-json';
 import {
   Button,
   DataTable,
@@ -126,7 +127,7 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
                                 <dt>Result Schema</dt>
                                 <dd>
                                   <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                                    {JSON.stringify(schema, null, 2)}
+                                    {stringify(schema, null, 2)}
                                   </pre>
                                 </dd>
                               </>

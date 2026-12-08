@@ -1,3 +1,4 @@
+import { isLosslessNumber, stringify } from 'lossless-json';
 import type { EvaluatorDef } from '../models';
 
 export interface FieldChange {
@@ -17,7 +18,7 @@ export interface EvaluatorChange {
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value);
+  typeof value === 'object' && value !== null && !Array.isArray(value) && !isLosslessNumber(value);
 
 const diffValues = (path: string, before: unknown, after: unknown, out: FieldChange[]) => {
   if (isRecord(before) && isRecord(after)) {
@@ -25,7 +26,7 @@ const diffValues = (path: string, before: unknown, after: unknown, out: FieldCha
     keys.forEach((key) => diffValues(path ? `${path}.${key}` : key, before[key], after[key], out));
     return;
   }
-  if (JSON.stringify(before) !== JSON.stringify(after)) out.push({ path, before, after });
+  if (stringify(before) !== stringify(after)) out.push({ path, before, after });
 };
 
 /**
