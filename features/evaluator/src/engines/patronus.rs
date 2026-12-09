@@ -13,6 +13,8 @@ use tokio::sync::Semaphore;
 use crate::evaluation::EvaluationError;
 use crate::revision::RevisionError;
 
+pub(crate) mod install;
+
 const MAX_BYTES: usize = 32 * 1024;
 const MAX_TOKENS: usize = 2048;
 const TIMEOUT: Duration = Duration::from_secs(2);
@@ -66,18 +68,10 @@ pub(crate) struct PatronusRuntime {
 
 impl PatronusRuntime {
     pub(crate) fn load(def: &PatronusDef) -> Result<Self, String> {
-        let (size, digest) = match def.model {
-            PatronusModel::WolfDefender => (
-                563_140_601,
-                "ab3fa3c0b08c3d99fdd25c6b3a2e6e8655a5ce09d1b0f4a75ea891fd50b70ccb",
-            ),
-            PatronusModel::TigerGuard => (
-                562_659_889,
-                "333fb58f398768b45eacd289d8470f8cd81a85ce5a3d348fc91eae5d232cf2e9",
-            ),
-        };
-        let model = read_artifact(&def.model_dir.join("model.onnx"), size, digest)?;
-        let mut tokenizer = load_tokenizer(&def.model_dir)?;
+        let spec = def.model.spec();
+        let model = spec.graph.read(&def.model_dir)?;
+        let mut tokenizer = Tokenizer::from_bytes(TOKENIZER.read(&def.model_dir)?)
+            .map_err(|error| format!("failed to load Patronus tokenizer: {error}"))?;
         tokenizer
             .with_truncation(None)
             .map_err(|error| format!("failed to disable Patronus tokenizer truncation: {error}"))?;
@@ -95,10 +89,7 @@ impl PatronusRuntime {
         threshold: f64,
         arguments: &serde_json::Value,
     ) -> Result<String, EvaluationError> {
-        let text = arguments.to_string();
-        if text.len() > MAX_BYTES {
-            return Err(EvaluationError::Inference);
-        }
+        let text = serialize_arguments(arguments)?;
         let permit = INFERENCE_SLOTS
             .try_acquire()
             .map_err(|_| EvaluationError::Inference)?;
@@ -143,15 +134,71 @@ impl PatronusRuntime {
     }
 }
 
-fn load_tokenizer(dir: &Path) -> Result<Tokenizer, String> {
-    // Both pinned exports use the same tokenizer.
-    let bytes = read_artifact(
-        &dir.join("tokenizer.json"),
-        34_363_188,
-        "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
-    )?;
-    Tokenizer::from_bytes(bytes)
-        .map_err(|error| format!("failed to load Patronus tokenizer: {error}"))
+struct Artifact {
+    name: &'static str,
+    remote_path: &'static str,
+    size: usize,
+    digest: &'static str,
+}
+
+impl Artifact {
+    fn read(&self, directory: &Path) -> Result<Vec<u8>, String> {
+        read_artifact(&directory.join(self.name), self.size, self.digest)
+    }
+}
+
+const TOKENIZER: Artifact = Artifact {
+    name: "tokenizer.json",
+    remote_path: "tokenizer.json",
+    size: 34_363_188,
+    digest: "609d8f4c067cd3950f88594c5a802616cea245823836ef5848ee4fc40aab5b6f",
+};
+
+struct ModelSpec {
+    name: &'static str,
+    repository: &'static str,
+    revision: &'static str,
+    graph: Artifact,
+}
+
+impl PatronusModel {
+    const fn spec(self) -> ModelSpec {
+        let (name, repository, revision, size, digest) = match self {
+            Self::WolfDefender => (
+                "wolf-defender",
+                "wolf-defender-prompt-injection-small",
+                "1e522b77a5ed1e9360feaef583f5a5533fd8278d",
+                563_140_601,
+                "ab3fa3c0b08c3d99fdd25c6b3a2e6e8655a5ce09d1b0f4a75ea891fd50b70ccb",
+            ),
+            Self::TigerGuard => (
+                "tiger-guard",
+                "tiger-guard-content-moderation-small",
+                "588909aede38da44a3480724b581003a433c78d0",
+                562_659_889,
+                "333fb58f398768b45eacd289d8470f8cd81a85ce5a3d348fc91eae5d232cf2e9",
+            ),
+        };
+        ModelSpec {
+            name,
+            repository,
+            revision,
+            graph: Artifact {
+                name: "model.onnx",
+                remote_path: "onnx/onnx_fp32/model.onnx",
+                size,
+                digest,
+            },
+        }
+    }
+}
+
+fn serialize_arguments(arguments: &serde_json::Value) -> Result<String, EvaluationError> {
+    let text = arguments.to_string();
+    if text.len() > MAX_BYTES {
+        return Err(EvaluationError::Inference);
+    }
+    Ok(text)
 }
 
 fn read_artifact(path: &Path, size: usize, digest: &str) -> Result<Vec<u8>, String> {
@@ -284,6 +331,22 @@ mod tests {
         std::fs::write(file.path(), b"abd").unwrap();
         let error = read_artifact(file.path(), 3, digest).unwrap_err();
         assert!(error.contains("artifact identity mismatch"), "{error}");
+    }
+
+    #[test]
+    fn request_limit_counts_serialized_utf8_bytes() {
+        let available = MAX_BYTES - r#"{"text":""}"#.len();
+        let mut text = "é".repeat(available / 'é'.len_utf8());
+        text.push_str(&"x".repeat(available % 'é'.len_utf8()));
+        let arguments = serde_json::json!({"text": &text});
+        assert_eq!(serialize_arguments(&arguments).unwrap().len(), MAX_BYTES);
+
+        text.push('x');
+        let arguments = serde_json::json!({"text": text});
+        assert_eq!(
+            serialize_arguments(&arguments),
+            Err(EvaluationError::Inference)
+        );
     }
 
     #[test]

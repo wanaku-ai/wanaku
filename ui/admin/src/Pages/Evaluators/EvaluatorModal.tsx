@@ -10,7 +10,7 @@ import {
   TextInput,
 } from '@carbon/react';
 import React, { useState } from 'react';
-import { EvaluatorDef } from '../../hooks/api/use-evaluators';
+import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
 import type {
   EvaluationEngine,
   LlmDef,
@@ -23,13 +23,7 @@ import type {
 
 type EngineType = EvaluationEngine['type'];
 
-const PATRONUS_DOWNLOADS: Record<PatronusModel, string> = {
-  'wolf-defender':
-    'https://huggingface.co/patronus-studio/wolf-defender-prompt-injection-small/resolve/1e522b77a5ed1e9360feaef583f5a5533fd8278d',
-  'tiger-guard':
-    'https://huggingface.co/patronus-studio/tiger-guard-content-moderation-small/resolve/588909aede38da44a3480724b581003a433c78d0',
-};
-
+type InstallStatus = 'installing' | 'installed' | { error: string };
 const getLlmConfiguration = (evaluator?: EvaluatorDef): LlmDef | undefined =>
   evaluator?.engine?.type === 'llm' ? evaluator.engine : undefined;
 
@@ -193,6 +187,8 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
     patronusConfiguration?.model ?? 'wolf-defender',
   );
   const [patronusModelDir, setPatronusModelDir] = useState(patronusConfiguration?.model_dir ?? '');
+  const [installStatus, setInstallStatus] = useState<InstallStatus>();
+  const installing = installStatus === 'installing';
   const [patronusThreshold, setPatronusThreshold] = useState(
     patronusConfiguration?.threshold?.toString() ?? '',
   );
@@ -206,6 +202,16 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const isDecisionPathValid = DECISION_PATH_PATTERN.test(opaDecisionPath.trim());
   const threshold = patronusThreshold === '' ? undefined : Number(patronusThreshold);
   const isThresholdValid = threshold === undefined || (threshold >= 0 && threshold <= 1);
+
+  const handleInstallModel = async () => {
+    setInstallStatus('installing');
+    try {
+      setPatronusModelDir(await installModel(patronusModel));
+      setInstallStatus('installed');
+    } catch (error) {
+      setInstallStatus({ error: error instanceof Error ? error.message : 'Installation failed' });
+    }
+  };
 
   const handleSubmit = () => {
     const engine: EvaluationEngine =
@@ -286,7 +292,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       secondaryButtonText="Cancel"
       onRequestClose={onRequestClose}
       onRequestSubmit={handleSubmit}
-      primaryButtonDisabled={!isValid}
+      primaryButtonDisabled={!isValid || installing}
       size="lg"
     >
       <Stack gap={5}>
@@ -356,6 +362,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           id="evaluator-engine"
           labelText="Evaluation Engine"
           value={engineType}
+          disabled={installing}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
             setEngineType(e.target.value as EngineType)
           }
@@ -469,43 +476,39 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               id="patronus-model"
               labelText="Model"
               value={patronusModel}
-              onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                setPatronusModel(e.target.value as PatronusModel)
-              }
+              disabled={installing}
+              onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
+                setPatronusModel(e.target.value as PatronusModel);
+                setPatronusModelDir('');
+                setInstallStatus(undefined);
+              }}
             >
               <SelectItem value="wolf-defender" text="Wolf Defender Small" />
               <SelectItem value="tiger-guard" text="Tiger Guard Small" />
             </Select>
-            <Stack orientation="horizontal" gap={3}>
-              <Button
-                kind="tertiary"
-                size="sm"
-                as="a"
-                href={`${PATRONUS_DOWNLOADS[patronusModel]}/onnx/onnx_fp32/model.onnx?download=true`}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Download ONNX model
-              </Button>
-              <Button
-                kind="tertiary"
-                size="sm"
-                as="a"
-                href={`${PATRONUS_DOWNLOADS[patronusModel]}/tokenizer.json?download=true`}
-                target="_blank"
-                rel="noopener noreferrer"
-              >
-                Download tokenizer
-              </Button>
-            </Stack>
+            <Button kind="tertiary" size="sm" onClick={handleInstallModel} disabled={installing}>
+              {installing ? 'Installing model…' : 'Install model on router'}
+            </Button>
+            {installStatus === 'installed' && (
+              <InlineNotification kind="success" title="Model installed" hideCloseButton />
+            )}
+            {typeof installStatus === 'object' && (
+              <InlineNotification
+                kind="error"
+                title="Model installation failed"
+                subtitle={installStatus.error}
+                hideCloseButton
+              />
+            )}
             <TextInput
               id="patronus-model-dir"
               labelText="Model Directory"
               value={patronusModelDir}
+              disabled={installing}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                 setPatronusModelDir(e.target.value)
               }
-              helperText="Place model.onnx and tokenizer.json together in this directory on the Wanaku server"
+              helperText="Install the model or enter a router directory with model.onnx and tokenizer.json"
               required
             />
             <TextInput

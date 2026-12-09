@@ -5,7 +5,8 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use wanaku_infra::metrics::MetricsStore;
 
 use crate::config::{
-    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, PatronusDef, SystemOneConnection,
+    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, PatronusDef, PatronusModel,
+    SystemOneConnection,
 };
 use crate::engine::CompiledEvaluator;
 use crate::engines::patronus::PatronusRuntime;
@@ -37,14 +38,13 @@ pub struct ActiveSnapshot {
     evaluators: Vec<EvaluatorDef>,
     compiled: HashMap<PathBuf, Arc<CompiledEvaluator>>,
     schemas: HashMap<String, Arc<CompiledSchema>>,
-    patronus: HashMap<PathBuf, Arc<PatronusRuntime>>,
+    patronus: PatronusSessions,
 }
 
 impl ActiveSnapshot {
     pub(crate) fn patronus(&self, def: &PatronusDef) -> Option<Arc<PatronusRuntime>> {
         self.patronus
-            .get(&def.model_dir)
-            .filter(|runtime| runtime.model == def.model)
+            .runtime(self.patronus.paths.get(&def.model_dir)?, def.model)
             .cloned()
     }
 
@@ -766,35 +766,71 @@ fn compile_snapshot(
     })
 }
 
-fn prepare_patronus(
-    defs: &[EvaluatorDef],
-    active: &ActiveSnapshot,
-) -> Result<HashMap<PathBuf, Arc<PatronusRuntime>>, String> {
-    use std::collections::hash_map::Entry;
+#[derive(Default)]
+struct PatronusSessions {
+    /// Keep the configured paths for request lookup and for an active path that disappears.
+    paths: HashMap<PathBuf, PathBuf>,
+    /// Share the already verified session among all aliases of a directory.
+    runtimes: HashMap<PathBuf, Arc<PatronusRuntime>>,
+}
 
-    let mut sessions = HashMap::<_, Arc<PatronusRuntime>>::new();
-    for evaluator in defs {
-        let EvaluationEngine::Patronus(def) = &evaluator.engine else {
-            continue;
-        };
-        match sessions.entry(def.model_dir.clone()) {
+impl PatronusSessions {
+    fn runtime(&self, directory: &Path, model: PatronusModel) -> Option<&Arc<PatronusRuntime>> {
+        self.runtimes
+            .get(directory)
+            .filter(|runtime| runtime.model == model)
+    }
+
+    fn resolve(&self, def: &PatronusDef) -> Result<PathBuf, String> {
+        match def.model_dir.canonicalize() {
+            Ok(directory) => Ok(directory),
+            Err(error) => self
+                .paths
+                .get(&def.model_dir)
+                .filter(|directory| {
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && self.runtime(directory, def.model).is_some()
+                })
+                .cloned()
+                .ok_or_else(|| format!("failed to resolve Patronus model directory: {error}")),
+        }
+    }
+
+    fn prepare(&mut self, def: &PatronusDef, active: &Self) -> Result<(), String> {
+        use std::collections::hash_map::Entry;
+
+        let directory = active.resolve(def)?;
+        match self.runtimes.entry(directory.clone()) {
             Entry::Occupied(entry) if entry.get().model != def.model => {
-                return Err(format!(
-                    "evaluator '{}': Patronus model directory is shared across different models",
-                    evaluator.name
-                ));
+                return Err("Patronus model directory is shared across different models".to_owned());
             }
             Entry::Occupied(_) => {}
             Entry::Vacant(entry) => {
-                let runtime = match active.patronus(def) {
-                    Some(runtime) => runtime,
-                    None => Arc::new(
-                        PatronusRuntime::load(def)
-                            .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?,
-                    ),
+                let runtime = match active.runtime(&directory, def.model) {
+                    Some(runtime) => Arc::clone(runtime),
+                    None => Arc::new(PatronusRuntime::load(&PatronusDef {
+                        model_dir: directory.clone(),
+                        ..def.clone()
+                    })?),
                 };
                 entry.insert(runtime);
             }
+        }
+        self.paths.insert(def.model_dir.clone(), directory);
+        Ok(())
+    }
+}
+
+fn prepare_patronus(
+    defs: &[EvaluatorDef],
+    active: &ActiveSnapshot,
+) -> Result<PatronusSessions, String> {
+    let mut sessions = PatronusSessions::default();
+    for evaluator in defs {
+        if let EvaluationEngine::Patronus(def) = &evaluator.engine {
+            sessions
+                .prepare(def, &active.patronus)
+                .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?;
         }
     }
     Ok(sessions)

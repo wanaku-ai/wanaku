@@ -156,8 +156,6 @@ async fn patronus_cpu_smoke() {
 
 fn assert_rejects_model_mismatch(state: &EvaluatorState, wolf: &Path, tiger: &Path) {
     let wasm = pass_processor_path();
-    let active = state.active_config();
-    let revision = active.revision_id;
     for (definitions, expected_error) in [
         (
             vec![definition(PatronusModel::WolfDefender, tiger, &wasm)],
@@ -175,16 +173,25 @@ fn assert_rejects_model_mismatch(state: &EvaluatorState, wolf: &Path, tiger: &Pa
             "model directory is shared across different models",
         ),
     ] {
-        let result = state.try_activate(definitions, RevisionOrigin::Api, None, revision);
-        assert!(
-            matches!(
-                result,
-                Err(RevisionError::ValidationFailed(ref reason)) if reason.contains(expected_error)
-            ),
-            "{result:?}"
-        );
-        assert!(Arc::ptr_eq(&state.active_config(), &active));
+        assert_rejected_model_configuration(state, definitions, expected_error);
     }
+}
+
+fn assert_rejected_model_configuration(
+    state: &EvaluatorState,
+    definitions: Vec<EvaluatorDef>,
+    expected_error: &str,
+) {
+    let active = state.active_config();
+    let result = state.try_activate(definitions, RevisionOrigin::Api, None, active.revision_id);
+    assert!(
+        matches!(
+            result,
+            Err(RevisionError::ValidationFailed(ref reason)) if reason.contains(expected_error)
+        ),
+        "{result:?}"
+    );
+    assert!(Arc::ptr_eq(&state.active_config(), &active));
 }
 
 fn pass_processor_path() -> PathBuf {
@@ -196,34 +203,73 @@ fn pass_processor_path() -> PathBuf {
 #[serial_test::serial]
 #[ignore = "requires the Wolf Defender model pair and ONNX Runtime"]
 async fn patronus_reuses_the_active_session_for_edits_and_rollbacks() {
-    let assets = path_from_env("PATRONUS_WOLF_DIR").canonicalize().unwrap();
-    let temporary = tempfile::tempdir().unwrap();
-    let alias = temporary.path().join("wolf");
-    std::os::unix::fs::symlink(assets, &alias).unwrap();
-
     let state = EvaluatorState::new();
-    let mut evaluator = definition(PatronusModel::WolfDefender, &alias, &pass_processor_path());
-    let initial = state
-        .try_activate(vec![evaluator.clone()], RevisionOrigin::Startup, None, None)
-        .unwrap();
-    // Remove only our disposable link. A reload of this path would now fail.
-    std::fs::remove_file(alias).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let (mut definition, alias_revision) = activate_model_alias(&state, temporary.path());
+    assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
 
-    let EvaluationEngine::Patronus(ref mut def) = evaluator.engine else {
+    // An exact active path can disappear without an edit or rollback needing a reload.
+    let EvaluationEngine::Patronus(def) = &mut definition.engine else {
         panic!("expected a Patronus definition");
     };
+    std::fs::remove_file(&def.model_dir).unwrap();
     def.threshold = 0.7;
     let edited = state
         .try_activate(
-            vec![evaluator],
+            vec![definition],
+            RevisionOrigin::Api,
+            None,
+            Some(alias_revision),
+        )
+        .unwrap();
+    assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
+    state
+        .rollback(alias_revision, Some(edited.metadata.id))
+        .unwrap();
+    assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
+}
+
+#[cfg(unix)]
+fn activate_model_alias(state: &EvaluatorState, temporary: &Path) -> (EvaluatorDef, u64) {
+    let assets = temporary.join("assets");
+    let original = temporary.join("original");
+    let alias = temporary.join("alias");
+    link_model_directory(&assets, [&original, &alias]);
+    let wasm = pass_processor_path();
+    let wolf = definition(PatronusModel::WolfDefender, &original, &wasm);
+    let initial = state
+        .try_activate(vec![wolf.clone()], RevisionOrigin::Startup, None, None)
+        .unwrap();
+    assert_rejected_model_configuration(
+        state,
+        vec![wolf, definition(PatronusModel::TigerGuard, &alias, &wasm)],
+        "model directory is shared across different models",
+    );
+
+    // Leave the directory available for resolution. Loading again would need these files.
+    for name in ["model.onnx", "tokenizer.json"] {
+        std::fs::remove_file(assets.join(name)).unwrap();
+    }
+    let evaluator = definition(PatronusModel::WolfDefender, &alias, &wasm);
+    let active = state
+        .try_activate(
+            vec![evaluator.clone()],
             RevisionOrigin::Api,
             None,
             Some(initial.metadata.id),
         )
         .unwrap();
-    assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
-    state
-        .rollback(initial.metadata.id, Some(edited.metadata.id))
-        .unwrap();
-    assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
+    (evaluator, active.metadata.id)
+}
+
+#[cfg(unix)]
+fn link_model_directory(directory: &Path, aliases: [&Path; 2]) {
+    let source = path_from_env("PATRONUS_WOLF_DIR").canonicalize().unwrap();
+    std::fs::create_dir(directory).unwrap();
+    for name in ["model.onnx", "tokenizer.json"] {
+        std::os::unix::fs::symlink(source.join(name), directory.join(name)).unwrap();
+    }
+    for alias in aliases {
+        std::os::unix::fs::symlink(directory, alias).unwrap();
+    }
 }

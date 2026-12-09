@@ -316,9 +316,15 @@ The `patronus` engine runs a Small FP32 ONNX model on the CPU. It scores the com
 
 1. Install the [ONNX Runtime 1.24.4 CPU shared library](https://github.com/microsoft/onnxruntime/releases/tag/v1.24.4) for the server's platform.
 2. Set `ORT_DYLIB_PATH` to the absolute path to that library in the Wanaku process environment.
-3. Download the two files for each model you use. The evaluator form in the admin UI also provides these download links.
-4. Put each pair in a separate directory readable by the server. Use the file names `model.onnx` and `tokenizer.json`. For a container, mount the library and model directories into the container.
-5. Set `model_dir` to the model directory as seen by the server. Keep model directories unchanged while they are referenced by active or historical configurations.
+3. Open the evaluator form in the admin UI. Select **Patronus Protect** and choose the model.
+4. Select **Install model on router**. After installation, the form fills in the model directory.
+5. Set the processor path and save the evaluator.
+
+The router downloads the pinned files from Hugging Face over HTTPS. It checks the size and SHA-256 digest of each file. It publishes the pair in one directory after both checks pass. A repeat install checks the existing pair and returns its directory. The router handles one install at a time. The download timeout is ten minutes per file.
+
+Set `WANAKU_PATRONUS_MODEL_DIR` to change the installation root. The default is the `patronus` subdirectory of the router persistence directory. Set `WANAKU_PATRONUS_MODEL_DIR` if persistence is disabled. Give the router write access to the installation root and network access to Hugging Face and its download CDN. For a container, mount the CPU library and a persistent installation directory.
+
+To install offline, download both pinned files and put them in a server directory. Keep the names `model.onnx` and `tokenizer.json`. Set `model_dir` to that directory. Keep model directories unchanged while active or historical configurations reference them.
 
 | Model | FP32 model | Matching tokenizer |
 |---|---|---|
@@ -356,7 +362,7 @@ evaluators:
       path: /wasm/patronus-block.wasm
 ```
 
-Wanaku checks the file sizes and SHA-256 digests of new model and tokenizer files before it loads them. A mismatch or load error rejects the configuration. Use a separate directory for each model. Activation reuses the verified session when the model and directory match the active revision. Management updates and rollbacks prepare one revision at a time on a blocking worker. Inference accepts one input of up to 32 KiB of serialized JSON and 2,048 tokens including special tokens. If either limit is exceeded, evaluation fails. Wanaku permits up to two concurrent Patronus evaluations per process and one per loaded session. The inference deadline is two seconds. A timed-out operation holds its slot until the operation returns.
+Wanaku checks the file sizes and SHA-256 digests of new model and tokenizer files before it loads them. A mismatch or load error rejects the configuration. Use a separate directory for each model. Activation reuses the verified session when the model and canonical directory match the active revision. Management updates and rollbacks prepare one revision at a time on a blocking worker. Inference accepts one input of up to 32 KiB of serialized JSON and 2,048 tokens including special tokens. If either limit is exceeded, evaluation fails. Wanaku permits up to two concurrent Patronus evaluations per process and one per loaded session. The inference deadline is two seconds. A timed-out operation holds its slot until the operation returns.
 
 Over-limit input, overload, timeouts, and invalid inference output produce `evaluator_patronus_inference_failed`. Wanaku skips the processor and applies the namespace's `on_failure` policy. In enforcement mode the default is `deny`. Basic audit can run this local engine. Offline policy simulation reports `evaluator_local_engine_skipped`.
 

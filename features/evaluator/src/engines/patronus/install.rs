@@ -1,0 +1,213 @@
+use std::fs::{self, File};
+use std::io::{self, Read};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use http::{Response, StatusCode};
+use reqwest::blocking::Client;
+use sha2::{Digest, Sha256};
+use tokio::sync::Semaphore;
+use wanaku_types::http_response::{json_err, json_ok};
+
+use super::{Artifact, ModelSpec, PatronusModel, TOKENIZER};
+use crate::api::PatronusInstallResponse;
+
+static INSTALL_SLOT: Semaphore = Semaphore::const_new(1);
+
+pub(crate) async fn handle(model: PatronusModel) -> Response<Vec<u8>> {
+    let Ok(permit) = INSTALL_SLOT.try_acquire() else {
+        return json_err(
+            StatusCode::CONFLICT,
+            "a Patronus installation is already running",
+        );
+    };
+    match tokio::task::spawn_blocking(move || {
+        // An HTTP disconnect must not admit a second worker.
+        let _permit = permit;
+        install(model)
+    })
+    .await
+    {
+        Ok(Ok(model_dir)) => json_ok(&serde_json::json!(PatronusInstallResponse { model_dir })),
+        Ok(Err(error)) => {
+            tracing::warn!(?model, %error, "Patronus installation failed");
+            json_err(
+                StatusCode::BAD_GATEWAY,
+                "Patronus installation failed. Check the router logs.",
+            )
+        }
+        Err(error) => {
+            tracing::error!(%error, "Patronus installation worker failed");
+            json_err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Patronus installation worker failed",
+            )
+        }
+    }
+}
+
+fn install(model: PatronusModel) -> Result<String, String> {
+    let root = std::env::var_os("WANAKU_PATRONUS_MODEL_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            wanaku_types::config::ENV
+                .persist
+                .as_ref()
+                .map(|p| p.dir.join("patronus"))
+        })
+        .ok_or("set WANAKU_PATRONUS_MODEL_DIR when persistence is disabled")?;
+    let spec = model.spec();
+    let client = Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(600))
+        .build()
+        .map_err(|error| error.to_string())?;
+    let path = install_pair(
+        &root,
+        &spec,
+        [&spec.graph, &TOKENIZER],
+        |artifact, destination| download(&client, &spec, artifact, destination),
+    )?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|_| "Patronus model directory must be UTF-8".into())
+}
+
+fn install_pair(
+    root: &Path,
+    spec: &ModelSpec,
+    artifacts: [&Artifact; 2],
+    mut fetch: impl FnMut(&Artifact, &Path) -> Result<(), String>,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(root).map_err(|error| error.to_string())?;
+    let root = root.canonicalize().map_err(|error| error.to_string())?;
+    let destination = root.join(format!("{}-{}", spec.name, spec.revision));
+    if destination
+        .try_exists()
+        .map_err(|error| error.to_string())?
+    {
+        for artifact in artifacts {
+            verify(&destination, artifact)?;
+        }
+        return Ok(destination);
+    }
+
+    let staging = tempfile::Builder::new()
+        .prefix(".patronus-")
+        .tempdir_in(&root)
+        .map_err(|error| error.to_string())?;
+    for artifact in artifacts {
+        fetch(artifact, staging.path())?;
+        verify(staging.path(), artifact)?;
+    }
+    fs::rename(staging.path(), &destination).map_err(|error| error.to_string())?;
+    Ok(destination)
+}
+
+fn download(
+    client: &Client,
+    spec: &ModelSpec,
+    artifact: &Artifact,
+    directory: &Path,
+) -> Result<(), String> {
+    let url = format!(
+        "https://huggingface.co/patronus-studio/{}/resolve/{}/{}",
+        spec.repository, spec.revision, artifact.remote_path
+    );
+    let response = client
+        .get(url)
+        .send()
+        .and_then(reqwest::blocking::Response::error_for_status)
+        .map_err(|error| format!("download {}: {}", artifact.name, error.without_url()))?;
+    let mut file = File::create(directory.join(artifact.name)).map_err(|e| e.to_string())?;
+    io::copy(&mut response.take(artifact.size as u64 + 1), &mut file)
+        .map_err(|error| error.to_string())?;
+    file.sync_all().map_err(|error| error.to_string())
+}
+
+fn verify(directory: &Path, artifact: &Artifact) -> Result<(), String> {
+    let path = directory.join(artifact.name);
+    let metadata = fs::metadata(&path).map_err(|error| error.to_string())?;
+    let mismatch = || format!("Patronus artifact identity mismatch: {}", artifact.name);
+    let size = artifact.size as u64;
+    if !metadata.is_file() || metadata.len() != size {
+        return Err(mismatch());
+    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let copied =
+        io::copy(&mut file.take(size + 1), &mut digest).map_err(|error| error.to_string())?;
+    if copied != size || format!("{:x}", digest.finalize()) != artifact.digest {
+        return Err(mismatch());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRAPH: Artifact = Artifact {
+        name: "model.onnx",
+        remote_path: "unused",
+        size: 3,
+        digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    };
+    const TEST_TOKENIZER: Artifact = Artifact {
+        name: "tokenizer.json",
+        ..GRAPH
+    };
+
+    #[test]
+    fn publishes_both_verified_files_and_reuses_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = PatronusModel::WolfDefender.spec();
+        let pair = [&GRAPH, &TEST_TOKENIZER];
+        let destination = install_pair(root.path(), &spec, pair, |artifact, directory| {
+            fs::write(directory.join(artifact.name), b"abc").map_err(|error| error.to_string())
+        })
+        .unwrap();
+        assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        let reused = install_pair(root.path(), &spec, pair, |_, _| {
+            Err("unexpected download".into())
+        });
+        assert_eq!(reused, Ok(destination.clone()));
+        fs::write(destination.join(TEST_TOKENIZER.name), b"abd").unwrap();
+        assert!(
+            install_pair(root.path(), &spec, pair, |_, _| Err(
+                "unexpected download".into()
+            ))
+            .unwrap_err()
+            .contains("artifact identity mismatch")
+        );
+        assert_eq!(
+            fs::read(destination.join(TEST_TOKENIZER.name)).unwrap(),
+            b"abd"
+        );
+    }
+
+    #[test]
+    fn failed_second_artifact_leaves_no_installation() {
+        let root = tempfile::tempdir().unwrap();
+        let spec = PatronusModel::WolfDefender.spec();
+        let error = install_pair(
+            root.path(),
+            &spec,
+            [&GRAPH, &TEST_TOKENIZER],
+            |artifact, directory| {
+                let bytes = if artifact.name == GRAPH.name {
+                    b"abc"
+                } else {
+                    b"abd"
+                };
+                fs::write(directory.join(artifact.name), bytes).map_err(|error| error.to_string())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("artifact identity mismatch"));
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}

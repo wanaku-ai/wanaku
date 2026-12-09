@@ -20,7 +20,7 @@ use wanaku_feature_action_policy::{
 };
 use wanaku_feature_evaluator::api::{
     ActivateRevisionRequest as ActivateEvaluatorRevisionRequest, EvaluatorReadiness,
-    EvaluatorRevisionResponse, EvaluatorStatus, UpdateEvaluatorsRequest,
+    EvaluatorRevisionResponse, EvaluatorStatus, PatronusInstallResponse, UpdateEvaluatorsRequest,
 };
 use wanaku_feature_evaluator::config::{
     EvaluatorDef, LlmDef, LlmOperation, NoulCriteria, NoulDef, OpaDef, PatronusDef, PatronusModel,
@@ -599,6 +599,18 @@ const fn get_evaluator_status() {}
 )]
 const fn update_evaluators() {}
 
+#[utoipa::path(post, path = "/api/v1/evaluators/patronus/models/{model}/install", tag = "Evaluators",
+    params(("model" = PatronusModel, Path, description = "Pinned Patronus model to install")),
+    responses(
+        (status = 200, description = "Verified model directory on the router", body = WanakuResponse<PatronusInstallResponse>),
+        (status = 404, description = "Unknown model", body = ManagementErrorResponse),
+        (status = 409, description = "Installation in progress", body = ManagementErrorResponse),
+        (status = 502, description = "Model installation failed", body = ManagementErrorResponse),
+        (status = 500, description = "Installation worker failed", body = ManagementErrorResponse),
+    )
+)]
+const fn install_patronus_model() {}
+
 #[utoipa::path(get, path = "/api/v1/evaluators/llm-connections", tag = "Evaluators",
     responses((status = 200, description = "Evaluator LLM connection names", body = WanakuResponse<Vec<String>>))
 )]
@@ -854,6 +866,7 @@ const fn delete_policy_replay() {}
         list_evaluators,
         get_evaluator_status,
         update_evaluators,
+        install_patronus_model,
         list_evaluator_llm_connections,
         list_evaluator_revisions,
         get_active_evaluator_revision,
@@ -932,6 +945,7 @@ const fn delete_policy_replay() {}
         NoulCriteria,
         OpaDef,
         PatronusDef,
+        PatronusInstallResponse,
         PatronusModel,
         ProcessorRef,
         UpdateEvaluatorsRequest,
@@ -1456,10 +1470,11 @@ mod tests {
     }
 
     /// Evaluator, action-policy, and plugin routes.
-    const GOVERNANCE_PATHS: [&str; 16] = [
+    const GOVERNANCE_PATHS: [&str; 17] = [
         "/api/v1/evaluators",
         "/api/v1/evaluators/status",
         "/api/v1/evaluators/llm-connections",
+        "/api/v1/evaluators/patronus/models/{model}/install",
         "/api/v1/evaluators/revisions",
         "/api/v1/evaluators/revisions/active",
         "/api/v1/evaluators/revisions/{id}",
@@ -1476,7 +1491,7 @@ mod tests {
     ];
 
     /// Plugin, evaluator, action-policy, error, and audit schemas.
-    const GOVERNANCE_SCHEMAS: [&str; 22] = [
+    const GOVERNANCE_SCHEMAS: [&str; 23] = [
         "PluginManifest",
         "PluginCatalogEntry",
         "InstallPluginRequest",
@@ -1484,6 +1499,7 @@ mod tests {
         "EvaluatorDef",
         "OpaDef",
         "PatronusDef",
+        "PatronusInstallResponse",
         "PatronusModel",
         "EvaluatorStatus",
         "EvaluatorReadiness",

@@ -41,6 +41,7 @@ import type {
   GetToolParams,
   GetTraceTimelineParams,
   HandlerDefinition,
+  InstallPatronusModel200,
   InstallPlugin200,
   InstallPluginRequest,
   ListActionPolicyRevisions200Item,
@@ -55,6 +56,7 @@ import type {
   ManagementErrorResponse,
   MetricsSnapshot,
   NamespaceEntry,
+  PatronusModel,
   PromptEntry,
   ReplayRequest,
   ResourceEntry,
@@ -1472,6 +1474,65 @@ export const listEvaluatorLlmConnections = async (
     {
       ...options,
       method: "GET",
+    },
+  );
+};
+
+export type installPatronusModelResponse200 = {
+  data: InstallPatronusModel200;
+  status: 200;
+};
+
+export type installPatronusModelResponse404 = {
+  data: ManagementErrorResponse;
+  status: 404;
+};
+
+export type installPatronusModelResponse409 = {
+  data: ManagementErrorResponse;
+  status: 409;
+};
+
+export type installPatronusModelResponse500 = {
+  data: ManagementErrorResponse;
+  status: 500;
+};
+
+export type installPatronusModelResponse502 = {
+  data: ManagementErrorResponse;
+  status: 502;
+};
+
+export type installPatronusModelResponseSuccess =
+  installPatronusModelResponse200 & {
+    headers: Headers;
+  };
+export type installPatronusModelResponseError = (
+  | installPatronusModelResponse404
+  | installPatronusModelResponse409
+  | installPatronusModelResponse500
+  | installPatronusModelResponse502
+) & {
+  headers: Headers;
+};
+
+export type installPatronusModelResponse =
+  | installPatronusModelResponseSuccess
+  | installPatronusModelResponseError;
+
+export const getInstallPatronusModelUrl = (model: PatronusModel) => {
+  return `/api/v1/evaluators/patronus/models/${model}/install`;
+};
+
+export const installPatronusModel = async (
+  model: PatronusModel,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<installPatronusModelResponse> => {
+  return customFetch<installPatronusModelResponse>(
+    getInstallPatronusModelUrl(model),
+    {
+      ...options,
+      method: "POST",
     },
   );
 };

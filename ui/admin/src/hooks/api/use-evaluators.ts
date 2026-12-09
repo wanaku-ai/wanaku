@@ -2,12 +2,13 @@ import {
   activateEvaluatorRevision,
   getActiveEvaluatorRevision,
   getEvaluatorRevision,
+  installPatronusModel,
   listEvaluatorLlmConnections,
   listEvaluatorRevisions,
   updateEvaluators,
 } from '../../api/wanaku-router-api';
 import { ApiError } from '../../custom-fetch';
-import type { EvaluatorRevisionResponse, RevisionMetadata } from '../../models';
+import type { EvaluatorRevisionResponse, PatronusModel, RevisionMetadata } from '../../models';
 import { revisionErrorKind, type RevisionErrorKind } from '../../utils/revision-error';
 
 export type {
@@ -86,6 +87,12 @@ export const activateRevision = async (
 };
 
 export const listLlmConnections = () => listEvaluatorLlmConnections();
+
+export const installModel = async (model: PatronusModel): Promise<string> => {
+  const response = await installPatronusModel(model);
+  if (response.status !== 200) throw new Error('Model installation failed');
+  return response.data.model_dir;
+};
 
 export const useEvaluators = () => ({
   listLlmConnections,

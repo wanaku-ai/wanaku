@@ -259,8 +259,9 @@ async fn run_engine(
     let mcp = request.mcp_context(audit.method);
     Span::instrument(
         trace,
-        crate::evaluation::execute(
+        crate::evaluation::execute_with_snapshot(
             &selected.evaluator,
+            &selected.evaluator.engine,
             &selected.config,
             &crate::evaluation::EvaluationContext {
                 state: &selected.state,

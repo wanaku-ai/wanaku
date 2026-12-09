@@ -193,6 +193,9 @@ impl Feature for EvaluatorFeature {
         let route = resolve_evaluator_route(ctx.method, ctx.path);
         let administrative_operation = administrative_operation(&route);
         let response = match route {
+            EvaluatorRoute::InstallPatronusModel(model) => {
+                crate::engines::patronus::install::handle(model).await
+            }
             EvaluatorRoute::Status => {
                 crate::routes::handle_status(&self.state, &self.governance, ctx.query)
             }
@@ -264,6 +267,7 @@ impl Feature for EvaluatorFeature {
 
 const fn administrative_operation(route: &EvaluatorRoute) -> Option<&'static str> {
     match route {
+        EvaluatorRoute::InstallPatronusModel(_) => Some("evaluator.patronus.install"),
         EvaluatorRoute::UpdateEvaluators => Some("evaluator.update"),
         EvaluatorRoute::ActivateRevision(_) => Some("evaluator.revision.activate"),
         _ => None,

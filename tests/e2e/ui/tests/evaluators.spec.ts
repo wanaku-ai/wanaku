@@ -145,35 +145,38 @@ test.describe('Evaluators', () => {
         },
       })),
     });
+    let installAttempts = 0;
+    await page.route('**/api/v1/evaluators/patronus/models/tiger-guard/install', (route) => {
+      expect(route.request().method()).toBe('POST');
+      installAttempts += 1;
+      return installAttempts === 1
+        ? route.fulfill({ status: 502, json: { error: 'Model download failed' } })
+        : route.fulfill({ json: { data: { model_dir: evaluator.engine.model_dir } } });
+    });
 
     await evaluators.goto();
     await evaluators.clickAddEvaluator();
     await evaluators.selectEngine('patronus');
     const modal = evaluators.modal();
     const model = modal.getByLabel('Model', { exact: true });
-    const modelDownload = modal.getByRole('link', { name: 'Download ONNX model' });
-    const tokenizerDownload = modal.getByRole('link', { name: 'Download tokenizer' });
     await expect(model).toHaveValue('wolf-defender');
-    await expect(modelDownload).toHaveAttribute(
-      'href',
-      /wolf-defender-prompt-injection-small\/resolve\/[a-f0-9]{40}\/onnx\/onnx_fp32\/model\.onnx\?download=true$/,
-    );
     await model.selectOption('tiger-guard');
-    await expect(modelDownload).toHaveAttribute(
-      'href',
-      /tiger-guard-content-moderation-small\/resolve\/[a-f0-9]{40}\/onnx\/onnx_fp32\/model\.onnx\?download=true$/,
-    );
-    await expect(tokenizerDownload).toHaveAttribute(
-      'href',
-      /tiger-guard-content-moderation-small\/resolve\/[a-f0-9]{40}\/tokenizer\.json\?download=true$/,
-    );
 
     await modal.getByLabel('Name', { exact: true }).fill(evaluator.name);
     await modal.getByLabel('Trigger Namespace (optional)').fill('support');
     await modal.getByLabel('Processor Path').fill(evaluator.processor.path);
     const submit = modal.getByRole('button', { name: 'Add', exact: true });
     await expect(submit).toBeDisabled();
-    await modal.getByLabel('Model Directory').fill(evaluator.engine.model_dir);
+    const install = modal.getByRole('button', { name: 'Install model on router' });
+    const modelDir = modal.getByLabel('Model Directory');
+    await install.click();
+    await expect(modal.getByText('Model download failed')).toBeVisible();
+    await expect(modelDir).toHaveValue('');
+    await expect(submit).toBeDisabled();
+    await install.click();
+    await expect(modal.getByText('Model installed')).toBeVisible();
+    await expect(modelDir).toHaveValue(evaluator.engine.model_dir);
+    expect(updateRequests).toHaveLength(0);
     const threshold = modal.getByLabel('Threshold (optional)');
     await threshold.fill('1.1');
     await expect(submit).toBeDisabled();

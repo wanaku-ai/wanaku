@@ -71,11 +71,19 @@ pub struct EvaluationContext<'a, 'm> {
 /// Execute the selected engine and return the normalized processor input.
 pub async fn execute(
     evaluator: &EvaluatorDef,
+    engine: &EvaluationEngine,
+    context: &EvaluationContext<'_, '_>,
+) -> Result<String, EvaluationError> {
+    execute_with_snapshot(evaluator, engine, &context.state.active_config(), context).await
+}
+
+pub(crate) async fn execute_with_snapshot(
+    evaluator: &EvaluatorDef,
+    engine: &EvaluationEngine,
     snapshot: &ActiveSnapshot,
     context: &EvaluationContext<'_, '_>,
 ) -> Result<String, EvaluationError> {
     let start = std::time::Instant::now();
-    let engine = &evaluator.engine;
     let result = match engine {
         EvaluationEngine::Llm(def) => execute_llm(&evaluator.name, def, context).await,
         EvaluationEngine::TypesafeSystemOne(def) => execute_system_one(def, context).await,
@@ -282,7 +290,7 @@ mod tests {
         let state = EvaluatorState::new();
         let result = execute(
             &passthrough_evaluator(),
-            &state.active_config(),
+            &EvaluationEngine::Passthrough,
             &EvaluationContext {
                 state: &state,
                 mcp: &context,

@@ -1418,6 +1418,77 @@
         }
       }
     },
+    "/api/v1/evaluators/patronus/models/{model}/install": {
+      "post": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "install_patronus_model",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "path",
+            "description": "Pinned Patronus model to install",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PatronusModel"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified model directory on the router",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusInstallResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Installation in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Installation worker failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Model installation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/evaluators/revisions": {
       "get": {
         "tags": [
@@ -5311,6 +5382,18 @@
         },
         "additionalProperties": false
       },
+      "PatronusInstallResponse": {
+        "type": "object",
+        "description": "Router directory containing the verified Patronus artifact pair.",
+        "required": [
+          "model_dir"
+        ],
+        "properties": {
+          "model_dir": {
+            "type": "string"
+          }
+        }
+      },
       "PatronusModel": {
         "type": "string",
         "enum": [
@@ -7760,6 +7843,29 @@
                 "description": "Concrete namespaces exposed by this virtual namespace.\nA present, empty list defines an empty virtual namespace."
               },
               "name": {
+                "type": "string"
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PatronusInstallResponse": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Router directory containing the verified Patronus artifact pair.",
+            "required": [
+              "model_dir"
+            ],
+            "properties": {
+              "model_dir": {
                 "type": "string"
               }
             }

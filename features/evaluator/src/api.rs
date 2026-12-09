@@ -39,6 +39,13 @@ pub struct EvaluatorRevisionResponse {
     pub evaluators: Vec<EvaluatorDef>,
 }
 
+/// Router directory containing the verified Patronus artifact pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PatronusInstallResponse {
+    pub model_dir: String,
+}
+
 pub type NamespaceBindings = HashMap<String, String>;
 
 /// Runtime readiness of the active evaluator configuration.

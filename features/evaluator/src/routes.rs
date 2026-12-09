@@ -2,7 +2,7 @@ use http::{Response, StatusCode};
 use tracing::info;
 use wanaku_types::http_response::{json_err, json_ok};
 
-use crate::config::EvaluatorsConfig;
+use crate::config::{EvaluatorsConfig, PatronusModel};
 use crate::revision::{RevisionError, RevisionOrigin};
 use crate::state::EvaluatorState;
 
@@ -12,6 +12,7 @@ type ParseResult<T> = Result<T, Box<Response<Vec<u8>>>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EvaluatorRoute {
+    InstallPatronusModel(PatronusModel),
     ListEvaluators,
     Status,
     UpdateEvaluators,
@@ -44,6 +45,12 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         };
     }
 
+    if method == "POST"
+        && let Some(route) = resolve_patronus_install(suffix)
+    {
+        return route;
+    }
+
     if let Some(rev_suffix) = suffix.strip_prefix("/revisions") {
         return resolve_revision_route(method, rev_suffix);
     }
@@ -52,6 +59,18 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         Some(conn_suffix) => resolve_llm_connections_route(method, conn_suffix),
         None => EvaluatorRoute::NotFound,
     }
+}
+
+fn resolve_patronus_install(suffix: &str) -> Option<EvaluatorRoute> {
+    let model = match suffix
+        .strip_prefix("/patronus/models/")?
+        .strip_suffix("/install")?
+    {
+        "wolf-defender" => PatronusModel::WolfDefender,
+        "tiger-guard" => PatronusModel::TigerGuard,
+        _ => return None,
+    };
+    Some(EvaluatorRoute::InstallPatronusModel(model))
 }
 
 fn resolve_llm_connections_route(method: &str, suffix: &str) -> EvaluatorRoute {
@@ -308,6 +327,26 @@ mod tests {
 
         let response = run_activation(|| Err(RevisionError::NotFound(123))).await;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn patronus_install_route_accepts_only_supported_models_and_post() {
+        let prefix = "/api/v1/evaluators/patronus/models";
+        for (name, model) in [
+            ("wolf-defender", PatronusModel::WolfDefender),
+            ("tiger-guard", PatronusModel::TigerGuard),
+        ] {
+            let path = format!("{prefix}/{name}/install");
+            assert_eq!(
+                resolve("POST", &path),
+                EvaluatorRoute::InstallPatronusModel(model)
+            );
+            assert_eq!(resolve("GET", &path), EvaluatorRoute::NotFound);
+        }
+        assert_eq!(
+            resolve("POST", &format!("{prefix}/unknown/install")),
+            EvaluatorRoute::NotFound
+        );
     }
 
     fn resolve(method: &str, path: &str) -> EvaluatorRoute {
