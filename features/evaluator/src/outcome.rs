@@ -225,6 +225,8 @@ pub(crate) mod fixtures {
         postures
     }
 
+    type Proposed = fn(&GovernancePosture) -> Allowance;
+
     /// Expected allowance when the posture enforces the outcome.
     pub(crate) struct Case {
         pub name: &'static str,
@@ -255,53 +257,55 @@ pub(crate) mod fixtures {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one shared table lists every outcome case"
-    )]
-    pub(crate) fn cases() -> Vec<Case> {
-        let case = |name, outcome, proposed| Case {
+    const fn case(name: &'static str, outcome: Outcome, proposed: Proposed) -> Case {
+        Case {
             name,
             outcome,
             proposed,
-        };
-        vec![
-            case("pass", evaluated(ActionResult::Pass, false), allow),
-            case(
-                "block",
-                evaluated(ActionResult::Block("x".into()), false),
-                deny,
-            ),
-            case(
-                "warn",
-                evaluated(ActionResult::Warn("x".into()), false),
-                allow,
-            ),
-            case(
-                "malformed",
-                evaluated(ActionResult::RejectMalformed("x".into()), false),
-                deny,
-            ),
-            case(
-                "filter_tools",
-                evaluated(ActionResult::FilterTools(vec![]), false),
-                allow,
-            ),
-            case(
+        }
+    }
+
+    /// Every outcome case: evaluated actions, fallbacks, then skips.
+    pub(crate) fn cases() -> Vec<Case> {
+        let mut all = evaluated_cases();
+        all.extend(fallback_cases());
+        all.extend(skipped_cases());
+        all
+    }
+
+    fn evaluated_cases() -> Vec<Case> {
+        let actions = [
+            ("pass", ActionResult::Pass, allow as Proposed),
+            ("block", ActionResult::Block("x".into()), deny),
+            ("warn", ActionResult::Warn("x".into()), allow),
+            ("malformed", ActionResult::RejectMalformed("x".into()), deny),
+            ("filter_tools", ActionResult::FilterTools(vec![]), allow),
+            (
                 "set_metadata",
-                evaluated(ActionResult::SetMetadata("k".into(), "v".into()), false),
+                ActionResult::SetMetadata("k".into(), "v".into()),
                 allow,
             ),
-            case(
-                "suppressed_pass",
-                evaluated(ActionResult::Pass, true),
-                allow,
-            ),
-            case(
-                "suppressed_block",
-                evaluated(ActionResult::Block("x".into()), true),
-                deny,
-            ),
+        ];
+        let mut cases: Vec<Case> = actions
+            .into_iter()
+            .map(|(name, action, proposed)| case(name, evaluated(action, false), proposed))
+            .collect();
+        cases.push(case(
+            "suppressed_pass",
+            evaluated(ActionResult::Pass, true),
+            allow,
+        ));
+        cases.push(case(
+            "suppressed_block",
+            evaluated(ActionResult::Block("x".into()), true),
+            deny,
+        ));
+        cases
+    }
+
+    /// Outcomes without an evaluated action: no match and failures.
+    fn fallback_cases() -> Vec<Case> {
+        vec![
             case("no_match", Outcome::NoMatch, baseline),
             case(
                 "state_unavailable",
@@ -325,6 +329,11 @@ pub(crate) mod fixtures {
                 Outcome::Unavailable("configuration_invalid"),
                 deny,
             ),
+        ]
+    }
+
+    fn skipped_cases() -> Vec<Case> {
+        vec![
             case(
                 "external_evaluation_disabled",
                 Outcome::Skipped(Skip::ExternalEvaluationDisabled),
@@ -409,71 +418,69 @@ mod tests {
         assert!(unavailable.failure_used() && failure.failure_used());
     }
 
+    fn assert_failure_reasons() {
+        let failures = [
+            EvaluatorFailure::StateUnavailable,
+            EvaluatorFailure::RegistryUnavailable,
+            EvaluatorFailure::InteractionsUnavailable,
+            EvaluatorFailure::ProcessorUnavailable,
+            EvaluatorFailure::ProcessorOverloaded,
+            EvaluatorFailure::Engine(EvaluationError::MissingConnection),
+            EvaluatorFailure::Processor(EvaluatorExecutionError::Instantiation),
+            EvaluatorFailure::Processor(EvaluatorExecutionError::Execution),
+        ];
+        let reasons: Vec<&str> = failures
+            .into_iter()
+            .map(|failure| Outcome::Failure(failure).reason())
+            .collect();
+        assert_eq!(
+            reasons,
+            [
+                "state_unavailable",
+                "registry_unavailable",
+                "interactions_unavailable",
+                "processor_unavailable",
+                "processor_overloaded",
+                "connection_unavailable",
+                "processor_instantiation_failed",
+                "processor_execution_failed",
+            ]
+        );
+    }
+
+    fn assert_case_facts(case: &fixtures::Case) {
+        assert_eq!(
+            case.outcome.baseline_used(),
+            case.name == "no_match",
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            case.outcome.failure_used(),
+            matches!(
+                case.name,
+                "state_unavailable"
+                    | "engine_failure"
+                    | "processor_failure"
+                    | "invalid_configuration"
+            ),
+            "{}",
+            case.name
+        );
+        assert_eq!(
+            case.outcome.side_effects_suppressed(),
+            case.name.starts_with("suppressed_"),
+            "{}",
+            case.name
+        );
+    }
+
     #[test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "fact and reason tables stay together"
-    )]
     fn typed_facts_and_reasons_are_stable() {
         for case in cases() {
-            assert_eq!(
-                case.outcome.baseline_used(),
-                case.name == "no_match",
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                case.outcome.failure_used(),
-                matches!(
-                    case.name,
-                    "state_unavailable"
-                        | "engine_failure"
-                        | "processor_failure"
-                        | "invalid_configuration"
-                ),
-                "{}",
-                case.name
-            );
-            assert_eq!(
-                case.outcome.side_effects_suppressed(),
-                case.name.starts_with("suppressed_"),
-                "{}",
-                case.name
-            );
+            assert_case_facts(&case);
         }
-        for (failure, reason) in [
-            (EvaluatorFailure::StateUnavailable, "state_unavailable"),
-            (
-                EvaluatorFailure::RegistryUnavailable,
-                "registry_unavailable",
-            ),
-            (
-                EvaluatorFailure::InteractionsUnavailable,
-                "interactions_unavailable",
-            ),
-            (
-                EvaluatorFailure::ProcessorUnavailable,
-                "processor_unavailable",
-            ),
-            (
-                EvaluatorFailure::ProcessorOverloaded,
-                "processor_overloaded",
-            ),
-            (
-                EvaluatorFailure::Engine(EvaluationError::MissingConnection),
-                "connection_unavailable",
-            ),
-            (
-                EvaluatorFailure::Processor(EvaluatorExecutionError::Instantiation),
-                "processor_instantiation_failed",
-            ),
-            (
-                EvaluatorFailure::Processor(EvaluatorExecutionError::Execution),
-                "processor_execution_failed",
-            ),
-        ] {
-            assert_eq!(Outcome::Failure(failure).reason(), reason);
-        }
+        assert_failure_reasons();
         assert_eq!(Outcome::Skipped(Skip::Disabled).reason(), "disabled");
         assert_eq!(
             Outcome::Skipped(Skip::ExternalEvaluationDisabled).reason(),

@@ -219,13 +219,39 @@ fn build_native_image(tool: &str, variant: &Variant, arch_tag: &str) -> anyhow::
 // Loads the image directly into Minikube's cluster daemon with the plain tag.
 // No arch suffix is applied; no push occurs.
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential cluster checks are inherently linear"
-)]
 fn build_minikube(variant: &Variant, tag: &str) -> anyhow::Result<()> {
     require_tool("minikube", "https://minikube.sigs.k8s.io/docs/start/")?;
+    let docker_env = minikube_docker_env()?;
+    println!(
+        "Building image inside Minikube daemon (variant={}, tag={tag})",
+        variant.as_str()
+    );
 
+    // Minikube uses a Docker-protocol daemon; podman is not a valid fallback here.
+    let tool = which("docker").ok_or_else(|| {
+        anyhow!("docker not found on PATH — required to target Minikube. Install docker CLI.")
+    })?;
+
+    run_checked(
+        Command::new(&tool)
+            .args([
+                "build",
+                "-f",
+                "Containerfile",
+                "--build-arg",
+                &format!("VARIANT={}", variant.as_str()),
+                "-t",
+                tag,
+                ".",
+            ])
+            .envs(&docker_env),
+        &tool,
+        &format!("{tool} build (minikube)"),
+    )
+}
+
+/// Check that the Minikube cluster runs and return its docker-env variables.
+fn minikube_docker_env() -> anyhow::Result<HashMap<String, String>> {
     // Verify the cluster is running.
     let status = Command::new("minikube")
         .arg("status")
@@ -248,40 +274,7 @@ fn build_minikube(variant: &Variant, tag: &str) -> anyhow::Result<()> {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-
-    let docker_env = parse_env_lines(&String::from_utf8_lossy(&output.stdout));
-    println!(
-        "Building image inside Minikube daemon (variant={}, tag={tag})",
-        variant.as_str()
-    );
-
-    // Minikube uses a Docker-protocol daemon; podman is not a valid fallback here.
-    let tool = which("docker").ok_or_else(|| {
-        anyhow!("docker not found on PATH — required to target Minikube. Install docker CLI.")
-    })?;
-
-    let status = Command::new(&tool)
-        .args([
-            "build",
-            "-f",
-            "Containerfile",
-            "--build-arg",
-            &format!("VARIANT={}", variant.as_str()),
-            "-t",
-            tag,
-            ".",
-        ])
-        .envs(&docker_env)
-        .status()
-        .with_context(|| format!("failed to spawn {tool}"))?;
-
-    if !status.success() {
-        bail!(
-            "{tool} build (minikube) failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
-    Ok(())
+    Ok(parse_env_lines(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Parse `KEY=VALUE` lines (output of `minikube docker-env --shell none`).
@@ -323,10 +316,6 @@ fn parse_env_lines(output: &str) -> HashMap<String, String> {
 // happens on the developer machine where cargo caches already exist), then push
 // only the final ~100 MB runtime image to the OpenShift internal registry.
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential cluster setup steps are inherently linear"
-)]
 fn build_openshift(variant: &Variant, tag: &str, push: bool) -> anyhow::Result<()> {
     require_tool(
         "oc",
@@ -336,89 +325,114 @@ fn build_openshift(variant: &Variant, tag: &str, push: bool) -> anyhow::Result<(
     // OpenShift target always uses podman.
     let tool = require_podman()?;
 
-    let (oc_user, registry_host, namespace, token) = oc_login_info()?;
+    let login = oc_login_info()?;
 
     let tag_suffix = tag.rsplit_once(':').map_or("latest", |(_, t)| t);
-    let image_ref = format!("{registry_host}/{namespace}/wanaku-server:{tag_suffix}");
+    let image_ref = format!(
+        "{}/{}/wanaku-server:{tag_suffix}",
+        login.registry_host, login.namespace
+    );
 
     let arch = native_arch()?;
     let arch_image_ref = format!("{image_ref}-{arch}");
     let arch_tag = format!("{tag}-{arch}");
 
-    println!("OpenShift registry : {registry_host}");
-    println!("Namespace          : {namespace}");
+    println!("OpenShift registry : {}", login.registry_host);
+    println!("Namespace          : {}", login.namespace);
     println!("Registry image ref : {arch_image_ref}");
     println!("Local tag          : {arch_tag}");
 
     // Log in to the OpenShift internal registry (only needed when pushing).
     if push {
-        println!("\nLogging {tool} into {registry_host} as {oc_user}...");
-        let status = Command::new(&tool)
-            .args([
-                "login",
-                "--tls-verify=false",
-                "-u",
-                &oc_user,
-                "-p",
-                &token,
-                &registry_host,
-            ])
-            .status()
-            .with_context(|| format!("failed to spawn `{tool} login`"))?;
-        if !status.success() {
-            bail!(
-                "`{tool} login` to {registry_host} failed with exit code {}",
-                status.code().unwrap_or(-1)
-            );
-        }
+        registry_login(&tool, &login)?;
     }
 
-    println!(
-        "\nBuilding image locally with {tool} (variant={}, arch={arch})...",
-        variant.as_str()
-    );
-    let status = Command::new(&tool)
-        .args([
-            "build",
-            "-f",
-            "Containerfile",
-            "--build-arg",
-            &format!("VARIANT={}", variant.as_str()),
-            "-t",
-            &arch_image_ref,
-            "-t",
-            &arch_tag,
-            ".",
-        ])
-        .status()
-        .with_context(|| format!("failed to spawn `{tool} build`"))?;
-    if !status.success() {
-        bail!(
-            "{tool} build failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
+    build_openshift_image(&tool, variant, &arch, &arch_image_ref, &arch_tag)?;
 
     if push {
-        println!("\nPushing {arch_image_ref}...");
-        let status = Command::new(&tool)
-            .args(["push", "--tls-verify=false", &arch_image_ref])
-            .status()
-            .with_context(|| format!("failed to spawn `{tool} push`"))?;
-        if !status.success() {
-            bail!(
-                "{tool} push failed with exit code {}",
-                status.code().unwrap_or(-1)
-            );
-        }
-        println!("\nImage pushed successfully.");
-        println!("  Registry reference : {arch_image_ref}");
+        push_openshift_image(&tool, &arch_image_ref)?;
         print_manifest_next_steps(&image_ref, &arch);
     } else {
         println!("\nImage built: {arch_image_ref}");
         println!("Run with --push to push to the registry.");
     }
 
+    Ok(())
+}
+
+/// Build the image locally, tagged with the registry reference and the local tag.
+fn build_openshift_image(
+    tool: &str,
+    variant: &Variant,
+    arch: &str,
+    image_ref: &str,
+    tag: &str,
+) -> anyhow::Result<()> {
+    println!(
+        "\nBuilding image locally with {tool} (variant={}, arch={arch})...",
+        variant.as_str()
+    );
+    run_checked(
+        Command::new(tool).args([
+            "build",
+            "-f",
+            "Containerfile",
+            "--build-arg",
+            &format!("VARIANT={}", variant.as_str()),
+            "-t",
+            image_ref,
+            "-t",
+            tag,
+            ".",
+        ]),
+        &format!("`{tool} build`"),
+        &format!("{tool} build"),
+    )
+}
+
+fn push_openshift_image(tool: &str, arch_image_ref: &str) -> anyhow::Result<()> {
+    println!("\nPushing {arch_image_ref}...");
+    run_checked(
+        Command::new(tool).args(["push", "--tls-verify=false", arch_image_ref]),
+        &format!("`{tool} push`"),
+        &format!("{tool} push"),
+    )?;
+    println!("\nImage pushed successfully.");
+    println!("  Registry reference : {arch_image_ref}");
+    Ok(())
+}
+
+/// Log `tool` in to the OpenShift internal registry with the `oc` token.
+fn registry_login(tool: &str, login: &OcLogin) -> anyhow::Result<()> {
+    let registry_host = &login.registry_host;
+    println!("\nLogging {tool} into {registry_host} as {}...", login.user);
+    run_checked(
+        Command::new(tool).args([
+            "login",
+            "--tls-verify=false",
+            "-u",
+            &login.user,
+            "-p",
+            &login.token,
+            registry_host,
+        ]),
+        &format!("`{tool} login`"),
+        &format!("`{tool} login` to {registry_host}"),
+    )
+}
+
+/// Run `command` and fail when it cannot start or exits with an error.
+/// `spawn` names the command in the start error, `failure` in the exit error.
+fn run_checked(command: &mut Command, spawn: &str, failure: &str) -> anyhow::Result<()> {
+    let status = command
+        .status()
+        .with_context(|| format!("failed to spawn {spawn}"))?;
+    if !status.success() {
+        bail!(
+            "{failure} failed with exit code {}",
+            status.code().unwrap_or(-1)
+        );
+    }
     Ok(())
 }
 
@@ -433,10 +447,6 @@ fn manifest_docker(tag: &str) -> anyhow::Result<()> {
 }
 
 /// Assemble a multi-arch manifest for the OpenShift internal registry.
-#[expect(
-    clippy::too_many_lines,
-    reason = "openshift manifest setup and push logic"
-)]
 fn manifest_openshift(variant: &Variant, tag: &str) -> anyhow::Result<()> {
     require_tool(
         "oc",
@@ -444,7 +454,7 @@ fn manifest_openshift(variant: &Variant, tag: &str) -> anyhow::Result<()> {
     )?;
     let tool = require_podman()?;
 
-    let (oc_user, registry_host, namespace, token) = oc_login_info()?;
+    let login = oc_login_info()?;
 
     let tag_suffix = tag.rsplit_once(':').map_or("latest", |(_, t)| t);
     // For OpenShift the manifest target is the registry image ref, not the local tag.
@@ -453,31 +463,16 @@ fn manifest_openshift(variant: &Variant, tag: &str) -> anyhow::Result<()> {
         Variant::Full => "wanaku-server",
         Variant::Headless => "wanaku-server-headless",
     };
-    let image_ref = format!("{registry_host}/{namespace}/{image_name}:{tag_suffix}");
+    let image_ref = format!(
+        "{}/{}/{image_name}:{tag_suffix}",
+        login.registry_host, login.namespace
+    );
 
-    println!("OpenShift registry : {registry_host}");
-    println!("Namespace          : {namespace}");
+    println!("OpenShift registry : {}", login.registry_host);
+    println!("Namespace          : {}", login.namespace);
     println!("Manifest target    : {image_ref}");
 
-    println!("\nLogging {tool} into {registry_host} as {oc_user}...");
-    let status = Command::new(&tool)
-        .args([
-            "login",
-            "--tls-verify=false",
-            "-u",
-            &oc_user,
-            "-p",
-            &token,
-            &registry_host,
-        ])
-        .status()
-        .with_context(|| format!("failed to spawn `{tool} login`"))?;
-    if !status.success() {
-        bail!(
-            "`{tool} login` to {registry_host} failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
+    registry_login(&tool, &login)?;
 
     assemble_manifest(&image_ref, &tool)
 }
@@ -513,10 +508,6 @@ fn native_arch() -> anyhow::Result<String> {
 ///
 /// Mirrors `build-manifests.sh`: remove any stale local manifest, create the manifest
 /// list, then push it.
-#[expect(
-    clippy::too_many_lines,
-    reason = "multi-arch manifest assembly and push steps"
-)]
 fn assemble_manifest(tag: &str, tool: &str) -> anyhow::Result<()> {
     let aarch64_tag = format!("{tag}-aarch64");
     let x86_64_tag = format!("{tag}-x86_64");
@@ -534,39 +525,20 @@ fn assemble_manifest(tag: &str, tool: &str) -> anyhow::Result<()> {
 
     for image in [&aarch64_tag, &x86_64_tag] {
         println!("Pulling {image}...");
-        let status = Command::new(tool)
-            .args(["pull", image])
-            .status()
-            .with_context(|| format!("failed to spawn `{tool} pull {image}`"))?;
-        if !status.success() {
-            bail!(
-                "`{tool} pull {image}` failed with exit code {}",
-                status.code().unwrap_or(-1)
-            );
-        }
+        let pull = format!("`{tool} pull {image}`");
+        run_checked(Command::new(tool).args(["pull", image]), &pull, &pull)?;
     }
 
-    let status = Command::new(tool)
-        .args(["manifest", "create", tag, &aarch64_tag, &x86_64_tag])
-        .status()
-        .with_context(|| format!("failed to spawn `{tool} manifest create`"))?;
-    if !status.success() {
-        bail!(
-            "`{tool} manifest create` failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
-
-    let status = Command::new(tool)
-        .args(["manifest", "push", "--all", tag])
-        .status()
-        .with_context(|| format!("failed to spawn `{tool} manifest push`"))?;
-    if !status.success() {
-        bail!(
-            "`{tool} manifest push` failed with exit code {}",
-            status.code().unwrap_or(-1)
-        );
-    }
+    run_checked(
+        Command::new(tool).args(["manifest", "create", tag, &aarch64_tag, &x86_64_tag]),
+        &format!("`{tool} manifest create`"),
+        &format!("`{tool} manifest create`"),
+    )?;
+    run_checked(
+        Command::new(tool).args(["manifest", "push", "--all", tag]),
+        &format!("`{tool} manifest push`"),
+        &format!("`{tool} manifest push`"),
+    )?;
 
     println!("\nManifest pushed successfully.");
     println!("  {tag}  →  aarch64 + x86_64");
@@ -592,12 +564,16 @@ fn print_manifest_next_steps(tag: &str, current_arch: &str) {
 // OpenShift helpers
 // ---------------------------------------------------------------------------
 
-/// Resolve OpenShift login info: (oc_user, registry_host, namespace, token).
-#[expect(
-    clippy::too_many_lines,
-    reason = "sequential oc CLI calls are inherently linear"
-)]
-fn oc_login_info() -> anyhow::Result<(String, String, String, String)> {
+/// OpenShift login details for the internal image registry.
+struct OcLogin {
+    user: String,
+    registry_host: String,
+    namespace: String,
+    token: String,
+}
+
+/// Resolve the OpenShift user, registry host, namespace and token.
+fn oc_login_info() -> anyhow::Result<OcLogin> {
     // Verify login.
     let whoami = Command::new("oc")
         .arg("whoami")
@@ -606,9 +582,18 @@ fn oc_login_info() -> anyhow::Result<(String, String, String, String)> {
     if !whoami.status.success() {
         bail!("Not logged in to OpenShift. Run: oc login <cluster-url>");
     }
-    let oc_user = String::from_utf8_lossy(&whoami.stdout).trim().to_owned();
+    Ok(OcLogin {
+        user: String::from_utf8_lossy(&whoami.stdout).trim().to_owned(),
+        registry_host: oc_registry_host()?,
+        // Resolve the current namespace.
+        namespace: oc_stdout(&["project", "-q"])?,
+        // Obtain the oc auth token for registry login.
+        token: oc_stdout(&["whoami", "-t"])?,
+    })
+}
 
-    // Resolve the internal registry hostname via the default-route.
+/// Resolve the internal registry hostname via the default-route.
+fn oc_registry_host() -> anyhow::Result<String> {
     let reg_out = Command::new("oc")
         .args([
             "get",
@@ -628,35 +613,23 @@ fn oc_login_info() -> anyhow::Result<(String, String, String, String)> {
             String::from_utf8_lossy(&reg_out.stderr).trim()
         );
     }
-    let registry_host = String::from_utf8_lossy(&reg_out.stdout).trim().to_owned();
+    Ok(String::from_utf8_lossy(&reg_out.stdout).trim().to_owned())
+}
 
-    // Resolve the current namespace.
-    let ns_out = Command::new("oc")
-        .args(["project", "-q"])
+/// Run `oc <args>` and return its trimmed standard output.
+fn oc_stdout(args: &[&str]) -> anyhow::Result<String> {
+    let command = format!("oc {}", args.join(" "));
+    let output = Command::new("oc")
+        .args(args)
         .output()
-        .context("failed to run `oc project -q`")?;
-    if !ns_out.status.success() {
+        .with_context(|| format!("failed to run `{command}`"))?;
+    if !output.status.success() {
         bail!(
-            "`oc project -q` failed: {}",
-            String::from_utf8_lossy(&ns_out.stderr).trim()
+            "`{command}` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
         );
     }
-    let namespace = String::from_utf8_lossy(&ns_out.stdout).trim().to_owned();
-
-    // Obtain the oc auth token for registry login.
-    let token_out = Command::new("oc")
-        .args(["whoami", "-t"])
-        .output()
-        .context("failed to run `oc whoami -t`")?;
-    if !token_out.status.success() {
-        bail!(
-            "`oc whoami -t` failed: {}",
-            String::from_utf8_lossy(&token_out.stderr).trim()
-        );
-    }
-    let token = String::from_utf8_lossy(&token_out.stdout).trim().to_owned();
-
-    Ok((oc_user, registry_host, namespace, token))
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 // ---------------------------------------------------------------------------
