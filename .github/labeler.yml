@@ -23,15 +23,13 @@ ci:
       - any-glob-to-any-file:
           - .github/**/*
 
+# A change to Cargo.toml or Cargo.lock alone does not need a test.
 needs-test:
   - changed-files:
-      - any-glob-to-any-file:
-          - actions/**
-          - features/**
-          - filters/**
-          - infra/**
-          - server/**
-          - types/**
+      - all-globs-to-any-file:
+          - '{actions,features,filters,infra,server,types}/**'
+          - '!**/Cargo.toml'
+          - '!**/Cargo.lock'
 
 actions:
   - changed-files:
