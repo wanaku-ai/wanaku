@@ -10,6 +10,7 @@ import {
 } from '../helpers/test-data';
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? 'http://localhost:8080';
+const rawJSON = (JSON as typeof JSON & { rawJSON: (text: string) => object }).rawJSON;
 
 test.describe('Evaluators', () => {
   let evaluators: EvaluatorsPage;
@@ -89,7 +90,7 @@ test.describe('Evaluators', () => {
     await evaluators.goto();
 
     const row = evaluators.evaluatorRow(evaluator.name);
-    await row.getByText('View details', { exact: true }).click();
+    await row.getByRole('button', { name: 'View details', exact: true }).click();
     await expect(row.getByText(evaluator.processor.path, { exact: true })).toBeVisible();
     await expect(row.getByText(JSON.stringify(initialSchema, null, 2), { exact: true })).toBeVisible();
 
@@ -125,7 +126,6 @@ test.describe('Evaluators', () => {
   });
 
   test('round trips exact JSON Schema numbers through formatting and saving', async ({ page }) => {
-    const rawJSON = (JSON as typeof JSON & { rawJSON: (text: string) => object }).rawJSON;
     const integer = '9007199254740993';
     const originalFraction = '0.12345678901234567890123456789';
     const editedFraction = '0.12345678901234567890123456788';
@@ -189,6 +189,49 @@ test.describe('Evaluators', () => {
 
     await evaluators.editEvaluator(evaluator.name);
     await expect(schemaInput).toHaveValue(formatted);
+  });
+
+  test('stores exact schema numbers in active and historical API revisions', async ({ request }) => {
+    const url = `${routerUrl}/api/v1/evaluators`;
+    const active = await request.get(`${url}/revisions/active`);
+    await expect(active).toBeOK();
+    const previousId = (await active.json()).data.revision.id;
+    const integer = '9007199254740993';
+    const fraction = '0.12345678901234567890123456789';
+    const evaluator = llmEvaluatorData();
+    const update = await request.put(url, {
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify({
+        expected_revision: previousId,
+        evaluators: [
+          {
+            ...evaluator,
+            engine: {
+              ...evaluator.engine,
+              result_schema: { enum: [rawJSON(integer), rawJSON(fraction)] },
+            },
+          },
+        ],
+      }),
+    });
+    await expect(update).toBeOK();
+    const savedId = (await update.json()).data.revision.id;
+    const expectedSchema = `"result_schema":{"enum":[${integer},${fraction}]}`;
+    try {
+      expect(await update.text()).toContain(expectedSchema);
+      const response = await request.get(`${url}/revisions/active`);
+      await expect(response).toBeOK();
+      expect(await response.text()).toContain(expectedSchema);
+    } finally {
+      const restored = await request.post(`${url}/revisions/${previousId}/activate`, {
+        data: { expected_revision: savedId },
+      });
+      await expect(restored).toBeOK();
+    }
+    const historical = await request.get(`${url}/revisions/${savedId}`);
+    await expect(historical).toBeOK();
+    expect((await historical.json()).data.revision.status).toBe('superseded');
+    expect(await historical.text()).toContain(expectedSchema);
   });
 
   test('shows JSON and schema errors beside the editor and disables saving', async ({ page }) => {
