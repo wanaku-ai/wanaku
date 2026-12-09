@@ -145,6 +145,9 @@ test.describe('Evaluators', () => {
         },
       })),
     });
+    await page.route('**/api/v1/evaluators/patronus/downloads', (route) =>
+      route.fulfill({ json: { data: { enabled: true } } }),
+    );
     let installAttempts = 0;
     await page.route('**/api/v1/evaluators/patronus/models/tiger-guard/install', (route) => {
       expect(route.request().method()).toBe('POST');
@@ -200,6 +203,60 @@ test.describe('Evaluators', () => {
     await evaluators.deleteEvaluator(evaluator.name);
     await expect(row).toHaveCount(0);
     expect(updateRequests[2]).toMatchObject({ evaluators: [], expected_revision: 2 });
+  });
+
+  test('controls router downloads while allowing a manually provisioned Patronus model', async ({ page }) => {
+    await page.clock.install();
+    await mockEvaluators(page, { revisions: [] });
+    let enabled = false;
+    const updates: boolean[] = [];
+    await page.route('**/api/v1/evaluators/patronus/downloads', (route) => {
+      if (route.request().method() === 'PUT') {
+        ({ enabled } = route.request().postDataJSON());
+        updates.push(enabled);
+      }
+      return route.fulfill({ json: { data: { enabled } } });
+    });
+    await page.route('**/api/v1/evaluators/patronus/models/wolf-defender/install', (route) => {
+      enabled = false;
+      return route.fulfill({ status: 403, json: { error: 'Router model downloads are disabled' } });
+    });
+
+    await evaluators.goto();
+    await evaluators.clickAddEvaluator();
+    await evaluators.selectEngine('patronus');
+    const modal = evaluators.modal();
+    const downloads = modal.getByRole('switch', { name: 'Allow router model downloads' });
+    const install = modal.getByRole('button', { name: 'Install model on router' });
+    const submit = modal.getByRole('button', { name: 'Add', exact: true });
+    const modelDir = modal.getByLabel('Model Directory');
+    await expect(downloads).toBeEnabled();
+    await expect(downloads).not.toBeChecked();
+    await expect(install).toBeDisabled();
+    await modal.getByLabel('Name', { exact: true }).fill('manual-patronus');
+    await modal.getByLabel('Processor Path').fill('/actions/patronus.wasm');
+    await modelDir.fill('/models/manual');
+    await expect(submit).toBeEnabled();
+
+    await downloads.press('Space');
+    await expect(install).toBeEnabled();
+    await downloads.press('Space');
+    await expect(install).toBeDisabled();
+    await expect(downloads).toBeEnabled();
+    expect(updates).toEqual([true, false]);
+    enabled = true;
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(install).toBeEnabled();
+    enabled = false;
+    await page.clock.fastForward(15_000);
+    await expect(install).toBeDisabled();
+    await downloads.press('Space');
+    await install.click();
+    await expect(modal.getByText('Router model downloads are disabled')).toBeVisible();
+    await expect(downloads).not.toBeChecked();
+    await expect(install).toBeDisabled();
+    await expect(modelDir).toHaveValue('/models/manual');
+    await expect(submit).toBeEnabled();
   });
 
 });

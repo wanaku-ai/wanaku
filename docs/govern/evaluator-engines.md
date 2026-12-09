@@ -322,6 +322,10 @@ The `patronus` engine runs a Small FP32 ONNX model on the CPU. It scores the com
 
 The router downloads the pinned files from Hugging Face over HTTPS. It checks the size and SHA-256 digest of each file. It publishes the pair in one directory after both checks pass. A repeat install checks the existing pair and returns its directory. The router handles one install at a time. The download timeout is ten minutes per file.
 
+To change the live download setting, use **Allow router model downloads** in the Patronus evaluator form. The setting applies to the router process and takes effect immediately. When downloads are disabled, the router rejects new install requests with HTTP `403`. Already admitted downloads can finish. Evaluators can still use provisioned files.
+
+The router starts with downloads enabled by default. Set `WANAKU_PATRONUS_DOWNLOADS_ENABLED=false` to start with downloads disabled. Runtime changes apply until the process restarts.
+
 Set `WANAKU_PATRONUS_MODEL_DIR` to change the installation root. The default is the `patronus` subdirectory of the router persistence directory. Set `WANAKU_PATRONUS_MODEL_DIR` if persistence is disabled. Give the router write access to the installation root and network access to Hugging Face and its download CDN. For a container, mount the CPU library and a persistent installation directory.
 
 To install offline, download both pinned files and put them in a server directory. Keep the names `model.onnx` and `tokenizer.json`. Set `model_dir` to that directory. Keep model directories unchanged while active or historical configurations reference them.

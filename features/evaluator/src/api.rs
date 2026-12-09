@@ -46,6 +46,14 @@ pub struct PatronusInstallResponse {
     pub model_dir: String,
 }
 
+/// Current router-side Patronus download policy.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PatronusDownloads {
+    pub enabled: bool,
+}
+
 pub type NamespaceBindings = HashMap<String, String>;
 
 /// Runtime readiness of the active evaluator configuration.

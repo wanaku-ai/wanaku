@@ -13,6 +13,8 @@ type ParseResult<T> = Result<T, Box<Response<Vec<u8>>>>;
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EvaluatorRoute {
     InstallPatronusModel(PatronusModel),
+    GetPatronusDownloads,
+    UpdatePatronusDownloads,
     ListEvaluators,
     Status,
     UpdateEvaluators,
@@ -45,9 +47,7 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         };
     }
 
-    if method == "POST"
-        && let Some(route) = resolve_patronus_install(suffix)
-    {
+    if let Some(route) = resolve_patronus_route(method, suffix) {
         return route;
     }
 
@@ -61,7 +61,14 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
     }
 }
 
-fn resolve_patronus_install(suffix: &str) -> Option<EvaluatorRoute> {
+fn resolve_patronus_route(method: &str, suffix: &str) -> Option<EvaluatorRoute> {
+    match (method, suffix) {
+        ("GET", "/patronus/downloads") => return Some(EvaluatorRoute::GetPatronusDownloads),
+        ("PUT", "/patronus/downloads") => return Some(EvaluatorRoute::UpdatePatronusDownloads),
+        ("POST", _) => {}
+        _ => return None,
+    }
+
     let model = match suffix
         .strip_prefix("/patronus/models/")?
         .strip_suffix("/install")?

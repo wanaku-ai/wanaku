@@ -8,8 +8,10 @@ import {
   Stack,
   TextArea,
   TextInput,
+  Toggle,
 } from '@carbon/react';
 import React, { useState } from 'react';
+import { ApiError } from '../../custom-fetch';
 import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
 import type {
   EvaluationEngine,
@@ -20,10 +22,14 @@ import type {
   SystemOneDef,
   SystemOneState,
 } from '../../models';
+import { usePatronusDownloads } from './use-patronus-downloads';
 
 type EngineType = EvaluationEngine['type'];
 
 type InstallStatus = 'installing' | 'installed' | { error: string };
+
+const errorMessage = (error: unknown, fallback: string) =>
+  error instanceof Error ? error.message : fallback;
 const getLlmConfiguration = (evaluator?: EvaluatorDef): LlmDef | undefined =>
   evaluator?.engine?.type === 'llm' ? evaluator.engine : undefined;
 
@@ -189,6 +195,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const [patronusModelDir, setPatronusModelDir] = useState(patronusConfiguration?.model_dir ?? '');
   const [installStatus, setInstallStatus] = useState<InstallStatus>();
   const installing = installStatus === 'installing';
+  const downloads = usePatronusDownloads(engineType === 'patronus');
   const [patronusThreshold, setPatronusThreshold] = useState(
     patronusConfiguration?.threshold?.toString() ?? '',
   );
@@ -209,7 +216,10 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       setPatronusModelDir(await installModel(patronusModel));
       setInstallStatus('installed');
     } catch (error) {
-      setInstallStatus({ error: error instanceof Error ? error.message : 'Installation failed' });
+      if (error instanceof ApiError && error.status === 403) {
+        downloads.disable();
+      }
+      setInstallStatus({ error: errorMessage(error, 'Installation failed') });
     }
   };
 
@@ -362,10 +372,11 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           id="evaluator-engine"
           labelText="Evaluation Engine"
           value={engineType}
-          disabled={installing}
-          onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-            setEngineType(e.target.value as EngineType)
-          }
+          disabled={installing || downloads.changing}
+          onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
+            setEngineType(e.target.value as EngineType);
+            downloads.reset();
+          }}
           helperText="Select how the evaluator produces input for the processor"
         >
           <SelectItem value="llm" text="LLM" />
@@ -486,7 +497,35 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               <SelectItem value="wolf-defender" text="Wolf Defender Small" />
               <SelectItem value="tiger-guard" text="Tiger Guard Small" />
             </Select>
-            <Button kind="tertiary" size="sm" onClick={handleInstallModel} disabled={installing}>
+            <Toggle
+              id="patronus-downloads"
+              labelText="Allow router model downloads"
+              toggled={downloads.enabled === true}
+              disabled={downloads.enabled === undefined || downloads.changing}
+              onToggle={(enabled) => {
+                if (!installing) setInstallStatus(undefined);
+                void downloads.update(enabled);
+              }}
+            />
+            {downloads.error && (
+              <>
+                <InlineNotification
+                  kind="error"
+                  title="Download setting unavailable"
+                  subtitle={downloads.error}
+                  hideCloseButton
+                />
+                <Button kind="ghost" size="sm" onClick={downloads.reload}>
+                  Reload download setting
+                </Button>
+              </>
+            )}
+            <Button
+              kind="tertiary"
+              size="sm"
+              onClick={handleInstallModel}
+              disabled={!downloads.enabled || downloads.changing || installing}
+            >
               {installing ? 'Installing model…' : 'Install model on router'}
             </Button>
             {installStatus === 'installed' && (

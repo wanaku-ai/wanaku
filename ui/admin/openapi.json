@@ -1418,6 +1418,64 @@
         }
       }
     },
+    "/api/v1/evaluators/patronus/downloads": {
+      "get": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "get_patronus_downloads",
+        "responses": {
+          "200": {
+            "description": "Current download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusDownloads"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "update_patronus_downloads",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatronusDownloads"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusDownloads"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/evaluators/patronus/models/{model}/install": {
       "post": {
         "tags": [
@@ -1442,6 +1500,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WanakuResponse_PatronusInstallResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Router-side downloads are disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
                 }
               }
             }
@@ -5382,6 +5450,19 @@
         },
         "additionalProperties": false
       },
+      "PatronusDownloads": {
+        "type": "object",
+        "description": "Current router-side Patronus download policy.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
       "PatronusInstallResponse": {
         "type": "object",
         "description": "Router directory containing the verified Patronus artifact pair.",
@@ -7846,6 +7927,30 @@
                 "type": "string"
               }
             }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PatronusDownloads": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Current router-side Patronus download policy.",
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
           },
           "error": {
             "type": [

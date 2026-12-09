@@ -128,7 +128,9 @@ async fn patronus_cpu_smoke() {
     let wasm = path_from_env("PATRONUS_PROCESSOR");
     let wolf = path_from_env("PATRONUS_WOLF_DIR");
     let tiger = path_from_env("PATRONUS_TIGER_DIR");
-    let state = EvaluatorState::new();
+    // Evaluation uses provisioned files even when downloads are disabled.
+    let feature = feature_with_downloads_disabled().await;
+    let state = feature.state();
     state
         .try_activate(
             vec![
@@ -152,6 +154,24 @@ async fn patronus_cpu_smoke() {
     assert_eq!(event.reason_code, "evaluator_patronus_inference_failed");
 
     assert_rejects_model_mismatch(&state, &wolf, &tiger);
+}
+
+async fn feature_with_downloads_disabled() -> wanaku_feature_evaluator::EvaluatorFeature {
+    use wanaku_types::feature::{Feature, HttpContext};
+
+    let feature = wanaku_feature_evaluator::EvaluatorFeature::new();
+    let response = feature
+        .handle_route(&HttpContext::new(
+            "PUT",
+            "/api/v1/evaluators/patronus/downloads",
+            None,
+            Some(r#"{"enabled":false}"#),
+            &http::HeaderMap::new(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), http::StatusCode::OK);
+    feature
 }
 
 fn assert_rejects_model_mismatch(state: &EvaluatorState, wolf: &Path, tiger: &Path) {

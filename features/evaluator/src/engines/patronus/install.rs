@@ -1,6 +1,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::{Response, StatusCode};
@@ -10,11 +11,47 @@ use tokio::sync::Semaphore;
 use wanaku_types::http_response::{json_err, json_ok};
 
 use super::{Artifact, ModelSpec, PatronusModel, TOKENIZER};
-use crate::api::PatronusInstallResponse;
+use crate::api::{PatronusDownloads, PatronusInstallResponse};
 
 static INSTALL_SLOT: Semaphore = Semaphore::const_new(1);
 
-pub(crate) async fn handle(model: PatronusModel) -> Response<Vec<u8>> {
+pub(crate) fn settings(downloads: &AtomicBool) -> Response<Vec<u8>> {
+    settings_response(PatronusDownloads {
+        enabled: downloads.load(Ordering::Relaxed),
+    })
+}
+
+pub(crate) fn update(downloads: &AtomicBool, body: &str) -> Response<Vec<u8>> {
+    let Ok(policy) = serde_json::from_str::<PatronusDownloads>(body) else {
+        return json_err(
+            StatusCode::BAD_REQUEST,
+            "expected a boolean enabled setting",
+        );
+    };
+    downloads.store(policy.enabled, Ordering::Relaxed);
+    settings_response(policy)
+}
+
+fn settings_response(policy: PatronusDownloads) -> Response<Vec<u8>> {
+    let mut response = json_ok(&serde_json::json!(policy));
+    response.headers_mut().insert(
+        http::header::CACHE_CONTROL,
+        http::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+pub(crate) async fn handle(model: PatronusModel, downloads: &AtomicBool) -> Response<Vec<u8>> {
+    if !downloads.load(Ordering::Relaxed) {
+        return json_err(
+            StatusCode::FORBIDDEN,
+            "Patronus downloads are disabled on this router",
+        );
+    }
+    run_install(model).await
+}
+
+async fn run_install(model: PatronusModel) -> Response<Vec<u8>> {
     let Ok(permit) = INSTALL_SLOT.try_acquire() else {
         return json_err(
             StatusCode::CONFLICT,

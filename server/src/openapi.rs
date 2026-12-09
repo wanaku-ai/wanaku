@@ -20,7 +20,8 @@ use wanaku_feature_action_policy::{
 };
 use wanaku_feature_evaluator::api::{
     ActivateRevisionRequest as ActivateEvaluatorRevisionRequest, EvaluatorReadiness,
-    EvaluatorRevisionResponse, EvaluatorStatus, PatronusInstallResponse, UpdateEvaluatorsRequest,
+    EvaluatorRevisionResponse, EvaluatorStatus, PatronusDownloads, PatronusInstallResponse,
+    UpdateEvaluatorsRequest,
 };
 use wanaku_feature_evaluator::config::{
     EvaluatorDef, LlmDef, LlmOperation, NoulCriteria, NoulDef, OpaDef, PatronusDef, PatronusModel,
@@ -603,6 +604,7 @@ const fn update_evaluators() {}
     params(("model" = PatronusModel, Path, description = "Pinned Patronus model to install")),
     responses(
         (status = 200, description = "Verified model directory on the router", body = WanakuResponse<PatronusInstallResponse>),
+        (status = 403, description = "Router-side downloads are disabled", body = ManagementErrorResponse),
         (status = 404, description = "Unknown model", body = ManagementErrorResponse),
         (status = 409, description = "Installation in progress", body = ManagementErrorResponse),
         (status = 502, description = "Model installation failed", body = ManagementErrorResponse),
@@ -610,6 +612,20 @@ const fn update_evaluators() {}
     )
 )]
 const fn install_patronus_model() {}
+
+#[utoipa::path(get, path = "/api/v1/evaluators/patronus/downloads", tag = "Evaluators",
+    responses((status = 200, description = "Current download setting", body = WanakuResponse<PatronusDownloads>))
+)]
+const fn get_patronus_downloads() {}
+
+#[utoipa::path(put, path = "/api/v1/evaluators/patronus/downloads", tag = "Evaluators",
+    request_body = PatronusDownloads,
+    responses(
+        (status = 200, description = "Applied download setting", body = WanakuResponse<PatronusDownloads>),
+        (status = 400, description = "Invalid download setting", body = ManagementErrorResponse),
+    )
+)]
+const fn update_patronus_downloads() {}
 
 #[utoipa::path(get, path = "/api/v1/evaluators/llm-connections", tag = "Evaluators",
     responses((status = 200, description = "Evaluator LLM connection names", body = WanakuResponse<Vec<String>>))
@@ -867,6 +883,8 @@ const fn delete_policy_replay() {}
         get_evaluator_status,
         update_evaluators,
         install_patronus_model,
+        get_patronus_downloads,
+        update_patronus_downloads,
         list_evaluator_llm_connections,
         list_evaluator_revisions,
         get_active_evaluator_revision,
@@ -946,6 +964,7 @@ const fn delete_policy_replay() {}
         OpaDef,
         PatronusDef,
         PatronusInstallResponse,
+        PatronusDownloads,
         PatronusModel,
         ProcessorRef,
         UpdateEvaluatorsRequest,
@@ -1470,11 +1489,12 @@ mod tests {
     }
 
     /// Evaluator, action-policy, and plugin routes.
-    const GOVERNANCE_PATHS: [&str; 17] = [
+    const GOVERNANCE_PATHS: [&str; 18] = [
         "/api/v1/evaluators",
         "/api/v1/evaluators/status",
         "/api/v1/evaluators/llm-connections",
         "/api/v1/evaluators/patronus/models/{model}/install",
+        "/api/v1/evaluators/patronus/downloads",
         "/api/v1/evaluators/revisions",
         "/api/v1/evaluators/revisions/active",
         "/api/v1/evaluators/revisions/{id}",
@@ -1491,7 +1511,7 @@ mod tests {
     ];
 
     /// Plugin, evaluator, action-policy, error, and audit schemas.
-    const GOVERNANCE_SCHEMAS: [&str; 23] = [
+    const GOVERNANCE_SCHEMAS: [&str; 24] = [
         "PluginManifest",
         "PluginCatalogEntry",
         "InstallPluginRequest",
@@ -1500,6 +1520,7 @@ mod tests {
         "OpaDef",
         "PatronusDef",
         "PatronusInstallResponse",
+        "PatronusDownloads",
         "PatronusModel",
         "EvaluatorStatus",
         "EvaluatorReadiness",

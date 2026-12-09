@@ -34,6 +34,7 @@ import type {
   GetEvaluatorStatus200,
   GetEvaluatorStatusParams,
   GetInfo200,
+  GetPatronusDownloads200,
   GetPolicyReplay200,
   GetPromptParams,
   GetResourceParams,
@@ -56,6 +57,7 @@ import type {
   ManagementErrorResponse,
   MetricsSnapshot,
   NamespaceEntry,
+  PatronusDownloads,
   PatronusModel,
   PromptEntry,
   ReplayRequest,
@@ -71,6 +73,7 @@ import type {
   UpdateEvaluators200,
   UpdateEvaluatorsRequest,
   UpdateNamespace200,
+  UpdatePatronusDownloads200,
   ValidatePolicyCandidate200,
   ValidationRequest,
   WanakuResponseAgentView,
@@ -1478,9 +1481,107 @@ export const listEvaluatorLlmConnections = async (
   );
 };
 
+export type getPatronusDownloadsResponse200 = {
+  data: GetPatronusDownloads200;
+  status: 200;
+};
+
+export type getPatronusDownloadsResponseSuccess =
+  getPatronusDownloadsResponse200 & {
+    headers: Headers;
+  };
+export type getPatronusDownloadsResponse = getPatronusDownloadsResponseSuccess;
+
+export const getGetPatronusDownloadsUrl = () => {
+  return `/api/v1/evaluators/patronus/downloads`;
+};
+
+export const getPatronusDownloads = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<getPatronusDownloadsResponse> => {
+  return customFetch<getPatronusDownloadsResponse>(
+    getGetPatronusDownloadsUrl(),
+    {
+      ...options,
+      method: "GET",
+    },
+  );
+};
+
+export type updatePatronusDownloadsResponse200 = {
+  data: UpdatePatronusDownloads200;
+  status: 200;
+};
+
+export type updatePatronusDownloadsResponse400 = {
+  data: ManagementErrorResponse;
+  status: 400;
+};
+
+export type updatePatronusDownloadsResponseSuccess =
+  updatePatronusDownloadsResponse200 & {
+    headers: Headers;
+  };
+export type updatePatronusDownloadsResponseError =
+  updatePatronusDownloadsResponse400 & {
+    headers: Headers;
+  };
+
+export type updatePatronusDownloadsResponse =
+  | updatePatronusDownloadsResponseSuccess
+  | updatePatronusDownloadsResponseError;
+
+export const getUpdatePatronusDownloadsUrl = () => {
+  return `/api/v1/evaluators/patronus/downloads`;
+};
+
+export const updatePatronusDownloads = async (
+  patronusDownloads: PatronusDownloads,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<updatePatronusDownloadsResponse> => {
+  const getHeaders = (
+    h?: NonNullable<RequestInit["headers"]>,
+  ): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(
+          h as Iterable<Iterable<string>>,
+          (entry) => Array.from(entry) as [string, string],
+        ),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<
+      string | readonly string[] | undefined
+    >(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+  return customFetch<updatePatronusDownloadsResponse>(
+    getUpdatePatronusDownloadsUrl(),
+    {
+      ...options,
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        ...getHeaders(options?.headers),
+      },
+      body: JSON.stringify(patronusDownloads),
+    },
+  );
+};
+
 export type installPatronusModelResponse200 = {
   data: InstallPatronusModel200;
   status: 200;
+};
+
+export type installPatronusModelResponse403 = {
+  data: ManagementErrorResponse;
+  status: 403;
 };
 
 export type installPatronusModelResponse404 = {
@@ -1508,6 +1609,7 @@ export type installPatronusModelResponseSuccess =
     headers: Headers;
   };
 export type installPatronusModelResponseError = (
+  | installPatronusModelResponse403
   | installPatronusModelResponse404
   | installPatronusModelResponse409
   | installPatronusModelResponse500
