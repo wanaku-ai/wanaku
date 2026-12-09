@@ -128,7 +128,7 @@ test.describe('Evaluator revisions', () => {
     await expect(evaluators.activeRevision()).toContainText('Revision 4');
   });
 
-  test('keeps the edits after a 409 conflict and saves them on the latest revision', async ({
+  test('keeps the edits when a conflict reload fails and saves them after a retry', async ({
     page,
   }) => {
     const llm = llmEvaluatorData();
@@ -194,8 +194,22 @@ test.describe('Evaluator revisions', () => {
     await expect(modal).toContainText('Another change was activated first');
     await expect(modal).toContainText('expected active revision 2, but current is 4');
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
+    const loadLatest = modal.getByRole('button', { name: 'Load latest revision' });
+    const save = modal.getByRole('button', { name: 'Save', exact: true });
 
-    await modal.getByRole('button', { name: 'Load latest revision' }).click();
+    await page.route(
+      '**/api/v1/evaluators/revisions/active',
+      (route) => route.fulfill({ status: 503, json: { error: 'Evaluator service unavailable' } }),
+      { times: 1 },
+    );
+    await loadLatest.click();
+    await expect(modal).toContainText('Could not load the latest revision');
+    await expect(evaluators.activeRevision()).toContainText('Revision 2');
+    await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
+    await expect(save).toBeDisabled();
+    expect(updateRequests).toHaveLength(1);
+
+    await loadLatest.click();
     await expect(evaluators.activeRevision()).toContainText('Revision 4');
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
     await expect(modal.getByRole('combobox', { name: 'LLM Operation' })).toHaveValue(
@@ -217,6 +231,95 @@ test.describe('Evaluator revisions', () => {
     await expect(evaluators.evaluatorRow('extra')).toBeVisible();
     await expect(evaluators.activeRevision()).toContainText('Revision 5');
   });
+
+  for (const choice of [undefined, 'Use latest engine', 'Keep my engine edits'] as const) {
+    test(`rebases a concurrent engine, trigger and processor change (${choice ?? 'untouched engine'})`, async ({
+      page,
+    }) => {
+      const llm = llmEvaluatorData();
+      const current = { ...active, evaluators: [llm] };
+      const replacement = {
+        ...llm,
+        trigger: { method: 'resources/read', namespace: 'remote-namespace' },
+        processor: { path: 'actions/remote.wasm' },
+        engine: { type: 'opa', connection: 'remote-opa', decision_path: 'policy/allow' },
+      };
+      const concurrent = { revision: evaluatorRevision({ id: 4 }), evaluators: [replacement] };
+      const keepLocalEngine = choice === 'Keep my engine edits';
+      const localEngine = { ...llm.engine, prompt: 'Use the operator’s edited prompt.' };
+      const saved = {
+        revision: evaluatorRevision({ id: 5 }),
+        evaluators: [
+          {
+            ...replacement,
+            trigger: { ...replacement.trigger, namespace: 'local-namespace' },
+            engine: keepLocalEngine ? localEngine : replacement.engine,
+          },
+        ],
+      };
+      const { updateRequests } = await mockEvaluators(page, {
+        revisions: [current],
+        activeId: 2,
+        updates: [
+          {
+            status: 409,
+            json: { error: 'expected active revision 2, but current is 4' },
+            apply: (state) => {
+              state.revisions.push(concurrent);
+              state.activeId = 4;
+            },
+          },
+          {
+            json: { data: saved },
+            apply: (state) => {
+              state.revisions.push(saved);
+              state.activeId = 5;
+            },
+          },
+        ],
+      });
+      await evaluators.goto();
+      await evaluators.editEvaluator(llm.name);
+
+      const modal = evaluators.modal();
+      const save = modal.getByRole('button', { name: 'Save', exact: true });
+      const engine = modal.getByRole('combobox', { name: 'Evaluation Engine' });
+      const namespace = modal.getByRole('textbox', { name: 'Trigger Namespace (optional)' });
+      await namespace.fill('local-namespace');
+      const prompt = modal.getByRole('textbox', { name: 'LLM Prompt' });
+      if (keepLocalEngine) {
+        await prompt.fill(localEngine.prompt);
+      } else if (choice) {
+        await evaluators.selectEngine('passthrough');
+      }
+      await evaluators.clickModalPrimary();
+      await modal.getByRole('button', { name: 'Load latest revision' }).click();
+      await expect(evaluators.activeRevision()).toContainText('Revision 4');
+
+      if (choice) {
+        await expect(modal).toContainText('The evaluation engine changed');
+        await expect(save).toBeDisabled();
+        await modal.getByRole('button', { name: choice }).click();
+      }
+      await expect(engine).toHaveValue(keepLocalEngine ? 'llm' : 'opa');
+      if (keepLocalEngine) {
+        await expect(prompt).toHaveValue(localEngine.prompt);
+      } else {
+        await expect(evaluators.opaConnectionInput()).toHaveValue(replacement.engine.connection);
+        await expect(evaluators.opaDecisionPathInput()).toHaveValue(replacement.engine.decision_path);
+      }
+      await expect(modal.getByRole('combobox', { name: 'Trigger Method' })).toHaveValue(
+        replacement.trigger.method,
+      );
+      await expect(namespace).toHaveValue('local-namespace');
+      await expect(modal.getByRole('textbox', { name: 'Processor Path' })).toHaveValue(
+        replacement.processor.path,
+      );
+      await evaluators.submitModal();
+      expect(updateRequests).toHaveLength(2);
+      expect(updateRequests[1]).toEqual({ expected_revision: 4, evaluators: saved.evaluators });
+    });
+  }
 
   test('keeps the edits and lists the rejected revision after a 422 rejection', async ({
     page,

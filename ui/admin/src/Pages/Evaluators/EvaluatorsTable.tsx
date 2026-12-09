@@ -1,5 +1,7 @@
 import { stringify } from 'lossless-json';
 import {
+  Accordion,
+  AccordionItem,
   Button,
   DataTable,
   Table,
@@ -117,23 +119,26 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
                         <TableCell key={cell.id}>{cell.value}</TableCell>
                       ))}
                       <TableCell>
-                        <details>
-                          <summary>View details</summary>
-                          <dl>
-                            <dt>Processor Path</dt>
-                            <dd>{evaluator.processor.path}</dd>
-                            {schema != null && (
-                              <>
-                                <dt>Result Schema</dt>
-                                <dd>
-                                  <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
-                                    {stringify(schema, null, 2)}
-                                  </pre>
-                                </dd>
-                              </>
-                            )}
-                          </dl>
-                        </details>
+                        <Accordion>
+                          <AccordionItem title="View details">
+                            <dl>
+                              <dt>Processor Path</dt>
+                              <dd>{evaluator.processor.path}</dd>
+                              {schema != null && (
+                                <>
+                                  <dt>Result Schema</dt>
+                                  <dd>
+                                    <pre
+                                      style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+                                    >
+                                      {stringify(schema, null, 2)}
+                                    </pre>
+                                  </dd>
+                                </>
+                              )}
+                            </dl>
+                          </AccordionItem>
+                        </Accordion>
                       </TableCell>
                       <TableCell>
                         <Button

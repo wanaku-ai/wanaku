@@ -45,10 +45,11 @@ impl TestServer {
         listeners[0]["address"] = serde_yaml::Value::String(mcp_address.to_string());
         listeners[0]["downstream_read_timeout_ms"] = 250.into();
         if let Some(endpoint) = otlp_endpoint {
-            config["telemetry"] = serde_yaml::to_value(json!({
-                "otlp_endpoint": endpoint, "batch_interval_secs": 1, "sampling_rate": 1.0
-            }))
-            .unwrap();
+            config["telemetry"] = serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
+                ("otlp_endpoint".into(), endpoint.into()),
+                ("batch_interval_secs".into(), 1.into()),
+                ("sampling_rate".into(), 1.0.into()),
+            ]));
         }
         std::fs::write(&listener_config, serde_yaml::to_string(&config).unwrap()).unwrap();
         drop((mcp, management));
