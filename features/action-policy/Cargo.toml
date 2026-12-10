@@ -31,4 +31,5 @@ wanaku-types = { workspace = true }
 
 [dev-dependencies]
 praxis-protocol = { workspace = true }
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
 tokio = { workspace = true }
