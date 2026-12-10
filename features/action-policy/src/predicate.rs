@@ -27,7 +27,10 @@ fn policy_number(number: &Number) -> Option<PolicyNumber> {
 fn policy_values_equal(actual: &Value, expected: &Value) -> bool {
     match (actual, expected) {
         (Value::Number(actual), Value::Number(expected)) => {
-            policy_number(actual).is_some_and(|actual| Some(actual) == policy_number(expected))
+            // Exact equality also covers numbers outside the legacy categories.
+            actual == expected
+                || policy_number(actual)
+                    .is_some_and(|actual| Some(actual) == policy_number(expected))
         }
         (Value::Array(actual), Value::Array(expected)) => {
             actual.len() == expected.len()
@@ -96,6 +99,11 @@ mod tests {
     fn comparisons_preserve_json_number_categories() {
         for (actual, expected, equal) in [
             ("1.25", "1.250", true),
+            ("1e400", "1e400", true),
+            ("1e400", "2e400", false),
+            ("1e400", "10e399", false),
+            ("1e400", "1e300", false),
+            ("[1e400]", "[1e400]", true),
             ("1.25", "125e-2", true),
             ("1.25", "1.26", false),
             ("1", "1.0", false),
