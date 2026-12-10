@@ -7,7 +7,7 @@ use std::time::Duration;
 use http::{Response, StatusCode};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use wanaku_types::http_response::{json_err, json_ok};
 
 use super::{Artifact, ModelSpec, PatronusModel, TOKENIZER};
@@ -28,7 +28,7 @@ pub(crate) fn update(downloads: &AtomicBool, body: &str) -> Response<Vec<u8>> {
             "expected a boolean enabled setting",
         );
     };
-    downloads.store(policy.enabled, Ordering::Relaxed);
+    downloads.store(policy.enabled, Ordering::SeqCst);
     settings_response(policy)
 }
 
@@ -41,23 +41,35 @@ fn settings_response(policy: PatronusDownloads) -> Response<Vec<u8>> {
     response
 }
 
-pub(crate) async fn handle(model: PatronusModel, downloads: &AtomicBool) -> Response<Vec<u8>> {
-    if !downloads.load(Ordering::Relaxed) {
-        return json_err(
-            StatusCode::FORBIDDEN,
-            "Patronus downloads are disabled on this router",
-        );
-    }
-    run_install(model).await
+fn downloads_disabled() -> Response<Vec<u8>> {
+    json_err(
+        StatusCode::FORBIDDEN,
+        "Patronus downloads are disabled on this router",
+    )
 }
 
-async fn run_install(model: PatronusModel) -> Response<Vec<u8>> {
+pub(crate) async fn handle(model: PatronusModel, downloads: &AtomicBool) -> Response<Vec<u8>> {
+    if !downloads.load(Ordering::SeqCst) {
+        return downloads_disabled();
+    }
     let Ok(permit) = INSTALL_SLOT.try_acquire() else {
         return json_err(
             StatusCode::CONFLICT,
             "a Patronus installation is already running",
         );
     };
+    run_install(model, downloads, permit).await
+}
+
+async fn run_install(
+    model: PatronusModel,
+    downloads: &AtomicBool,
+    permit: SemaphorePermit<'static>,
+) -> Response<Vec<u8>> {
+    // The check with the slot held is the admission point.
+    if !downloads.load(Ordering::SeqCst) {
+        return downloads_disabled();
+    }
     match tokio::task::spawn_blocking(move || {
         // An HTTP disconnect must not admit a second worker.
         let _permit = permit;
@@ -196,6 +208,22 @@ mod tests {
         name: "tokenizer.json",
         ..GRAPH
     };
+
+    #[tokio::test]
+    async fn disable_before_slot_acquisition_rejects_install() {
+        static SLOT: Semaphore = Semaphore::const_new(1);
+        let downloads = AtomicBool::new(true);
+        assert!(downloads.load(Ordering::SeqCst));
+        assert_eq!(
+            update(&downloads, r#"{"enabled":false}"#).status(),
+            StatusCode::OK
+        );
+
+        let permit = SLOT.try_acquire().unwrap();
+        let response = run_install(PatronusModel::WolfDefender, &downloads, permit).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(SLOT.available_permits(), 1);
+    }
 
     #[test]
     fn publishes_both_verified_files_and_reuses_installation() {
