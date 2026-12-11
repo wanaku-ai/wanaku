@@ -1418,6 +1418,145 @@
         }
       }
     },
+    "/api/v1/evaluators/patronus/downloads": {
+      "get": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "get_patronus_downloads",
+        "responses": {
+          "200": {
+            "description": "Current download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusDownloads"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "update_patronus_downloads",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatronusDownloads"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Applied download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusDownloads"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/evaluators/patronus/models/{model}/install": {
+      "post": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "install_patronus_model",
+        "parameters": [
+          {
+            "name": "model",
+            "in": "path",
+            "description": "Pinned Patronus model to install",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/PatronusModel"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Verified model directory on the router",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusInstallResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Router-side downloads are disabled",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown model",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Installation in progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Installation worker failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Model installation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/evaluators/revisions": {
       "get": {
         "tags": [
@@ -4466,6 +4605,29 @@
             "description": "Open Policy Agent decision through the REST Data API."
           },
           {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/PatronusDef",
+                "description": "Local CPU classification using a Patronus Protect ONNX model."
+              },
+              {
+                "type": "object",
+                "required": [
+                  "type"
+                ],
+                "properties": {
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "patronus"
+                    ]
+                  }
+                }
+              }
+            ],
+            "description": "Local CPU classification using a Patronus Protect ONNX model."
+          },
+          {
             "type": "object",
             "description": "Pass the normalized MCP context directly to the processor.",
             "required": [
@@ -5263,6 +5425,62 @@
           }
         },
         "additionalProperties": false
+      },
+      "PatronusDef": {
+        "type": "object",
+        "required": [
+          "model",
+          "model_dir"
+        ],
+        "properties": {
+          "model": {
+            "$ref": "#/components/schemas/PatronusModel"
+          },
+          "model_dir": {
+            "type": "string",
+            "description": "Directory containing the matching model.onnx and tokenizer.json."
+          },
+          "threshold": {
+            "type": "number",
+            "format": "double",
+            "default": 0.5,
+            "maximum": 1,
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "PatronusDownloads": {
+        "type": "object",
+        "description": "Current router-side Patronus download policy.",
+        "required": [
+          "enabled"
+        ],
+        "properties": {
+          "enabled": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false
+      },
+      "PatronusInstallResponse": {
+        "type": "object",
+        "description": "Router directory containing the verified Patronus artifact pair.",
+        "required": [
+          "model_dir"
+        ],
+        "properties": {
+          "model_dir": {
+            "type": "string"
+          }
+        }
+      },
+      "PatronusModel": {
+        "type": "string",
+        "enum": [
+          "wolf-defender",
+          "tiger-guard"
+        ]
       },
       "PipelineSnapshot": {
         "type": "object",
@@ -7706,6 +7924,53 @@
                 "description": "Concrete namespaces exposed by this virtual namespace.\nA present, empty list defines an empty virtual namespace."
               },
               "name": {
+                "type": "string"
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PatronusDownloads": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Current router-side Patronus download policy.",
+            "required": [
+              "enabled"
+            ],
+            "properties": {
+              "enabled": {
+                "type": "boolean"
+              }
+            },
+            "additionalProperties": false
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PatronusInstallResponse": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Router directory containing the verified Patronus artifact pair.",
+            "required": [
+              "model_dir"
+            ],
+            "properties": {
+              "model_dir": {
                 "type": "string"
               }
             }

@@ -2,14 +2,19 @@ use http::{Response, StatusCode};
 use tracing::info;
 use wanaku_types::http_response::{json_err, json_ok};
 
-use crate::config::EvaluatorsConfig;
+use crate::config::{EvaluatorsConfig, PatronusModel};
 use crate::revision::{RevisionError, RevisionOrigin};
 use crate::state::EvaluatorState;
+
+static ACTIVATION_SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
 type ParseResult<T> = Result<T, Box<Response<Vec<u8>>>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EvaluatorRoute {
+    InstallPatronusModel(PatronusModel),
+    GetPatronusDownloads,
+    UpdatePatronusDownloads,
     ListEvaluators,
     Status,
     UpdateEvaluators,
@@ -42,6 +47,10 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         };
     }
 
+    if let Some(route) = resolve_patronus_route(method, suffix) {
+        return route;
+    }
+
     if let Some(rev_suffix) = suffix.strip_prefix("/revisions") {
         return resolve_revision_route(method, rev_suffix);
     }
@@ -50,6 +59,25 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         Some(conn_suffix) => resolve_llm_connections_route(method, conn_suffix),
         None => EvaluatorRoute::NotFound,
     }
+}
+
+fn resolve_patronus_route(method: &str, suffix: &str) -> Option<EvaluatorRoute> {
+    match (method, suffix) {
+        ("GET", "/patronus/downloads") => return Some(EvaluatorRoute::GetPatronusDownloads),
+        ("PUT", "/patronus/downloads") => return Some(EvaluatorRoute::UpdatePatronusDownloads),
+        ("POST", _) => {}
+        _ => return None,
+    }
+
+    let model = match suffix
+        .strip_prefix("/patronus/models/")?
+        .strip_suffix("/install")?
+    {
+        "wolf-defender" => PatronusModel::WolfDefender,
+        "tiger-guard" => PatronusModel::TigerGuard,
+        _ => return None,
+    };
+    Some(EvaluatorRoute::InstallPatronusModel(model))
 }
 
 fn resolve_llm_connections_route(method: &str, suffix: &str) -> EvaluatorRoute {
@@ -131,7 +159,10 @@ struct UpdateEvaluatorsRequest {
     expected_revision: Option<u64>,
 }
 
-pub(crate) fn handle_update_evaluators(state: &EvaluatorState, body: &str) -> Response<Vec<u8>> {
+pub(crate) async fn handle_update_evaluators(
+    state: &EvaluatorState,
+    body: &str,
+) -> Response<Vec<u8>> {
     let (evaluators, expected_revision) = match parse_update_request(body) {
         Ok(parsed) => parsed,
         Err(resp) => return *resp,
@@ -143,10 +174,11 @@ pub(crate) fn handle_update_evaluators(state: &EvaluatorState, body: &str) -> Re
         "evaluators update requested via management API"
     );
 
-    match state.try_activate(evaluators, RevisionOrigin::Api, None, expected_revision) {
-        Ok(revision) => revision_ok_response(&revision),
-        Err(e) => revision_error_response(e),
-    }
+    let state = state.clone();
+    run_activation(move || {
+        state.try_activate(evaluators, RevisionOrigin::Api, None, expected_revision)
+    })
+    .await
 }
 
 pub(crate) fn handle_list_revisions(state: &EvaluatorState) -> Response<Vec<u8>> {
@@ -174,7 +206,7 @@ pub(crate) fn handle_get_revision(state: &EvaluatorState, id: u64) -> Response<V
     }
 }
 
-pub(crate) fn handle_activate_revision(
+pub(crate) async fn handle_activate_revision(
     state: &EvaluatorState,
     source_id: u64,
     body: &str,
@@ -184,9 +216,35 @@ pub(crate) fn handle_activate_revision(
         Err(resp) => return *resp,
     };
 
-    match state.rollback(source_id, expected_revision) {
-        Ok(revision) => revision_ok_response(&revision),
-        Err(e) => revision_error_response(e),
+    let state = state.clone();
+    run_activation(move || state.rollback(source_id, expected_revision)).await
+}
+
+async fn run_activation(
+    activate: impl FnOnce() -> Result<crate::revision::Revision, RevisionError> + Send + 'static,
+) -> Response<Vec<u8>> {
+    let unavailable = || {
+        json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "evaluator activation unavailable",
+        )
+    };
+    let Ok(permit) = ACTIVATION_SLOT.acquire().await else {
+        return unavailable();
+    };
+    match tokio::task::spawn_blocking(move || {
+        // Keep admission occupied even if the HTTP request is cancelled.
+        let _permit = permit;
+        activate()
+    })
+    .await
+    {
+        Ok(Ok(revision)) => revision_ok_response(&revision),
+        Ok(Err(error)) => revision_error_response(error),
+        Err(error) => {
+            tracing::error!(%error, "evaluator activation worker failed");
+            unavailable()
+        }
     }
 }
 
@@ -251,12 +309,51 @@ fn revision_error_response(err: RevisionError) -> Response<Vec<u8>> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn misspelled_update_does_not_clear_configuration() {
+    #[tokio::test]
+    async fn misspelled_update_does_not_clear_configuration() {
         let state = EvaluatorState::new();
-        let response = handle_update_evaluators(&state, r#"{"evalutors": []}"#);
+        let response = handle_update_evaluators(&state, r#"{"evalutors": []}"#).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(state.revision_store().active_revision_id().is_none());
+    }
+
+    #[tokio::test]
+    async fn cancelled_response_keeps_activation_permit_until_worker_finishes() {
+        let (started, running) = tokio::sync::oneshot::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        let request = tokio::spawn(run_activation(move || {
+            started.send(()).ok();
+            blocked.recv().ok();
+            Err(RevisionError::ValidationFailed("test".into()))
+        }));
+        running.await.unwrap();
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        assert_eq!(ACTIVATION_SLOT.available_permits(), 0);
+        release.send(()).unwrap();
+
+        let response = run_activation(|| Err(RevisionError::NotFound(123))).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[test]
+    fn patronus_install_route_accepts_only_supported_models_and_post() {
+        let prefix = "/api/v1/evaluators/patronus/models";
+        for (name, model) in [
+            ("wolf-defender", PatronusModel::WolfDefender),
+            ("tiger-guard", PatronusModel::TigerGuard),
+        ] {
+            let path = format!("{prefix}/{name}/install");
+            assert_eq!(
+                resolve("POST", &path),
+                EvaluatorRoute::InstallPatronusModel(model)
+            );
+            assert_eq!(resolve("GET", &path), EvaluatorRoute::NotFound);
+        }
+        assert_eq!(
+            resolve("POST", &format!("{prefix}/unknown/install")),
+            EvaluatorRoute::NotFound
+        );
     }
 
     fn resolve(method: &str, path: &str) -> EvaluatorRoute {

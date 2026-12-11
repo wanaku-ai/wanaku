@@ -184,6 +184,7 @@ impl SimulationOutcome {
     pub const fn reason_code(&self) -> &'static str {
         match &self.outcome {
             Outcome::NoMatch => "evaluator_not_matched",
+            Outcome::Skipped(Skip::LocalEngineNotSimulated) => "evaluator_local_engine_skipped",
             Outcome::Skipped(_) => "evaluator_external_engine_skipped",
             Outcome::Failure(EvaluatorFailure::Processor(_)) => "evaluator_processor_failed",
             Outcome::Failure(failure) => failure.reason_code(),
@@ -224,11 +225,14 @@ impl PreparedEvaluators {
         let Some(evaluator) = evaluator else {
             return SimulationOutcome::new(None, Outcome::NoMatch);
         };
-        if !evaluator.definition.engine.supports_offline_simulation() {
-            return SimulationOutcome::new(
-                Some(&evaluator.definition),
-                Outcome::Skipped(Skip::ExternalEngineNotSimulated),
-            );
+        let engine = &evaluator.definition.engine;
+        if !engine.supports_offline_simulation() {
+            let reason = if engine.is_external() {
+                Skip::ExternalEngineNotSimulated
+            } else {
+                Skip::LocalEngineNotSimulated
+            };
+            return SimulationOutcome::new(Some(&evaluator.definition), Outcome::Skipped(reason));
         }
         Self::run_processor(evaluator, input, registry, limits)
     }
@@ -362,7 +366,7 @@ mod tests {
     const SKIPPED: &str = "evaluator_external_engine_skipped";
 
     /// Every engine type with its expected simulation reason code.
-    const ENGINE_CASES: [(&str, &str); 4] = [
+    const ENGINE_CASES: [(&str, &str); 5] = [
         (
             r#"{"type":"llm","connection":"remote","operation":"classify","prompt":"p"}"#,
             SKIPPED,
@@ -376,6 +380,10 @@ mod tests {
             SKIPPED,
         ),
         (r#"{"type":"passthrough"}"#, "evaluator_simulated"),
+        (
+            r#"{"type":"patronus","model":"tiger-guard","model_dir":"models/tiger"}"#,
+            "evaluator_local_engine_skipped",
+        ),
     ];
 
     fn remote_connection_state() -> EvaluatorState {

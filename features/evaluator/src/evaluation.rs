@@ -6,7 +6,7 @@ use wanaku_types::trace::{SpanCategory, SpanStatus};
 
 use crate::config::{EvaluationEngine, EvaluatorDef, LlmDef};
 use crate::schema::CompiledSchema;
-use crate::state::EvaluatorState;
+use crate::state::{ActiveSnapshot, EvaluatorState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvaluationError {
@@ -20,6 +20,7 @@ pub enum EvaluationError {
     Policy,
     DecisionUndefined,
     DecisionInvalid,
+    Inference,
     Internal,
 }
 
@@ -43,6 +44,7 @@ impl EvaluationError {
             Self::Policy => "evaluator_policy_error",
             Self::DecisionUndefined => "evaluator_decision_undefined",
             Self::DecisionInvalid => "evaluator_decision_invalid",
+            Self::Inference => "evaluator_patronus_inference_failed",
             Self::Internal => "evaluator_internal_error",
         }
     }
@@ -72,11 +74,24 @@ pub async fn execute(
     engine: &EvaluationEngine,
     context: &EvaluationContext<'_, '_>,
 ) -> Result<String, EvaluationError> {
+    execute_with_snapshot(evaluator, engine, &context.state.active_config(), context).await
+}
+
+pub(crate) async fn execute_with_snapshot(
+    evaluator: &EvaluatorDef,
+    engine: &EvaluationEngine,
+    snapshot: &ActiveSnapshot,
+    context: &EvaluationContext<'_, '_>,
+) -> Result<String, EvaluationError> {
     let start = std::time::Instant::now();
     let result = match engine {
         EvaluationEngine::Llm(def) => execute_llm(&evaluator.name, def, context).await,
         EvaluationEngine::TypesafeSystemOne(def) => execute_system_one(def, context).await,
         EvaluationEngine::Opa(def) => execute_opa(def, context).await,
+        EvaluationEngine::Patronus(def) => match snapshot.patronus(def) {
+            Some(runtime) => runtime.evaluate(def.threshold, context.arguments).await,
+            None => Err(EvaluationError::Inference),
+        },
         EvaluationEngine::Passthrough => passthrough_input(context.mcp),
     };
     if let Some(store) = context.metrics {
@@ -272,11 +287,12 @@ mod tests {
     async fn passthrough_returns_normalized_context_without_llm_connection() {
         let args = HashMap::from([("city".to_owned(), "Berlin".to_owned())]);
         let context = McpContext::new("tools/call", Some("weather"), &args, &[], &[]);
+        let state = EvaluatorState::new();
         let result = execute(
             &passthrough_evaluator(),
             &EvaluationEngine::Passthrough,
             &EvaluationContext {
-                state: &EvaluatorState::new(),
+                state: &state,
                 mcp: &context,
                 namespace: "default",
                 arguments: &serde_json::json!({ "city": "Berlin" }),

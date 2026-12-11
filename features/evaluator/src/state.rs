@@ -4,8 +4,12 @@ use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use wanaku_infra::metrics::MetricsStore;
 
-use crate::config::{EvaluatorDef, LlmConnection, OpaConnection, SystemOneConnection};
+use crate::config::{
+    EvaluationEngine, EvaluatorDef, LlmConnection, OpaConnection, PatronusDef, PatronusModel,
+    SystemOneConnection,
+};
 use crate::engine::CompiledEvaluator;
+use crate::engines::patronus::PatronusRuntime;
 use crate::revision::{
     RecordRevisionParams, Revision, RevisionError, RevisionOrigin, RevisionStore,
 };
@@ -13,17 +17,17 @@ use crate::runner::ProcessorRunner;
 use crate::schema::CompiledSchema;
 
 /// Immutable bundle of the runtime state derived from one evaluator
-/// configuration: the evaluator definitions, the compiled WASM modules, and
-/// the compiled result schemas.
+/// configuration: the evaluator definitions, compiled WASM modules, result
+/// schemas, and local inference sessions.
 ///
-/// All three are replaced together as a single `Arc` swap so that readers
+/// These are replaced together as a single `Arc` swap so that readers
 /// always observe a self-consistent configuration. A concurrent activation can
 /// never expose evaluator definitions from one revision alongside compiled
 /// modules or schemas from another.
 ///
 /// A request captures one snapshot at its start via
 /// [`EvaluatorState::active_config`] and resolves its evaluator definition,
-/// result schema, and WASM processor from that same snapshot. This guarantees a
+/// result schema, engine session, and WASM processor from that same snapshot. This guarantees a
 /// request never mixes artifacts from different revisions, even if an activation
 /// swaps in a new snapshot while the request awaits the LLM.
 #[derive(Default)]
@@ -34,9 +38,16 @@ pub struct ActiveSnapshot {
     evaluators: Vec<EvaluatorDef>,
     compiled: HashMap<PathBuf, Arc<CompiledEvaluator>>,
     schemas: HashMap<String, Arc<CompiledSchema>>,
+    patronus: PatronusSessions,
 }
 
 impl ActiveSnapshot {
+    pub(crate) fn patronus(&self, def: &PatronusDef) -> Option<Arc<PatronusRuntime>> {
+        self.patronus
+            .runtime(self.patronus.paths.get(&def.model_dir)?, def.model)
+            .cloned()
+    }
+
     /// Failures are limited to configured evaluators and belong to this revision.
     pub fn record_failure(&self, evaluator: &str) {
         if self.evaluators.iter().any(|entry| entry.name == evaluator) {
@@ -271,6 +282,7 @@ impl EvaluatorState {
     /// revision stays as it was recorded; the failure is an operational
     /// condition of this host, surfaced through logs rather than history.
     fn reinstall_active_revision(&self) {
+        let _activation = self.lock_activation();
         let Some(active) = self.revisions.active_revision() else {
             return;
         };
@@ -278,7 +290,7 @@ impl EvaluatorState {
         let prepared = self
             .validate_definitions(&active.evaluators)
             .map_err(|error| error.to_string())
-            .and_then(|()| compile_snapshot(&active.evaluators));
+            .and_then(|()| compile_snapshot(&active.evaluators, &self.active_config()));
         let mut snapshot = match prepared {
             Ok(snapshot) => snapshot,
             Err(error) => {
@@ -288,7 +300,6 @@ impl EvaluatorState {
             }
         };
         snapshot.revision_id = Some(revision_id);
-        let _activation = self.lock_activation();
         match self.active.write() {
             Ok(mut active) => {
                 self.update_metrics(&snapshot);
@@ -486,11 +497,8 @@ impl EvaluatorState {
     /// Validate, compile, and atomically activate a new evaluator
     /// configuration as a versioned revision.
     ///
-    /// Validation and compilation run without holding the activation lock
-    /// because they touch no shared state. The revision commit and the
-    /// snapshot installation run under the activation lock as a single
-    /// critical section, so revision metadata and the active snapshot are
-    /// always replaced together.
+    /// Serialize preparation and commit so each activation can reuse sessions
+    /// from the current snapshot. Requests keep using their existing snapshots.
     pub fn try_activate(
         &self,
         defs: Vec<EvaluatorDef>,
@@ -498,10 +506,13 @@ impl EvaluatorState {
         actor: Option<String>,
         expected_revision: Option<u64>,
     ) -> Result<Revision, RevisionError> {
-        self.try_active_config()
+        let _activation = self.lock_activation();
+        let active = self
+            .try_active_config()
             .map_err(|reason| RevisionError::ValidationFailed(reason.to_owned()))?;
         self.validate_definitions(&defs)?;
-        let prepared = compile_snapshot(&defs);
+        self.revisions.check_expected_revision(expected_revision)?;
+        let prepared = compile_snapshot(&defs, &active);
         let mut params = RecordRevisionParams {
             evaluators: defs,
             origin,
@@ -510,7 +521,6 @@ impl EvaluatorState {
             activate: true,
             failure_reason: None,
         };
-        let _activation = self.lock_activation();
         match prepared {
             Ok(snapshot) => self.commit_snapshot(snapshot, &params),
             Err(reason) => {
@@ -645,6 +655,7 @@ impl EvaluatorState {
             evaluators,
             compiled,
             schemas,
+            ..ActiveSnapshot::default()
         });
         let mut guard = self.active.write().map_err(|_| "runtime_unavailable")?;
         self.update_metrics(&snapshot);
@@ -683,12 +694,10 @@ impl EvaluatorState {
         let opa_clients = read_registry(&self.opa_clients, "OPA")?;
         for def in defs {
             match &def.engine {
-                crate::config::EvaluationEngine::Llm(llm)
-                    if !llm_connections.contains_key(&llm.connection) =>
-                {
+                EvaluationEngine::Llm(llm) if !llm_connections.contains_key(&llm.connection) => {
                     return Err(unknown_connection(&def.name, "llm", &llm.connection));
                 }
-                crate::config::EvaluationEngine::TypesafeSystemOne(system_one)
+                EvaluationEngine::TypesafeSystemOne(system_one)
                     if !system_one_connections.contains_key(&system_one.connection) =>
                 {
                     let connection = &system_one.connection;
@@ -698,9 +707,10 @@ impl EvaluatorState {
                         connection,
                     ));
                 }
-                crate::config::EvaluationEngine::Opa(opa) => {
+                EvaluationEngine::Opa(opa) => {
                     validate_opa_engine(&def.name, opa, &opa_clients)?;
                 }
+                EvaluationEngine::Patronus(patronus) => patronus.validate(&def.name)?,
                 _ => {}
             }
         }
@@ -737,7 +747,10 @@ fn validate_opa_engine(
     })
 }
 
-fn compile_snapshot(defs: &[EvaluatorDef]) -> Result<ActiveSnapshot, String> {
+fn compile_snapshot(
+    defs: &[EvaluatorDef],
+    active: &ActiveSnapshot,
+) -> Result<ActiveSnapshot, String> {
     let (compiled, wasm_errors) = compile_wasm_map_with_errors(defs);
     let (schemas, schema_errors) = try_compile_schemas(defs);
     let errors = collect_errors(wasm_errors, schema_errors);
@@ -745,11 +758,82 @@ fn compile_snapshot(defs: &[EvaluatorDef]) -> Result<ActiveSnapshot, String> {
         return Err(errors.join("; "));
     }
     Ok(ActiveSnapshot {
+        patronus: prepare_patronus(defs, active)?,
         evaluators: defs.to_vec(),
         compiled,
         schemas,
         ..ActiveSnapshot::default()
     })
+}
+
+#[derive(Default)]
+struct PatronusSessions {
+    /// Keep the configured paths for request lookup and for an active path that disappears.
+    paths: HashMap<PathBuf, PathBuf>,
+    /// Share the already verified session among all aliases of a directory.
+    runtimes: HashMap<PathBuf, Arc<PatronusRuntime>>,
+}
+
+impl PatronusSessions {
+    fn runtime(&self, directory: &Path, model: PatronusModel) -> Option<&Arc<PatronusRuntime>> {
+        self.runtimes
+            .get(directory)
+            .filter(|runtime| runtime.model == model)
+    }
+
+    fn resolve(&self, def: &PatronusDef) -> Result<PathBuf, String> {
+        match def.model_dir.canonicalize() {
+            Ok(directory) => Ok(directory),
+            Err(error) => self
+                .paths
+                .get(&def.model_dir)
+                .filter(|directory| {
+                    error.kind() == std::io::ErrorKind::NotFound
+                        && self.runtime(directory, def.model).is_some()
+                })
+                .cloned()
+                .ok_or_else(|| format!("failed to resolve Patronus model directory: {error}")),
+        }
+    }
+
+    fn prepare(&mut self, def: &PatronusDef, active: &Self) -> Result<(), String> {
+        use std::collections::hash_map::Entry;
+
+        let directory = active.resolve(def)?;
+        match self.runtimes.entry(directory.clone()) {
+            Entry::Occupied(entry) if entry.get().model != def.model => {
+                return Err("Patronus model directory is shared across different models".to_owned());
+            }
+            Entry::Occupied(_) => {}
+            Entry::Vacant(entry) => {
+                let runtime = match active.runtime(&directory, def.model) {
+                    Some(runtime) => Arc::clone(runtime),
+                    None => Arc::new(PatronusRuntime::load(&PatronusDef {
+                        model_dir: directory.clone(),
+                        ..def.clone()
+                    })?),
+                };
+                entry.insert(runtime);
+            }
+        }
+        self.paths.insert(def.model_dir.clone(), directory);
+        Ok(())
+    }
+}
+
+fn prepare_patronus(
+    defs: &[EvaluatorDef],
+    active: &ActiveSnapshot,
+) -> Result<PatronusSessions, String> {
+    let mut sessions = PatronusSessions::default();
+    for evaluator in defs {
+        if let EvaluationEngine::Patronus(def) = &evaluator.engine {
+            sessions
+                .prepare(def, &active.patronus)
+                .map_err(|error| format!("evaluator '{}': {error}", evaluator.name))?;
+        }
+    }
+    Ok(sessions)
 }
 
 /// Best-effort WASM compilation, silently dropping any module that fails.

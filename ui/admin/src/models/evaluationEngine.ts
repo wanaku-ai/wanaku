@@ -7,6 +7,7 @@
  */
 import type { LlmDef } from "./llmDef";
 import type { OpaDef } from "./opaDef";
+import type { PatronusDef } from "./patronusDef";
 import type { SystemOneDef } from "./systemOneDef";
 
 /**
@@ -21,6 +22,9 @@ export type EvaluationEngine =
     })
   | (OpaDef & {
       type: "opa";
+    })
+  | (PatronusDef & {
+      type: "patronus";
     })
   | {
       type: "passthrough";

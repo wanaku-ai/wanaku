@@ -259,9 +259,10 @@ async fn run_engine(
     let mcp = request.mcp_context(audit.method);
     Span::instrument(
         trace,
-        crate::evaluation::execute(
+        crate::evaluation::execute_with_snapshot(
             &selected.evaluator,
             &selected.evaluator.engine,
+            &selected.config,
             &crate::evaluation::EvaluationContext {
                 state: &selected.state,
                 mcp: &mcp,
@@ -855,9 +856,14 @@ fn protected_routing_metadata(key: &str) -> bool {
 }
 
 #[cfg(test)]
+#[path = "../tests/support/filter_context.rs"]
+mod test_context;
+
+#[cfg(test)]
 mod tests {
     #[path = "scope_tests.rs"]
     mod scope_tests;
+    use super::test_context::make_filter_context;
     use super::*;
     use crate::engine::EvaluatorExecutionError;
     use crate::evaluation::EvaluationError;
@@ -867,66 +873,6 @@ mod tests {
     use wanaku_types::registry::ToolRegistry;
     static EMPTY_SCOPE: std::sync::LazyLock<AuthorizedScope> =
         std::sync::LazyLock::new(AuthorizedScope::default);
-    static TEST_ID_GENERATOR: std::sync::LazyLock<praxis_core::id::IdGenerator> =
-        std::sync::LazyLock::new(|| praxis_core::id::IdGenerator::with_seed(0));
-    #[expect(
-        clippy::too_many_lines,
-        reason = "Praxis test context requires every field explicitly"
-    )]
-    fn make_filter_context(req: &Request) -> HttpFilterContext<'_> {
-        HttpFilterContext {
-            buffered_request_body: None,
-            body_done_indices: Vec::new(),
-            branch_iterations: std::collections::HashMap::new(),
-            client_addr: None,
-            cluster: None,
-            current_filter_id: None,
-            downstream_tls: false,
-            extensions: praxis_filter::RequestExtensions::default(),
-            executed_branch_filters: Vec::new(),
-            executed_filter_indices: Vec::new(),
-            extra_request_headers: Vec::new(),
-            request_headers_to_remove: Vec::new(),
-            request_headers_to_set: Vec::new(),
-            filter_metadata: std::collections::HashMap::new(),
-            prior_pre_read_mutations: Vec::new(),
-            pre_read_mutations: Vec::new(),
-            structured_metadata: std::collections::HashMap::new(),
-            filter_results: std::collections::HashMap::new(),
-            filter_state: std::collections::HashMap::new(),
-            grpc_completion: None,
-            health_registry: None,
-            hedge_policy: None,
-            id_generator: &TEST_ID_GENERATOR,
-            kv_stores: None,
-            session_stores: None,
-            metrics_route: None,
-            peer_identity: None,
-            subrequest_client: None,
-            subrequest_response_mode: praxis_filter::SubRequestResponseMode::Buffered,
-            request: req,
-            request_body_bytes: 0,
-            request_body_mode: praxis_filter::BodyMode::Stream,
-            request_start: std::time::Instant::now(),
-            response_body_bytes: 0,
-            response_body_mode: praxis_filter::BodyMode::Stream,
-            response_header: None,
-            response_headers_modified: false,
-            upstream_reached: false,
-            rewritten_path: None,
-            selected_endpoint_index: None,
-            attempted_endpoints: Vec::new(),
-            retry_policy: None,
-            route_retry_policy: None,
-            cluster_retry_state: None,
-            cluster_retry_state_released: false,
-            endpoint_reselector: None,
-            pinned_endpoint_address: None,
-            time_source: &praxis_core::time::SystemTimeSource,
-            upstream: None,
-        }
-    }
-
     fn test_filter() -> EvaluatorFilter {
         EvaluatorFilter {
             max_body_bytes: 1024,
@@ -1929,7 +1875,7 @@ mod tests {
     }
 
     /// Every engine type with its expected external execution capability.
-    const ENGINE_CASES: [(&str, bool); 4] = [
+    const ENGINE_CASES: [(&str, bool); 5] = [
         (
             r#"{"type":"llm","connection":"remote","operation":"classify","prompt":"t"}"#,
             true,
@@ -1943,6 +1889,10 @@ mod tests {
             true,
         ),
         (r#"{"type":"passthrough"}"#, false),
+        (
+            r#"{"type":"patronus","model":"wolf-defender","model_dir":"models/wolf"}"#,
+            false,
+        ),
     ];
 
     /// Run one `tools/call` request without a registry extension. An executed
@@ -2004,6 +1954,71 @@ mod tests {
                     "engine {engine} with {mode:?}/{audit_level:?}"
                 );
             }
+        }
+    }
+
+    async fn patronus_result(
+        state: &EvaluatorState,
+        posture: GovernancePosture,
+    ) -> (FilterAction, AuditEvent) {
+        let request = request();
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.set_metadata(wanaku_types::NAMESPACE_METADATA_KEY, "finance");
+        ctx.extensions.insert(GovernanceConfig {
+            default: posture,
+            ..GovernanceConfig::default()
+        });
+        ctx.extensions.insert(state.clone());
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        let store = InMemoryAuditStore::new(10);
+        ctx.extensions
+            .insert(AuditHandle::new(std::sync::Arc::new(store.clone())));
+        let action = EvaluatorFilter {
+            max_body_bytes: 1024,
+        }
+        .handle_body(&mut ctx, &mut None)
+        .await
+        .unwrap();
+        let event = store
+            .query(&wanaku_types::audit::AuditQuery::default())
+            .events
+            .remove(0);
+        (action, event)
+    }
+
+    #[tokio::test]
+    async fn patronus_inference_failure_follows_governance() {
+        let state = EvaluatorState::new();
+        let wasm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
+        // The test helper seeds the definition without a runtime, simulating an
+        // engine that cannot supply a decision. The processor would pass if run.
+        state.load_evaluators(vec![crate::config::EvaluatorDef {
+            name: "patronus".to_owned(),
+            trigger: crate::config::TriggerDef {
+                method: wanaku_types::TOOLS_CALL.to_owned(),
+                namespace: Some("finance".to_owned()),
+            },
+            engine: EvaluationEngine::Patronus(crate::config::PatronusDef {
+                model: crate::config::PatronusModel::WolfDefender,
+                model_dir: "missing".into(),
+                threshold: 0.5,
+            }),
+            processor: crate::config::ProcessorRef { path: wasm },
+        }]);
+        for failure in [FailureBehavior::Deny, FailureBehavior::Allow] {
+            let posture = GovernancePosture {
+                on_failure: failure,
+                ..GovernancePosture::default()
+            };
+            let (action, event) = Box::pin(patronus_result(&state, posture)).await;
+            assert_eq!(
+                matches!(action, FilterAction::Continue),
+                failure == FailureBehavior::Allow
+            );
+            assert_eq!(event.reason_code, "evaluator_patronus_inference_failed");
+            assert!(event.attributes["processor_outcome"].is_null());
         }
     }
 

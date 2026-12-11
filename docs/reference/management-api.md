@@ -455,6 +455,9 @@ The default MCP and inference chains include the `wanaku_conversation_trace` fil
 | `GET` | `/api/v1/evaluators/status` | Get runtime readiness, revision, safe reason code, and effective posture. The optional `namespace` query parameter defaults to `default`. |
 | `PUT` | `/api/v1/evaluators` | Replace evaluator definitions. The body uses the `evaluators` configuration schema. |
 | `GET` | `/api/v1/evaluators/llm-connections` | List configured LLM connection names only, never the model, URL, or credential. Connections are config-only. Set them in `wanaku.yaml`, not through this API. |
+| `POST` | `/api/v1/evaluators/patronus/models/{model}/install` | Download and install a pinned Patronus model and tokenizer on the router. |
+| `GET` | `/api/v1/evaluators/patronus/downloads` | Read the live router-side download setting. |
+| `PUT` | `/api/v1/evaluators/patronus/downloads` | Apply a router-side download setting. Send `{"enabled": false}` to disable downloads. |
 | `GET` | `/api/v1/evaluators/revisions` | List evaluator revision metadata. |
 | `GET` | `/api/v1/evaluators/revisions/active` | Get the active evaluator revision. |
 | `GET` | `/api/v1/evaluators/revisions/{id}` | Get one evaluator revision. |
@@ -463,6 +466,8 @@ The default MCP and inference chains include the `wanaku_conversation_trace` fil
 The `PUT /api/v1/evaluators` body is `{"evaluators": [...], "expected_revision": N}`. `expected_revision` is optional. Unknown keys return `400`. A revision mismatch returns `409`. A configuration that does not validate or compile returns `422`, and the active revision does not change. See [Update Evaluators](../govern/evaluators.md#update-evaluators-hot-reload) for an example.
 
 The `activate` body is optional. To prevent a lost update, send `{"expected_revision": N}`. A mismatch returns `409`.
+
+For a Patronus install, use `wolf-defender` or `tiger-guard` as `{model}`. The request has no body. A successful response contains `data.model_dir`. Use that value in the evaluator configuration. A disabled router returns `403`. A concurrent install returns `409`. A download, verification, or storage error returns `502`. Save the evaluator separately to create a revision. See [Patronus Protect](../govern/evaluator-engines.md#patronus-protect) for storage settings.
 
 See [Evaluator Engine](../govern/evaluators.md) for the evaluator configuration schema.
 

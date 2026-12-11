@@ -57,6 +57,8 @@ pub enum Skip {
     ExternalEvaluationDisabled,
     /// Simulation does not call external engines, so the result is unknown.
     ExternalEngineNotSimulated,
+    /// The local engine does not support offline simulation.
+    LocalEngineNotSimulated,
 }
 
 /// The result of evaluator selection and execution, before the posture applies.
@@ -151,6 +153,7 @@ impl Outcome {
             Self::Skipped(Skip::Disabled) => "disabled",
             Self::Skipped(Skip::ExternalEvaluationDisabled) => "external_evaluation_disabled",
             Self::Skipped(Skip::ExternalEngineNotSimulated) => "external_engine_skipped",
+            Self::Skipped(Skip::LocalEngineNotSimulated) => "local_engine_skipped",
             Self::Evaluated { .. } => "evaluated",
         }
     }

@@ -26,9 +26,10 @@ use praxis_filter::{FilterRegistry, PipelineExtension, RequestExtensions};
 use wanaku_types::feature::{Feature, HttpContext};
 
 use crate::config::EvaluatorsConfig;
+use crate::engines::patronus::install as patronus_install;
 use crate::routes::{
     EvaluatorRoute, handle_activate_revision, handle_active_revision, handle_get_revision,
-    handle_list_evaluators, handle_list_llm_connections, handle_list_revisions,
+    handle_list_evaluators, handle_list_llm_connections, handle_list_revisions, handle_status,
     handle_update_evaluators, resolve_evaluator_route,
 };
 use crate::state::EvaluatorState;
@@ -37,6 +38,7 @@ pub struct EvaluatorFeature {
     state: EvaluatorState,
     audit: Option<wanaku_types::audit::AuditHandle>,
     governance: wanaku_types::governance::GovernanceConfig,
+    patronus_downloads: std::sync::atomic::AtomicBool,
     startup_deny: std::sync::atomic::AtomicBool,
 }
 
@@ -48,6 +50,10 @@ impl EvaluatorFeature {
                 .with_processor_runner(crate::runner::ProcessorRunner::from_env()),
             audit: None,
             governance: wanaku_types::governance::GovernanceConfig::default(),
+            patronus_downloads: std::sync::atomic::AtomicBool::new(
+                std::env::var_os("WANAKU_PATRONUS_DOWNLOADS_ENABLED")
+                    .is_none_or(|value| value == "true"),
+            ),
             startup_deny: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -192,20 +198,26 @@ impl Feature for EvaluatorFeature {
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = resolve_evaluator_route(ctx.method, ctx.path);
         let administrative_operation = administrative_operation(&route);
+        let downloads = &self.patronus_downloads;
         let response = match route {
-            EvaluatorRoute::Status => {
-                crate::routes::handle_status(&self.state, &self.governance, ctx.query)
+            EvaluatorRoute::GetPatronusDownloads => patronus_install::settings(downloads),
+            EvaluatorRoute::UpdatePatronusDownloads => {
+                patronus_install::update(downloads, ctx.body.unwrap_or(""))
             }
+            EvaluatorRoute::InstallPatronusModel(model) => {
+                patronus_install::handle(model, downloads).await
+            }
+            EvaluatorRoute::Status => handle_status(&self.state, &self.governance, ctx.query),
             EvaluatorRoute::ListEvaluators => handle_list_evaluators(&self.state),
             EvaluatorRoute::UpdateEvaluators => {
-                handle_update_evaluators(&self.state, ctx.body.unwrap_or(""))
+                handle_update_evaluators(&self.state, ctx.body.unwrap_or("")).await
             }
             EvaluatorRoute::ListLlmConnections => handle_list_llm_connections(&self.state),
             EvaluatorRoute::ListRevisions => handle_list_revisions(&self.state),
             EvaluatorRoute::ActiveRevision => handle_active_revision(&self.state),
             EvaluatorRoute::GetRevision(id) => handle_get_revision(&self.state, id),
             EvaluatorRoute::ActivateRevision(id) => {
-                handle_activate_revision(&self.state, id, ctx.body.unwrap_or(""))
+                handle_activate_revision(&self.state, id, ctx.body.unwrap_or("")).await
             }
             EvaluatorRoute::NotFound => return None,
         };
@@ -264,6 +276,8 @@ impl Feature for EvaluatorFeature {
 
 const fn administrative_operation(route: &EvaluatorRoute) -> Option<&'static str> {
     match route {
+        EvaluatorRoute::UpdatePatronusDownloads => Some("evaluator.patronus.downloads.update"),
+        EvaluatorRoute::InstallPatronusModel(_) => Some("evaluator.patronus.install"),
         EvaluatorRoute::UpdateEvaluators => Some("evaluator.update"),
         EvaluatorRoute::ActivateRevision(_) => Some("evaluator.revision.activate"),
         _ => None,
@@ -465,5 +479,63 @@ mod audit_tests {
         assert_eq!(events.events[0].correlation_id, "request-42");
         assert_eq!(events.events[0].stream_id, "request-42");
         assert!(events.events[0].actor.is_none());
+    }
+}
+
+#[cfg(test)]
+mod patronus_download_tests {
+    use super::EvaluatorFeature;
+    use http::{HeaderMap, Response, StatusCode};
+    use wanaku_types::feature::{Feature, HttpContext};
+
+    const SETTINGS: &str = "/api/v1/evaluators/patronus/downloads";
+    const INSTALL: &str = "/api/v1/evaluators/patronus/models/wolf-defender/install";
+
+    async fn request(
+        feature: &EvaluatorFeature,
+        method: &str,
+        path: &str,
+        body: Option<&str>,
+    ) -> Response<Vec<u8>> {
+        feature
+            .handle_route(&HttpContext::new(
+                method,
+                path,
+                None,
+                body,
+                &HeaderMap::new(),
+            ))
+            .await
+            .unwrap()
+    }
+
+    fn assert_setting(response: &Response<Vec<u8>>, enabled: bool) {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(body["data"]["enabled"], enabled);
+    }
+
+    #[tokio::test]
+    async fn management_can_disable_and_enable_patronus_downloads() {
+        let feature = EvaluatorFeature::new();
+        assert_setting(
+            &request(&feature, "PUT", SETTINGS, Some(r#"{"enabled":false}"#)).await,
+            false,
+        );
+        let invalid = request(&feature, "PUT", SETTINGS, Some(r#"{"enabled":"true"}"#)).await;
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+        assert_setting(&request(&feature, "GET", SETTINGS, None).await, false);
+        assert_eq!(
+            request(&feature, "POST", INSTALL, None).await.status(),
+            StatusCode::FORBIDDEN
+        );
+
+        assert_setting(
+            &request(&feature, "PUT", SETTINGS, Some(r#"{"enabled":true}"#)).await,
+            true,
+        );
+        assert_setting(&request(&feature, "GET", SETTINGS, None).await, true);
+        assert!(feature.state().active_config().revision_id.is_none());
     }
 }

@@ -1,5 +1,6 @@
 import {
   ActionableNotification,
+  Button,
   InlineNotification,
   Modal,
   Select,
@@ -7,20 +8,28 @@ import {
   Stack,
   TextArea,
   TextInput,
+  Toggle,
 } from '@carbon/react';
 import React, { useState } from 'react';
-import { EvaluatorDef } from '../../hooks/api/use-evaluators';
+import { ApiError } from '../../custom-fetch';
+import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
 import type {
   EvaluationEngine,
   LlmDef,
   LlmOperation,
   OpaDef,
+  PatronusModel,
   SystemOneDef,
   SystemOneState,
 } from '../../models';
+import { usePatronusDownloads } from './use-patronus-downloads';
 
-type EngineType = 'llm' | 'passthrough' | 'typesafe-system-one' | 'opa';
+type EngineType = EvaluationEngine['type'];
 
+type InstallStatus = 'installing' | 'installed' | { error: string };
+
+const errorMessage = (error: unknown, fallback: string) =>
+  error instanceof Error ? error.message : fallback;
 const getLlmConfiguration = (evaluator?: EvaluatorDef): LlmDef | undefined =>
   evaluator?.engine?.type === 'llm' ? evaluator.engine : undefined;
 
@@ -147,18 +156,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const llmConfiguration = getLlmConfiguration(evaluator);
   const systemOneConfiguration = getSystemOneConfiguration(evaluator);
   const opaConfiguration = getOpaConfiguration(evaluator);
+  const patronusConfiguration =
+    evaluator?.engine?.type === 'patronus' ? evaluator.engine : undefined;
   const [name, setName] = useState(evaluator?.name || '');
   const [triggerMethod, setTriggerMethod] = useState(evaluator?.trigger.method || 'tools/call');
   const [triggerNamespace, setTriggerNamespace] = useState(evaluator?.trigger.namespace || '');
-  const [engineType, setEngineType] = useState<EngineType>(
-    evaluator?.engine?.type === 'passthrough'
-      ? 'passthrough'
-      : evaluator?.engine?.type === 'typesafe-system-one'
-        ? 'typesafe-system-one'
-        : evaluator?.engine?.type === 'opa'
-          ? 'opa'
-          : 'llm',
-  );
+  const [engineType, setEngineType] = useState<EngineType>(evaluator?.engine?.type ?? 'llm');
   const [llmOperation, setLlmOperation] = useState<LlmOperation>(
     llmConfiguration?.operation || 'classify',
   );
@@ -186,6 +189,16 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   );
   const [opaConnection, setOpaConnection] = useState(opaConfiguration?.connection || '');
   const [opaDecisionPath, setOpaDecisionPath] = useState(opaConfiguration?.decision_path || '');
+  const [patronusModel, setPatronusModel] = useState<PatronusModel>(
+    patronusConfiguration?.model ?? 'wolf-defender',
+  );
+  const [patronusModelDir, setPatronusModelDir] = useState(patronusConfiguration?.model_dir ?? '');
+  const [installStatus, setInstallStatus] = useState<InstallStatus>();
+  const installing = installStatus === 'installing';
+  const downloads = usePatronusDownloads(engineType === 'patronus');
+  const [patronusThreshold, setPatronusThreshold] = useState(
+    patronusConfiguration?.threshold?.toString() ?? '',
+  );
   const [processorPath, setProcessorPath] = useState(evaluator?.processor.path || '');
 
   const trimmedName = name.trim();
@@ -194,6 +207,21 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const hasIncompleteNoulCriteria =
     Boolean(noulTrueCriteria.trim()) !== Boolean(noulFalseCriteria.trim());
   const isDecisionPathValid = DECISION_PATH_PATTERN.test(opaDecisionPath.trim());
+  const threshold = patronusThreshold === '' ? undefined : Number(patronusThreshold);
+  const isThresholdValid = threshold === undefined || (threshold >= 0 && threshold <= 1);
+
+  const handleInstallModel = async () => {
+    setInstallStatus('installing');
+    try {
+      setPatronusModelDir(await installModel(patronusModel));
+      setInstallStatus('installed');
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 403) {
+        downloads.disable();
+      }
+      setInstallStatus({ error: errorMessage(error, 'Installation failed') });
+    }
+  };
 
   const handleSubmit = () => {
     const engine: EvaluationEngine =
@@ -224,7 +252,14 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 connection: opaConnection.trim(),
                 decision_path: opaDecisionPath.trim(),
               }
-            : { type: 'passthrough' };
+            : engineType === 'patronus'
+              ? {
+                  type: 'patronus',
+                  model: patronusModel,
+                  model_dir: patronusModelDir.trim(),
+                  threshold,
+                }
+              : { type: 'passthrough' };
 
     onSubmit({
       name: trimmedName,
@@ -255,7 +290,8 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
         noulId.trim() &&
         noulInstructions.trim() &&
         !hasIncompleteNoulCriteria) ||
-      (engineType === 'opa' && opaConnection.trim() && isDecisionPathValid)) &&
+      (engineType === 'opa' && opaConnection.trim() && isDecisionPathValid) ||
+      (engineType === 'patronus' && patronusModelDir.trim() && isThresholdValid)) &&
     processorPath.trim();
 
   return (
@@ -266,7 +302,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       secondaryButtonText="Cancel"
       onRequestClose={onRequestClose}
       onRequestSubmit={handleSubmit}
-      primaryButtonDisabled={!isValid}
+      primaryButtonDisabled={!isValid || installing}
       size="lg"
     >
       <Stack gap={5}>
@@ -336,14 +372,17 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           id="evaluator-engine"
           labelText="Evaluation Engine"
           value={engineType}
-          onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-            setEngineType(e.target.value as EngineType)
-          }
+          disabled={installing || downloads.changing}
+          onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
+            setEngineType(e.target.value as EngineType);
+            downloads.reset();
+          }}
           helperText="Select how the evaluator produces input for the processor"
         >
           <SelectItem value="llm" text="LLM" />
           <SelectItem value="typesafe-system-one" text="TypeSafe System One" />
           <SelectItem value="opa" text="Open Policy Agent" />
+          <SelectItem value="patronus" text="Patronus Protect" />
           <SelectItem value="passthrough" text="Passthrough" />
         </Select>
 
@@ -438,6 +477,93 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               invalidText="Use path segments of letters, digits, and underscores separated by /"
               helperText="Wanaku queries POST /v1/data/<decision path>"
               required
+            />
+          </>
+        )}
+
+        {engineType === 'patronus' && (
+          <>
+            <Select
+              id="patronus-model"
+              labelText="Model"
+              value={patronusModel}
+              disabled={installing}
+              onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
+                setPatronusModel(e.target.value as PatronusModel);
+                setPatronusModelDir('');
+                setInstallStatus(undefined);
+              }}
+            >
+              <SelectItem value="wolf-defender" text="Wolf Defender Small" />
+              <SelectItem value="tiger-guard" text="Tiger Guard Small" />
+            </Select>
+            <Toggle
+              id="patronus-downloads"
+              labelText="Allow router model downloads"
+              toggled={downloads.enabled === true}
+              disabled={downloads.enabled === undefined || downloads.changing}
+              onToggle={(enabled) => {
+                if (!installing) setInstallStatus(undefined);
+                void downloads.update(enabled);
+              }}
+            />
+            {downloads.error && (
+              <>
+                <InlineNotification
+                  kind="error"
+                  title="Download setting unavailable"
+                  subtitle={downloads.error}
+                  hideCloseButton
+                />
+                <Button kind="ghost" size="sm" onClick={downloads.reload}>
+                  Reload download setting
+                </Button>
+              </>
+            )}
+            <Button
+              kind="tertiary"
+              size="sm"
+              onClick={handleInstallModel}
+              disabled={!downloads.enabled || downloads.changing || installing}
+            >
+              {installing ? 'Installing model…' : 'Install model on router'}
+            </Button>
+            {installStatus === 'installed' && (
+              <InlineNotification kind="success" title="Model installed" hideCloseButton />
+            )}
+            {typeof installStatus === 'object' && (
+              <InlineNotification
+                kind="error"
+                title="Model installation failed"
+                subtitle={installStatus.error}
+                hideCloseButton
+              />
+            )}
+            <TextInput
+              id="patronus-model-dir"
+              labelText="Model Directory"
+              value={patronusModelDir}
+              disabled={installing}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setPatronusModelDir(e.target.value)
+              }
+              helperText="Install the model or enter a router directory with model.onnx and tokenizer.json"
+              required
+            />
+            <TextInput
+              id="patronus-threshold"
+              type="number"
+              min={0}
+              max={1}
+              step="any"
+              labelText="Threshold (optional)"
+              value={patronusThreshold}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
+                setPatronusThreshold(e.target.value)
+              }
+              invalid={!isThresholdValid}
+              invalidText="Enter a number between 0 and 1"
+              helperText="Defaults to 0.5"
             />
           </>
         )}

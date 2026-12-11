@@ -285,13 +285,17 @@ impl RevisionStore {
             .ok_or(RevisionError::NotFound(source_id))?
             .evaluators;
 
-        // Verify the optimistic concurrency precondition before the caller
-        // tries to activate.
+        self.check_expected_revision(expected_revision)?;
+        Ok(defs)
+    }
+
+    pub(crate) fn check_expected_revision(
+        &self,
+        expected_revision: Option<RevisionId>,
+    ) -> Result<(), RevisionError> {
         self.history
             .check_concurrency(expected_revision)
-            .map_err(RevisionError::from)?;
-
-        Ok(defs)
+            .map_err(RevisionError::from)
     }
 }
 
