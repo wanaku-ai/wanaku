@@ -150,6 +150,7 @@ LABEL org.opencontainers.image.source="https://github.com/wanaku-ai/wanaku" \
 #   3. Not set fsGroup / runAsUser in the image — let OpenShift assign them.
 RUN microdnf install -y ca-certificates libstdc++ \
     && microdnf clean all \
+    && install -d -m 0755 /usr/share/licenses/wanaku \
     && mkdir -p /etc/wanaku /data/registry /data/evaluators \
     && chown -R 0:0 /etc/wanaku /data \
     && chmod -R g=u  /etc/wanaku /data
