@@ -35,6 +35,7 @@ const EvaluatorsPage: React.FC = () => {
 
   const evaluators = active?.evaluators ?? [];
   const activeRef = useRef(active);
+  const historyRequest = useRef(0);
   activeRef.current = active;
 
   const {
@@ -46,29 +47,39 @@ const EvaluatorsPage: React.FC = () => {
     listLlmConnections,
   } = useEvaluators();
 
-  const fetchRevisions = useCallback(
-    async (mode: 'all' | 'history' | 'reload' = 'all') => {
-      try {
-        const [activeState, metadata] = await Promise.all([
-          mode === 'history' ? undefined : getActiveRevision(),
-          listRevisions(),
-        ]);
-        if (mode === 'reload' && activeState?.state !== 'active') return false;
-        const details = await Promise.all(metadata.map(({ id }) => getRevision(id)));
-        if (activeState) {
-          const latest = activeState.state === 'active' ? activeState.revision : undefined;
-          activeRef.current = latest;
-          setActive(latest);
-          setHasLoaded(true);
-        }
+  const fetchHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
+    try {
+      const metadata = await listRevisions();
+      const details = await Promise.all(metadata.map(({ id }) => getRevision(id)));
+      if (request === historyRequest.current) {
         setRevisions(details);
-        return true;
+      }
+    } catch (error) {
+      if (request === historyRequest.current) {
+        setErrorMessage(messageOf(error, 'Failed to load evaluator revision history'));
+      }
+    }
+  }, [listRevisions, getRevision, setErrorMessage]);
+
+  const fetchRevisions = useCallback(
+    async (mode: 'all' | 'reload' = 'all') => {
+      const history = fetchHistory();
+      try {
+        const activeState = await getActiveRevision();
+        if (mode === 'reload' && activeState.state !== 'active') return false;
+        const latest = activeState.state === 'active' ? activeState.revision : undefined;
+        activeRef.current = latest;
+        setActive(latest);
+        setHasLoaded(true);
       } catch (error) {
         setErrorMessage(messageOf(error, 'Failed to load evaluators'));
         return false;
       }
+      if (mode === 'all') await history;
+      return true;
     },
-    [getActiveRevision, listRevisions, getRevision, setErrorMessage],
+    [getActiveRevision, fetchHistory, setErrorMessage],
   );
 
   const fetchConnections = useCallback(async () => {
@@ -121,7 +132,7 @@ const EvaluatorsPage: React.FC = () => {
         message: messageOf(error, 'Failed to save evaluators'),
       });
       // A rejected configuration is recorded as a rejected revision.
-      if (kind === 'validation') await fetchRevisions('history');
+      if (kind === 'validation') await fetchHistory();
     } finally {
       setIsMutating(false);
     }

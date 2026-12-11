@@ -234,6 +234,14 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
 
   const current = latestEvaluator ?? evaluator;
   const currentEngineType = current?.engine?.type ?? 'llm';
+  if (
+    engineDraft &&
+    latestEvaluator?.engine.type === engineDraft.type &&
+    engineDraft.source !== latestEvaluator
+  ) {
+    // Remember the latest compatible engine in case a later revision switches engines.
+    setEngineDraft({ ...engineDraft, source: latestEvaluator, baseType: engineDraft.type });
+  }
   const engineType = engineDraft?.type ?? currentEngineType;
   const engineConflict = Boolean(
     engineDraft && engineDraft.baseType !== currentEngineType && engineType !== currentEngineType,
