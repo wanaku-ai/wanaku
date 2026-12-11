@@ -339,7 +339,20 @@ To install offline, download both pinned files and put them in a server director
 
 The engine applies softmax to the two logits. The `score` is the probability of class 1. Set `threshold` between 0 and 1, inclusive. The default is 0.5. If the score exceeds the threshold, `label` is the class 1 label and `allow` is false. Otherwise, `label` is the class 0 label and `allow` is true.
 
-The processor receives JSON such as `{"label":"INJECTION","score":0.95,"allow":false}` in `ctx.llmResult`. The example processor in `actions/js-examples/patronus-block.js` proposes pass for `allow: true` and block otherwise. Build it with the [JavaScript action instructions](../extend/evaluator-actions-js.md#step-5-compile-to-wasm), then set `processor.path` to the compiled file. The namespace governance posture determines whether Wanaku enforces the processor's proposed action.
+The processor receives JSON such as `{"label":"INJECTION","score":0.95,"allow":false}` in `ctx.llmResult`. The example processor in `actions/js-examples/patronus-block.js` proposes pass for `allow: true` and block otherwise. The namespace governance posture determines whether Wanaku enforces the processor's proposed action.
+
+Run these commands from the repository root to build the example processor.
+
+```bash
+mkdir -p actions/dist
+npx @bytecodealliance/jco componentize actions/js-examples/patronus-block.js \
+  --wit features/evaluator/wit/evaluator.wit \
+  --world-name evaluator-action \
+  --disable all \
+  -o actions/dist/patronus-block.wasm
+```
+
+Set `processor.path` to the path of the compiled file on the Wanaku server. If Wanaku runs from the repository root, use `actions/dist/patronus-block.wasm`. The examples below use `/wasm/patronus-block.wasm`.
 
 ```yaml
 evaluators:
