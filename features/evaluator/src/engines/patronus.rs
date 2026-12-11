@@ -226,12 +226,6 @@ fn read_artifact(path: &Path, size: usize, digest: &str) -> Result<Vec<u8>, Stri
 }
 
 fn load_session(model: &[u8]) -> Result<Session, String> {
-    let library = std::env::var_os("ORT_DYLIB_PATH")
-        .filter(|path| !path.is_empty())
-        .ok_or("set ORT_DYLIB_PATH to the ONNX Runtime shared library")?;
-    ort::init_from(library)
-        .map_err(|error| format!("failed to load ONNX Runtime: {error}"))?
-        .commit();
     let session = Session::builder()
         .and_then(|builder| builder.with_intra_threads(1).map_err(Into::into))
         .and_then(|mut builder| builder.commit_from_memory(model))

@@ -23,7 +23,6 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 jsonschema = { version = "0.64", default-features = false }
-ort = { version = "=2.0.0-rc.12", default-features = false, features = ["load-dynamic", "api-24"] }
 tokenizers = { version = "0.22", default-features = false, features = ["fancy-regex"] }
 praxis-filter = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
@@ -40,6 +39,13 @@ wasmtime-wasi = "49"
 wanaku-infra = { workspace = true }
 wanaku-types = { workspace = true }
 wanaku-filters = { workspace = true }
+
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-24", "download-binaries", "tls-native"] }
+
+# Use the ONNX Runtime 1.23.2 dylib for Intel macOS, which has no 1.24 prebuilt archive.
+[target.'cfg(all(target_os = "macos", target_arch = "x86_64"))'.dependencies]
+ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "api-23"] }
 
 [dev-dependencies]
 praxis-ai-filters = { workspace = true }
