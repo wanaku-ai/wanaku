@@ -10,6 +10,7 @@ on:
       - Cargo.lock
       - Cargo.toml
       - Containerfile
+      - ONNX-Runtime-LICENSE
       - features/evaluator/**
       - server/src/default.yaml
       - tests/patronus/**
@@ -45,5 +46,7 @@ jobs:
             wanaku-patronus-smoke)
           trap 'docker logs "$container"; docker rm -f "$container"' EXIT
           docker exec "$container" sh -c 'test -z "${ORT_DYLIB_PATH+x}"'
+          docker exec "$container" cat /usr/share/licenses/wanaku/ONNX-Runtime-LICENSE |
+            cmp ONNX-Runtime-LICENSE -
           bash tests/patronus/smoke.sh http://127.0.0.1:8080 http://127.0.0.1:8081/default/mcp \
             /etc/wanaku/processor.wat
