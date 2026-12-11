@@ -148,7 +148,7 @@ LABEL org.opencontainers.image.source="https://github.com/wanaku-ai/wanaku" \
 #   1. Not hard-code a UID — OpenShift injects one at runtime.
 #   2. Grant group-write (GID 0) access to every directory the process writes.
 #   3. Not set fsGroup / runAsUser in the image — let OpenShift assign them.
-RUN microdnf install -y ca-certificates \
+RUN microdnf install -y ca-certificates libstdc++ \
     && microdnf clean all \
     && mkdir -p /etc/wanaku /data/registry /data/evaluators \
     && chown -R 0:0 /etc/wanaku /data \
