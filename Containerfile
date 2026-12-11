@@ -162,6 +162,8 @@ COPY --from=actions-builder --chown=root:root --chmod=0444 /out/*.wasm /data/eva
 
 COPY --from=builder --chown=root:root --chmod=0555 \
     /usr/local/bin/wanaku-server /usr/local/bin/wanaku-server
+COPY --chown=root:root --chmod=0444 \
+    ONNX-Runtime-LICENSE /usr/share/licenses/wanaku/ONNX-Runtime-LICENSE
 
 # Non-zero UID satisfies "must not run as root" policies; GID 0 is the
 # OpenShift-compatible group.  The actual UID is overridden at runtime.
