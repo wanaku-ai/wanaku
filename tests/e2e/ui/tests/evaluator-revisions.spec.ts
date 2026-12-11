@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import { EvaluatorsPage } from '../pages/evaluators.page';
-import { mockEvaluators, type RevisionEntry } from '../helpers/evaluator-mock';
+import { mockEvaluators, type EvaluatorMockState, type RevisionEntry } from '../helpers/evaluator-mock';
 import { evaluatorRevision, llmEvaluatorData } from '../helpers/test-data';
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? 'http://localhost:8080';
@@ -208,9 +208,31 @@ test.describe('Evaluator revisions', () => {
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
     await expect(save).toBeDisabled();
     expect(updateRequests).toHaveLength(1);
+    const history = evaluators.revisionHistory();
+    await expect(history).toContainText('Revision 4');
 
-    await loadLatest.click();
-    await expect(evaluators.activeRevision()).toContainText('Revision 4');
+    let releaseHistory!: () => void;
+    const historyFailure = new Promise<void>((resolve) => {
+      releaseHistory = resolve;
+    });
+    await page.route(
+      '**/api/v1/evaluators/revisions/2',
+      async (route) => {
+        await historyFailure;
+        await route.fulfill({ status: 503, json: { error: 'Revision details unavailable' } });
+      },
+      { times: 1 },
+    );
+    try {
+      await loadLatest.click();
+      await expect(evaluators.activeRevision()).toContainText('Revision 4');
+      await expect(save).toBeEnabled();
+    } finally {
+      releaseHistory();
+    }
+    await expect(evaluators.errorNotification()).toContainText('Revision details unavailable');
+    await expect(history).toContainText('Revision 2');
+    await expect(history).toContainText('Revision 4');
     await expect(modal.locator('#processor-path')).toHaveValue('actions/edited.wasm');
     await expect(modal.getByRole('combobox', { name: 'LLM Operation' })).toHaveValue(
       concurrentLlm.engine.operation,
@@ -230,6 +252,84 @@ test.describe('Evaluator revisions', () => {
     });
     await expect(evaluators.evaluatorRow('extra')).toBeVisible();
     await expect(evaluators.activeRevision()).toContainText('Revision 5');
+    await expect(history).toContainText('Revision 5');
+  });
+
+  test('keeps the latest LLM fields with local edits after two consecutive conflicts', async ({
+    page,
+  }) => {
+    const llm = llmEvaluatorData();
+    const latestLlm = {
+      ...llm,
+      engine: {
+        ...llm.engine,
+        connection: 'latest-llm',
+        result_schema: { type: 'boolean' },
+      },
+    };
+    const opa = {
+      ...llm,
+      engine: { type: 'opa', connection: 'remote-opa', decision_path: 'policy/allow' },
+    };
+    const promptDraft = 'Use the operator’s edited prompt.';
+    const editedLlm = { ...latestLlm, engine: { ...latestLlm.engine, prompt: promptDraft } };
+    const current = { ...active, evaluators: [llm] };
+    const firstReload = { revision: evaluatorRevision({ id: 4 }), evaluators: [latestLlm] };
+    const secondReload = { revision: evaluatorRevision({ id: 5 }), evaluators: [opa] };
+    const saved = { revision: evaluatorRevision({ id: 6 }), evaluators: [editedLlm] };
+    const { updateRequests } = await mockEvaluators(page, {
+      revisions: [current],
+      activeId: 2,
+      connections: [llm.engine.connection, latestLlm.engine.connection],
+      updates: [
+        ...[firstReload, secondReload].map((revision) => ({
+          status: 409,
+          json: { error: 'The active revision has changed.' },
+          apply: (state: EvaluatorMockState) => {
+            state.revisions.push(revision);
+            state.activeId = revision.revision.id;
+          },
+        })),
+        {
+          json: { data: saved },
+          apply: (state) => {
+            state.revisions.push(saved);
+            state.activeId = saved.revision.id;
+          },
+        },
+      ],
+    });
+    await evaluators.goto();
+    await evaluators.editEvaluator(llm.name);
+
+    const modal = evaluators.modal();
+    const prompt = modal.getByRole('textbox', { name: 'LLM Prompt' });
+    const loadLatest = modal.getByRole('button', { name: 'Load latest revision' });
+    await prompt.fill(promptDraft);
+    await evaluators.clickModalPrimary();
+    await loadLatest.click();
+    await expect(evaluators.activeRevision()).toContainText('Revision 4');
+    await expect(evaluators.connectionSelect()).toHaveValue(latestLlm.engine.connection);
+    await expect(evaluators.resultSchemaInput()).toHaveValue(
+      JSON.stringify(latestLlm.engine.result_schema, null, 2),
+    );
+
+    await evaluators.clickModalPrimary();
+    await loadLatest.click();
+    await expect(evaluators.activeRevision()).toContainText('Revision 5');
+    await modal.getByRole('button', { name: 'Keep my engine edits' }).click();
+    await expect(prompt).toHaveValue(promptDraft);
+    await expect(evaluators.connectionSelect()).toHaveValue(latestLlm.engine.connection);
+    await expect(evaluators.resultSchemaInput()).toHaveValue(
+      JSON.stringify(latestLlm.engine.result_schema, null, 2),
+    );
+    await evaluators.submitModal();
+
+    expect(updateRequests).toEqual([
+      { expected_revision: 2, evaluators: [{ ...llm, engine: { ...llm.engine, prompt: promptDraft } }] },
+      { expected_revision: 4, evaluators: [editedLlm] },
+      { expected_revision: 5, evaluators: [editedLlm] },
+    ]);
   });
 
   for (const choice of [undefined, 'Use latest engine', 'Keep my engine edits'] as const) {
