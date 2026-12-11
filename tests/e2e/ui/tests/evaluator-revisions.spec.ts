@@ -238,11 +238,19 @@ test.describe('Evaluator revisions', () => {
     }) => {
       const llm = llmEvaluatorData();
       const current = { ...active, evaluators: [llm] };
+      const remoteEngine = choice
+        ? { type: 'opa' as const, connection: 'remote-opa', decision_path: 'policy/allow' }
+        : {
+            type: 'patronus' as const,
+            model: 'tiger-guard',
+            model_dir: '/models/remote',
+            threshold: 0.7,
+          };
       const replacement = {
         ...llm,
         trigger: { method: 'resources/read', namespace: 'remote-namespace' },
         processor: { path: 'actions/remote.wasm' },
-        engine: { type: 'opa', connection: 'remote-opa', decision_path: 'policy/allow' },
+        engine: remoteEngine,
       };
       const concurrent = { revision: evaluatorRevision({ id: 4 }), evaluators: [replacement] };
       const keepLocalEngine = choice === 'Keep my engine edits';
@@ -301,12 +309,16 @@ test.describe('Evaluator revisions', () => {
         await expect(save).toBeDisabled();
         await modal.getByRole('button', { name: choice }).click();
       }
-      await expect(engine).toHaveValue(keepLocalEngine ? 'llm' : 'opa');
+      await expect(engine).toHaveValue(keepLocalEngine ? 'llm' : remoteEngine.type);
       if (keepLocalEngine) {
         await expect(prompt).toHaveValue(localEngine.prompt);
+      } else if (remoteEngine.type === 'patronus') {
+        await expect(modal.getByLabel('Model', { exact: true })).toHaveValue(remoteEngine.model);
+        await expect(modal.getByLabel('Model Directory')).toHaveValue(remoteEngine.model_dir);
+        await expect(modal.getByLabel('Threshold (optional)')).toHaveValue('0.7');
       } else {
-        await expect(evaluators.opaConnectionInput()).toHaveValue(replacement.engine.connection);
-        await expect(evaluators.opaDecisionPathInput()).toHaveValue(replacement.engine.decision_path);
+        await expect(evaluators.opaConnectionInput()).toHaveValue(remoteEngine.connection);
+        await expect(evaluators.opaDecisionPathInput()).toHaveValue(remoteEngine.decision_path);
       }
       await expect(modal.getByRole('combobox', { name: 'Trigger Method' })).toHaveValue(
         replacement.trigger.method,

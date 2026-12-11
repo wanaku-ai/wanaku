@@ -691,7 +691,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               kind="tertiary"
               size="sm"
               onClick={handleInstallModel}
-              disabled={!downloads.enabled || downloads.changing || installing}
+              disabled={busy || !downloads.enabled || downloads.changing || installing}
             >
               {installing ? 'Installing model…' : 'Install model on router'}
             </Button>
