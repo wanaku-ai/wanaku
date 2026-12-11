@@ -2,9 +2,15 @@ import { test, expect } from '@playwright/test';
 import { EvaluatorsPage } from '../pages/evaluators.page';
 import { ApiHelper } from '../helpers/api-helpers';
 import { mockEvaluators } from '../helpers/evaluator-mock';
-import { evaluatorData, evaluatorRevision, opaEvaluatorData } from '../helpers/test-data';
+import {
+  evaluatorData,
+  evaluatorRevision,
+  llmEvaluatorData,
+  opaEvaluatorData,
+} from '../helpers/test-data';
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? 'http://localhost:8080';
+const rawJSON = (JSON as typeof JSON & { rawJSON: (text: string) => object }).rawJSON;
 
 test.describe('Evaluators', () => {
   let evaluators: EvaluatorsPage;
@@ -54,6 +60,236 @@ test.describe('Evaluators', () => {
     } finally {
       await api.setEvaluators(original);
     }
+  });
+
+  test('preserves an existing result schema and saves a formatted schema edit', async ({ page }) => {
+    const evaluator = llmEvaluatorData();
+    const schemaInput = evaluators.resultSchemaInput();
+    const initialSchema = evaluator.engine.result_schema;
+    const updatedSchema = { ...initialSchema, additionalProperties: false };
+    const edited = { ...evaluator, engine: { ...evaluator.engine, prompt: 'Check the request.' } };
+    const updated = { ...edited, engine: { ...edited.engine, result_schema: updatedSchema } };
+    const booleanSchema = { ...updated, engine: { ...updated.engine, result_schema: false } };
+    const cleared = { ...booleanSchema, engine: { ...booleanSchema.engine, result_schema: undefined } };
+    const first = { revision: evaluatorRevision({ id: 1 }), evaluators: [evaluator] };
+    const second = { revision: evaluatorRevision({ id: 2 }), evaluators: [edited] };
+    const third = { revision: evaluatorRevision({ id: 3 }), evaluators: [updated] };
+    const fourth = { revision: evaluatorRevision({ id: 4 }), evaluators: [booleanSchema] };
+    const fifth = { revision: evaluatorRevision({ id: 5 }), evaluators: [cleared] };
+    const { updateRequests } = await mockEvaluators(page, {
+      revisions: [first],
+      activeId: 1,
+      updates: [second, third, fourth, fifth].map((revision) => ({
+        json: { data: revision },
+        apply: (state) => {
+          state.revisions.push(revision);
+          state.activeId = revision.revision.id;
+        },
+      })),
+    });
+    await evaluators.goto();
+
+    const row = evaluators.evaluatorRow(evaluator.name);
+    await row.getByRole('button', { name: 'View details', exact: true }).click();
+    await expect(row.getByText(evaluator.processor.path, { exact: true })).toBeVisible();
+    await expect(row.getByText(JSON.stringify(initialSchema, null, 2), { exact: true })).toBeVisible();
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(JSON.stringify(initialSchema, null, 2));
+    await evaluators.modal().getByRole('textbox', { name: 'LLM Prompt' }).fill(edited.engine.prompt);
+    await evaluators.submitModal();
+
+    await evaluators.editEvaluator(evaluator.name);
+    await schemaInput.fill(JSON.stringify(updatedSchema));
+    await evaluators.modal().getByRole('button', { name: 'Format JSON' }).click();
+    await expect(schemaInput).toHaveValue(JSON.stringify(updatedSchema, null, 2));
+    await evaluators.submitModal();
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(JSON.stringify(updatedSchema, null, 2));
+    await schemaInput.fill('false');
+    await evaluators.submitModal();
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue('false');
+    await schemaInput.clear();
+    await evaluators.submitModal();
+    expect(updateRequests).toEqual([
+      { expected_revision: 1, evaluators: [edited] },
+      { expected_revision: 2, evaluators: [updated] },
+      { expected_revision: 3, evaluators: [booleanSchema] },
+      { expected_revision: 4, evaluators: [cleared] },
+    ]);
+    expect(updateRequests[3]).not.toHaveProperty('evaluators.0.engine.result_schema');
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue('');
+  });
+
+  test('round trips exact JSON Schema numbers through formatting and saving', async ({ page }) => {
+    const integer = '9007199254740993';
+    const originalFraction = '0.12345678901234567890123456789';
+    const editedFraction = '0.12345678901234567890123456788';
+    const evaluator = llmEvaluatorData();
+    const schemas = [originalFraction, editedFraction].map((fraction) => ({
+      enum: [rawJSON(integer), rawJSON(fraction)],
+    }));
+    const updatedPrompt = 'Check the exact result.';
+    const revisions = [schemas[0], ...schemas].map((schema, index) => ({
+      revision: evaluatorRevision({ id: index + 1 }),
+      evaluators: [
+        {
+          ...evaluator,
+          engine: {
+            ...evaluator.engine,
+            prompt: index === 0 ? evaluator.engine.prompt : updatedPrompt,
+            result_schema: schema,
+          },
+        },
+      ],
+    }));
+    await mockEvaluators(page, {
+      revisions: [revisions[0]],
+      activeId: 1,
+      updates: revisions.slice(1).map((revision) => ({
+        json: { data: revision },
+        apply: (state) => {
+          state.revisions.push(revision);
+          state.activeId = revision.revision.id;
+        },
+      })),
+    });
+    const updateBodies: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'PUT' && new URL(request.url()).pathname === '/api/v1/evaluators') {
+        updateBodies.push(request.postData() ?? '');
+      }
+    });
+    await evaluators.goto();
+
+    const schemaInput = evaluators.resultSchemaInput();
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(JSON.stringify(schemas[0], null, 2));
+    await evaluators.modal().getByRole('textbox', { name: 'LLM Prompt' }).fill(updatedPrompt);
+    await evaluators.submitModal();
+
+    await evaluators.editEvaluator(evaluator.name);
+    await schemaInput.fill(`{"enum":[${integer},${editedFraction}]}`);
+    await evaluators.modal().getByRole('button', { name: 'Format JSON' }).click();
+    const formatted = JSON.stringify(schemas[1], null, 2);
+    await expect(schemaInput).toHaveValue(formatted);
+
+    await evaluators.submitModal();
+    expect(updateBodies).toHaveLength(2);
+    expect(updateBodies[0].replace(/\s/g, '')).toContain(
+      `"result_schema":{"enum":[${integer},${originalFraction}]}`,
+    );
+    expect(updateBodies[1].replace(/\s/g, '')).toContain(
+      `"result_schema":{"enum":[${integer},${editedFraction}]}`,
+    );
+
+    await evaluators.editEvaluator(evaluator.name);
+    await expect(schemaInput).toHaveValue(formatted);
+  });
+
+  test('stores exact schema numbers in active and historical API revisions', async ({ request }) => {
+    const url = `${routerUrl}/api/v1/evaluators`;
+    const active = await request.get(`${url}/revisions/active`);
+    await expect(active).toBeOK();
+    const previousId = (await active.json()).data.revision.id;
+    const integer = '9007199254740993';
+    const fraction = '0.12345678901234567890123456789';
+    const evaluator = llmEvaluatorData();
+    const update = await request.put(url, {
+      headers: { 'Content-Type': 'application/json' },
+      data: JSON.stringify({
+        expected_revision: previousId,
+        evaluators: [
+          {
+            ...evaluator,
+            engine: {
+              ...evaluator.engine,
+              result_schema: { enum: [rawJSON(integer), rawJSON(fraction)] },
+            },
+          },
+        ],
+      }),
+    });
+    await expect(update).toBeOK();
+    const savedId = (await update.json()).data.revision.id;
+    const expectedSchema = `"result_schema":{"enum":[${integer},${fraction}]}`;
+    try {
+      expect(await update.text()).toContain(expectedSchema);
+      const response = await request.get(`${url}/revisions/active`);
+      await expect(response).toBeOK();
+      expect(await response.text()).toContain(expectedSchema);
+    } finally {
+      const restored = await request.post(`${url}/revisions/${previousId}/activate`, {
+        data: { expected_revision: savedId },
+      });
+      await expect(restored).toBeOK();
+    }
+    const historical = await request.get(`${url}/revisions/${savedId}`);
+    await expect(historical).toBeOK();
+    expect((await historical.json()).data.revision.status).toBe('superseded');
+    expect(await historical.text()).toContain(expectedSchema);
+  });
+
+  test('shows JSON and schema errors beside the editor and disables saving', async ({ page }) => {
+    const evaluator = llmEvaluatorData();
+    const { updateRequests } = await mockEvaluators(page, { revisions: [] });
+    await evaluators.goto();
+    await evaluators.clickAddEvaluator();
+    const modal = evaluators.modal();
+    const submit = modal.getByRole('button', { name: 'Add', exact: true });
+    const schemaInput = evaluators.resultSchemaInput();
+    await modal.getByRole('textbox', { name: 'Name', exact: true }).fill(evaluator.name);
+    await modal.getByRole('textbox', { name: 'LLM Prompt' }).fill(evaluator.engine.prompt);
+    await evaluators.connectionSelect().selectOption(evaluator.engine.connection);
+    await modal.getByRole('textbox', { name: 'Processor Path' }).fill(evaluator.processor.path);
+    await expect(submit).toBeEnabled();
+
+    await schemaInput.fill('{');
+    await expect(schemaInput).toHaveAttribute('aria-invalid', 'true');
+    await expect(schemaInput).toHaveAccessibleErrorMessage(/Invalid JSON\./);
+    await expect(submit).toBeDisabled();
+
+    await schemaInput.fill('{"type":"invalid"}');
+    await expect(schemaInput).toHaveAccessibleErrorMessage(/Invalid JSON Schema/);
+    await expect(submit).toBeDisabled();
+    expect(updateRequests).toEqual([]);
+
+    await schemaInput.fill(JSON.stringify(evaluator.engine.result_schema));
+    await expect(submit).toBeEnabled();
+  });
+
+  test('shows a server schema rejection beside the editor and keeps the draft', async ({ page }) => {
+    const evaluator = llmEvaluatorData();
+    const revision = { revision: evaluatorRevision({ id: 1 }), evaluators: [evaluator] };
+    await mockEvaluators(page, {
+      revisions: [revision],
+      activeId: 1,
+      updates: [
+        {
+          status: 422,
+          json: {
+            error: `configuration rejected: evaluator '${evaluator.name}': result schema compilation failed`,
+          },
+        },
+      ],
+    });
+    await evaluators.goto();
+    await evaluators.editEvaluator(evaluator.name);
+
+    const schema = '{"$ref":"#/$defs/missing"}';
+    const schemaInput = evaluators.resultSchemaInput();
+    await schemaInput.fill(schema);
+    await evaluators.clickModalPrimary();
+
+    await expect(schemaInput).toHaveAccessibleErrorMessage(/The server could not compile this schema/);
+    await expect(evaluators.modal()).not.toContainText('The server rejected the configuration');
+    await expect(schemaInput).toHaveValue(schema);
+    await schemaInput.fill('{}');
+    await expect(schemaInput).not.toHaveAccessibleErrorMessage(/The server could not compile this schema/);
   });
 
   test('TypeSafe System One engine displays Noul configuration', async () => {

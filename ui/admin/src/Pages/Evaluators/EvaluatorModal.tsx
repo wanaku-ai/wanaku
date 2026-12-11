@@ -10,9 +10,10 @@ import {
   TextInput,
   Toggle,
 } from '@carbon/react';
-import React, { useState } from 'react';
 import { ApiError } from '../../custom-fetch';
 import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
+import { stringify } from 'lossless-json';
+import React, { useMemo, useState } from 'react';
 import type {
   EvaluationEngine,
   LlmDef,
@@ -23,8 +24,32 @@ import type {
   SystemOneState,
 } from '../../models';
 import { usePatronusDownloads } from './use-patronus-downloads';
+import { parseResultSchema } from './result-schema';
 
 type EngineType = EvaluationEngine['type'];
+
+interface EngineDraft {
+  type: EngineType;
+  baseType: EngineType;
+  source?: EvaluatorDef;
+  operation?: LlmOperation;
+  prompt?: string;
+  schema?: string;
+  llmConnection?: string;
+  systemOneConnection?: string;
+  systemOneState?: SystemOneState;
+  noulId?: string;
+  noulInstructions?: string;
+  noulTrueCriteria?: string;
+  noulFalseCriteria?: string;
+  opaConnection?: string;
+  opaDecisionPath?: string;
+  patronusModel?: PatronusModel;
+  patronusModelDir?: string;
+  patronusThreshold?: string;
+}
+
+const stringField = (value: unknown) => (typeof value === 'string' ? value : '');
 
 type InstallStatus = 'installing' | 'installed' | { error: string };
 
@@ -41,6 +66,12 @@ const getOpaConfiguration = (evaluator?: EvaluatorDef): OpaDef | undefined =>
 
 const DECISION_PATH_PATTERN = /^[A-Za-z0-9_]+(\/[A-Za-z0-9_]+)*$/;
 
+const LLM_OPERATION_HELP: Record<LlmOperation, string> = {
+  classify: 'Ask the LLM to choose a label for the request.',
+  filter: 'Ask the LLM to return structured data from the available tools.',
+  augment: 'Ask the LLM to enrich the prompt with additional information.',
+};
+
 /** Why the last save failed. `conflict` is a stale revision and `validation` is a rejection. */
 export interface SaveFailure {
   kind: 'conflict' | 'validation' | 'other';
@@ -49,10 +80,12 @@ export interface SaveFailure {
 
 interface EvaluatorModalProps {
   evaluator?: EvaluatorDef;
+  latestEvaluator?: EvaluatorDef;
   existingNames: string[];
   connections: string[];
   /** The failure of the last save. The modal keeps the edits when a save fails. */
   failure?: SaveFailure;
+  busy: boolean;
   /** Loads the latest active revision. The edits in this modal stay in place. */
   onReloadLatest: () => void;
   onRequestClose: () => void;
@@ -73,6 +106,43 @@ interface SystemOneFieldsProps {
   onTrueCriteriaChange: (value: string) => void;
   onFalseCriteriaChange: (value: string) => void;
 }
+
+interface ResultSchemaFieldProps {
+  text: string;
+  value: unknown;
+  error?: string;
+  onChange: (text: string) => void;
+}
+
+const ResultSchemaField: React.FC<ResultSchemaFieldProps> = ({ text, value, error, onChange }) => (
+  <Stack gap={3}>
+    <TextArea
+      id="llm-result-schema"
+      labelText="Result Schema (optional)"
+      helperText="Validate the LLM output against this JSON Schema. Clear the field to remove the schema."
+      value={text}
+      onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => onChange(e.target.value)}
+      invalid={Boolean(error)}
+      invalidText={error}
+      spellCheck={false}
+      rows={6}
+    />
+    <div>
+      <Button
+        kind="tertiary"
+        size="sm"
+        type="button"
+        disabled={value === undefined}
+        onClick={() => {
+          const formatted = stringify(value, null, 2);
+          if (formatted !== undefined && formatted !== text) onChange(formatted);
+        }}
+      >
+        Format JSON
+      </Button>
+    </div>
+  </Stack>
+);
 
 const SystemOneFields: React.FC<SystemOneFieldsProps> = ({
   connection,
@@ -146,62 +216,78 @@ const SystemOneFields: React.FC<SystemOneFieldsProps> = ({
 
 export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   evaluator,
+  latestEvaluator,
   existingNames,
   connections,
   failure,
+  busy,
   onReloadLatest,
   onRequestClose,
   onSubmit,
 }) => {
-  const llmConfiguration = getLlmConfiguration(evaluator);
-  const systemOneConfiguration = getSystemOneConfiguration(evaluator);
-  const opaConfiguration = getOpaConfiguration(evaluator);
+  const [name, setName] = useState(evaluator?.name ?? '');
+  const [triggerMethodDraft, setTriggerMethod] = useState<string>();
+  const [triggerNamespaceDraft, setTriggerNamespace] = useState<string>();
+  const [processorPathDraft, setProcessorPath] = useState<string>();
+  const [engineDraft, setEngineDraft] = useState<EngineDraft>();
+  const [submittedSchemaText, setSubmittedSchemaText] = useState<string>();
+
+  const current = latestEvaluator ?? evaluator;
+  const currentEngineType = current?.engine?.type ?? 'llm';
+  if (
+    engineDraft &&
+    latestEvaluator?.engine.type === engineDraft.type &&
+    engineDraft.source !== latestEvaluator
+  ) {
+    // Remember the latest compatible engine in case a later revision switches engines.
+    setEngineDraft({ ...engineDraft, source: latestEvaluator, baseType: engineDraft.type });
+  }
+  const engineType = engineDraft?.type ?? currentEngineType;
+  const engineConflict = Boolean(
+    engineDraft && engineDraft.baseType !== currentEngineType && engineType !== currentEngineType,
+  );
+  const engineSource = engineType === currentEngineType ? current : engineDraft?.source;
+  const llmConfiguration = getLlmConfiguration(engineSource);
+  const systemOneConfiguration = getSystemOneConfiguration(engineSource);
+  const opaConfiguration = getOpaConfiguration(engineSource);
+  const triggerMethod = triggerMethodDraft ?? current?.trigger.method ?? 'tools/call';
+  const triggerNamespace = triggerNamespaceDraft ?? current?.trigger.namespace ?? '';
+  const processorPath = processorPathDraft ?? current?.processor.path ?? '';
+  const systemOneConnection =
+    engineDraft?.systemOneConnection ?? systemOneConfiguration?.connection ?? '';
+  const systemOneState = engineDraft?.systemOneState ?? systemOneConfiguration?.state ?? 'context';
+  const noulId = engineDraft?.noulId ?? systemOneConfiguration?.noul.id ?? 'is_safe';
+  const noulInstructions =
+    engineDraft?.noulInstructions ?? stringField(systemOneConfiguration?.noul.instructions);
+  const noulTrueCriteria =
+    engineDraft?.noulTrueCriteria ?? stringField(systemOneConfiguration?.noul.criteria?.true);
+  const noulFalseCriteria =
+    engineDraft?.noulFalseCriteria ?? stringField(systemOneConfiguration?.noul.criteria?.false);
+  const opaConnection = engineDraft?.opaConnection ?? opaConfiguration?.connection ?? '';
+  const opaDecisionPath = engineDraft?.opaDecisionPath ?? opaConfiguration?.decision_path ?? '';
   const patronusConfiguration =
-    evaluator?.engine?.type === 'patronus' ? evaluator.engine : undefined;
-  const [name, setName] = useState(evaluator?.name || '');
-  const [triggerMethod, setTriggerMethod] = useState(evaluator?.trigger.method || 'tools/call');
-  const [triggerNamespace, setTriggerNamespace] = useState(evaluator?.trigger.namespace || '');
-  const [engineType, setEngineType] = useState<EngineType>(evaluator?.engine?.type ?? 'llm');
-  const [llmOperation, setLlmOperation] = useState<LlmOperation>(
-    llmConfiguration?.operation || 'classify',
-  );
-  const [llmPrompt, setLlmPrompt] = useState(llmConfiguration?.prompt || '');
-  const [llmConnection, setLlmConnection] = useState(llmConfiguration?.connection || '');
-  const [systemOneConnection, setSystemOneConnection] = useState(
-    systemOneConfiguration?.connection || '',
-  );
-  const [systemOneState, setSystemOneState] = useState(systemOneConfiguration?.state || 'context');
-  const [noulId, setNoulId] = useState(systemOneConfiguration?.noul.id || 'is_safe');
-  const [noulInstructions, setNoulInstructions] = useState(
-    typeof systemOneConfiguration?.noul.instructions === 'string'
-      ? systemOneConfiguration.noul.instructions
-      : '',
-  );
-  const [noulTrueCriteria, setNoulTrueCriteria] = useState(
-    typeof systemOneConfiguration?.noul.criteria?.true === 'string'
-      ? systemOneConfiguration.noul.criteria.true
-      : '',
-  );
-  const [noulFalseCriteria, setNoulFalseCriteria] = useState(
-    typeof systemOneConfiguration?.noul.criteria?.false === 'string'
-      ? systemOneConfiguration.noul.criteria.false
-      : '',
-  );
-  const [opaConnection, setOpaConnection] = useState(opaConfiguration?.connection || '');
-  const [opaDecisionPath, setOpaDecisionPath] = useState(opaConfiguration?.decision_path || '');
-  const [patronusModel, setPatronusModel] = useState<PatronusModel>(
-    patronusConfiguration?.model ?? 'wolf-defender',
-  );
-  const [patronusModelDir, setPatronusModelDir] = useState(patronusConfiguration?.model_dir ?? '');
+    engineSource?.engine.type === 'patronus' ? engineSource.engine : undefined;
+  const patronusModel =
+    engineDraft?.patronusModel ?? patronusConfiguration?.model ?? 'wolf-defender';
+  const patronusModelDir = engineDraft?.patronusModelDir ?? patronusConfiguration?.model_dir ?? '';
+  const patronusThreshold =
+    engineDraft?.patronusThreshold ?? patronusConfiguration?.threshold?.toString() ?? '';
   const [installStatus, setInstallStatus] = useState<InstallStatus>();
   const installing = installStatus === 'installing';
   const downloads = usePatronusDownloads(engineType === 'patronus');
-  const [patronusThreshold, setPatronusThreshold] = useState(
-    patronusConfiguration?.threshold?.toString() ?? '',
-  );
-  const [processorPath, setProcessorPath] = useState(evaluator?.processor.path || '');
+  const wasRemoved = Boolean(evaluator && !latestEvaluator);
 
-  const trimmedName = name.trim();
+  const editEngine = (patch: Partial<EngineDraft>) => {
+    setEngineDraft((draft) => ({
+      type: engineType,
+      baseType: currentEngineType,
+      source: current,
+      ...draft,
+      ...patch,
+    }));
+  };
+
+  const trimmedName = evaluator?.name ?? name.trim();
   const isDuplicate = !evaluator && existingNames.includes(trimmedName);
   const hasNoulCriteria = Boolean(noulTrueCriteria.trim() && noulFalseCriteria.trim());
   const hasIncompleteNoulCriteria =
@@ -213,7 +299,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const handleInstallModel = async () => {
     setInstallStatus('installing');
     try {
-      setPatronusModelDir(await installModel(patronusModel));
+      editEngine({ patronusModelDir: await installModel(patronusModel) });
       setInstallStatus('installed');
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
@@ -222,54 +308,80 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       setInstallStatus({ error: errorMessage(error, 'Installation failed') });
     }
   };
+  const llmOperation = engineDraft?.operation ?? llmConfiguration?.operation ?? 'classify';
+  const llmPrompt = engineDraft?.prompt ?? llmConfiguration?.prompt ?? '';
+  const llmConnection = engineDraft?.llmConnection ?? llmConfiguration?.connection ?? '';
+  const savedSchema = llmConfiguration?.result_schema;
+  const schemaText =
+    engineDraft?.schema ?? (savedSchema == null ? '' : (stringify(savedSchema, null, 2) ?? ''));
+  const parsedSchema = useMemo(
+    () => (engineType === 'llm' ? parseResultSchema(schemaText) : {}),
+    [engineType, schemaText],
+  );
+  const validationMessage = failure?.kind === 'validation' ? failure.message : '';
+  const schemaCompilationError = `evaluator '${trimmedName}': result schema compilation failed`;
+  const schemaError = engineType === 'llm' && validationMessage.includes(schemaCompilationError);
+  const isOnlySchemaError =
+    schemaError && validationMessage === `configuration rejected: ${schemaCompilationError}`;
+  const serverSchemaError =
+    schemaError && schemaText === submittedSchemaText
+      ? 'Invalid JSON Schema. The server could not compile this schema. Check its keywords and references.'
+      : undefined;
+
+  const criteriaEdited =
+    engineDraft?.noulTrueCriteria !== undefined || engineDraft?.noulFalseCriteria !== undefined;
+  const editedCriteria = hasNoulCriteria
+    ? { true: noulTrueCriteria.trim(), false: noulFalseCriteria.trim() }
+    : undefined;
+  const engineOptions: Record<EngineType, EvaluationEngine> = {
+    llm: {
+      type: 'llm',
+      operation: llmOperation,
+      prompt: llmPrompt,
+      connection: llmConnection,
+      result_schema: engineDraft?.schema === undefined ? savedSchema : parsedSchema.value,
+    },
+    'typesafe-system-one': {
+      type: 'typesafe-system-one',
+      connection: engineDraft?.systemOneConnection?.trim() ?? systemOneConnection,
+      state: systemOneState,
+      noul: {
+        id: engineDraft?.noulId?.trim() ?? noulId,
+        instructions:
+          engineDraft?.noulInstructions?.trim() ?? systemOneConfiguration?.noul.instructions ?? '',
+        criteria: criteriaEdited ? editedCriteria : systemOneConfiguration?.noul.criteria,
+      },
+    },
+    opa: {
+      type: 'opa',
+      connection: engineDraft?.opaConnection?.trim() ?? opaConnection,
+      decision_path: engineDraft?.opaDecisionPath?.trim() ?? opaDecisionPath,
+    },
+    patronus: {
+      type: 'patronus',
+      model: patronusModel,
+      model_dir: patronusModelDir.trim(),
+      threshold,
+    },
+    passthrough: { type: 'passthrough' },
+  };
 
   const handleSubmit = () => {
-    const engine: EvaluationEngine =
-      engineType === 'llm'
-        ? {
-            type: 'llm',
-            operation: llmOperation,
-            prompt: llmPrompt,
-            connection: llmConnection,
-            result_schema: llmConfiguration?.result_schema,
-          }
-        : engineType === 'typesafe-system-one'
-          ? {
-              type: 'typesafe-system-one',
-              connection: systemOneConnection.trim(),
-              state: systemOneState,
-              noul: {
-                id: noulId.trim(),
-                instructions: noulInstructions.trim(),
-                criteria: hasNoulCriteria
-                  ? { true: noulTrueCriteria.trim(), false: noulFalseCriteria.trim() }
-                  : undefined,
-              },
-            }
-          : engineType === 'opa'
-            ? {
-                type: 'opa',
-                connection: opaConnection.trim(),
-                decision_path: opaDecisionPath.trim(),
-              }
-            : engineType === 'patronus'
-              ? {
-                  type: 'patronus',
-                  model: patronusModel,
-                  model_dir: patronusModelDir.trim(),
-                  threshold,
-                }
-              : { type: 'passthrough' };
+    if (!isValid) return;
+    setSubmittedSchemaText(schemaText);
 
     onSubmit({
       name: trimmedName,
       trigger: {
         method: triggerMethod,
-        namespace: triggerNamespace.trim() || undefined,
+        namespace:
+          triggerNamespaceDraft === undefined
+            ? current?.trigger.namespace
+            : triggerNamespace.trim() || undefined,
       },
-      engine,
+      engine: (!engineDraft && current?.engine) || engineOptions[engineType],
       processor: {
-        path: processorPath.trim(),
+        path: processorPathDraft === undefined ? processorPath : processorPath.trim(),
       },
     });
   };
@@ -280,11 +392,17 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       : undefined;
 
   const isValid =
+    !busy &&
+    !installing &&
+    !wasRemoved &&
+    !engineConflict &&
+    failure?.kind !== 'conflict' &&
     trimmedName &&
     !isDuplicate &&
     triggerMethod &&
-    (engineType === 'passthrough' ||
-      (engineType === 'llm' && llmPrompt.trim() && llmConnection) ||
+    ((!engineDraft && current && engineType !== 'llm') ||
+      engineType === 'passthrough' ||
+      (engineType === 'llm' && llmPrompt.trim() && llmConnection && !parsedSchema.error) ||
       (engineType === 'typesafe-system-one' &&
         systemOneConnection.trim() &&
         noulId.trim() &&
@@ -302,7 +420,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       secondaryButtonText="Cancel"
       onRequestClose={onRequestClose}
       onRequestSubmit={handleSubmit}
-      primaryButtonDisabled={!isValid || installing}
+      primaryButtonDisabled={!isValid}
       size="lg"
     >
       <Stack gap={5}>
@@ -315,10 +433,55 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
             hideCloseButton
             inline
             actionButtonLabel="Load latest revision"
-            onActionButtonClick={onReloadLatest}
+            onActionButtonClick={() => {
+              if (!installing) onReloadLatest();
+            }}
           />
         )}
-        {failure?.kind === 'validation' && (
+        {wasRemoved && (
+          <InlineNotification
+            kind="error"
+            title="This evaluator was removed"
+            subtitle="Close the editor to return to the latest configuration."
+            lowContrast
+            hideCloseButton
+          />
+        )}
+        {engineConflict && (
+          <Stack gap={3}>
+            <InlineNotification
+              kind="warning"
+              title="The evaluation engine changed"
+              subtitle="Choose which engine to save. Other edits stay in place."
+              lowContrast
+              hideCloseButton
+            />
+            <div>
+              <Button
+                kind="tertiary"
+                size="sm"
+                type="button"
+                disabled={installing}
+                onClick={() => {
+                  setEngineDraft(undefined);
+                  setInstallStatus(undefined);
+                }}
+              >
+                Use latest engine
+              </Button>
+              <Button
+                kind="tertiary"
+                size="sm"
+                type="button"
+                disabled={installing}
+                onClick={() => editEngine({ baseType: currentEngineType })}
+              >
+                Keep my engine edits
+              </Button>
+            </div>
+          </Stack>
+        )}
+        {failure?.kind === 'validation' && !isOnlySchemaError && (
           <InlineNotification
             kind="error"
             title="The server rejected the configuration"
@@ -374,7 +537,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           value={engineType}
           disabled={installing || downloads.changing}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
-            setEngineType(e.target.value as EngineType);
+            editEngine({ type: e.target.value as EngineType });
             downloads.reset();
           }}
           helperText="Select how the evaluator produces input for the processor"
@@ -393,8 +556,9 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               labelText="LLM Operation"
               value={llmOperation}
               onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                setLlmOperation(e.target.value as LlmOperation)
+                editEngine({ operation: e.target.value as LlmOperation })
               }
+              helperText={`${LLM_OPERATION_HELP[llmOperation]} The WASM processor decides what action to take.`}
             >
               <SelectItem value="classify" text="Classify" />
               <SelectItem value="filter" text="Filter" />
@@ -406,7 +570,9 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               labelText="LLM Prompt"
               placeholder="System prompt for the LLM"
               value={llmPrompt}
-              onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setLlmPrompt(e.target.value)}
+              onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) =>
+                editEngine({ prompt: e.target.value })
+              }
               rows={4}
               required
             />
@@ -416,7 +582,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               labelText="LLM Connection"
               value={llmConnection}
               onChange={(e: React.ChangeEvent<HTMLSelectElement>) =>
-                setLlmConnection(e.target.value)
+                editEngine({ llmConnection: e.target.value })
               }
               disabled={connections.length === 0}
               helperText={connectionHelperText}
@@ -432,6 +598,13 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 </>
               )}
             </Select>
+
+            <ResultSchemaField
+              text={schemaText}
+              value={parsedSchema.value}
+              error={parsedSchema.error ?? serverSchemaError}
+              onChange={(schema) => editEngine({ schema })}
+            />
           </>
         )}
 
@@ -443,12 +616,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
             instructions={noulInstructions}
             trueCriteria={noulTrueCriteria}
             falseCriteria={noulFalseCriteria}
-            onConnectionChange={setSystemOneConnection}
-            onStateChange={setSystemOneState}
-            onNoulIdChange={setNoulId}
-            onInstructionsChange={setNoulInstructions}
-            onTrueCriteriaChange={setNoulTrueCriteria}
-            onFalseCriteriaChange={setNoulFalseCriteria}
+            onConnectionChange={(systemOneConnection) => editEngine({ systemOneConnection })}
+            onStateChange={(systemOneState) => editEngine({ systemOneState })}
+            onNoulIdChange={(noulId) => editEngine({ noulId })}
+            onInstructionsChange={(noulInstructions) => editEngine({ noulInstructions })}
+            onTrueCriteriaChange={(noulTrueCriteria) => editEngine({ noulTrueCriteria })}
+            onFalseCriteriaChange={(noulFalseCriteria) => editEngine({ noulFalseCriteria })}
           />
         )}
 
@@ -460,7 +633,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               placeholder="Name from opa_connections"
               value={opaConnection}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setOpaConnection(e.target.value)
+                editEngine({ opaConnection: e.target.value })
               }
               helperText="Connections and credentials are configured in wanaku.yaml"
               required
@@ -471,7 +644,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               placeholder="wanaku/tool_call/allow"
               value={opaDecisionPath}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setOpaDecisionPath(e.target.value)
+                editEngine({ opaDecisionPath: e.target.value })
               }
               invalid={Boolean(opaDecisionPath.trim()) && !isDecisionPathValid}
               invalidText="Use path segments of letters, digits, and underscores separated by /"
@@ -489,8 +662,10 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               value={patronusModel}
               disabled={installing}
               onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
-                setPatronusModel(e.target.value as PatronusModel);
-                setPatronusModelDir('');
+                editEngine({
+                  patronusModel: e.target.value as PatronusModel,
+                  patronusModelDir: '',
+                });
                 setInstallStatus(undefined);
               }}
             >
@@ -524,7 +699,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               kind="tertiary"
               size="sm"
               onClick={handleInstallModel}
-              disabled={!downloads.enabled || downloads.changing || installing}
+              disabled={busy || !downloads.enabled || downloads.changing || installing}
             >
               {installing ? 'Installing model…' : 'Install model on router'}
             </Button>
@@ -545,7 +720,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               value={patronusModelDir}
               disabled={installing}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setPatronusModelDir(e.target.value)
+                editEngine({ patronusModelDir: e.target.value })
               }
               helperText="Install the model or enter a router directory with model.onnx and tokenizer.json"
               required
@@ -559,7 +734,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               labelText="Threshold (optional)"
               value={patronusThreshold}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
-                setPatronusThreshold(e.target.value)
+                editEngine({ patronusThreshold: e.target.value })
               }
               invalid={!isThresholdValid}
               invalidText="Enter a number between 0 and 1"
@@ -577,6 +752,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           helperText="Path to the WASM action script"
           required
         />
+        <p>
+          In enforce mode, the effective global or namespace governance posture controls evaluation
+          failures. Set <code>on_failure: allow</code> to continue the request (formerly{' '}
+          <code>on_error=continue</code>). Set <code>on_failure: deny</code> to block the request
+          (formerly <code>on_error=block</code>). The default is <code>deny</code>.
+        </p>
       </Stack>
     </Modal>
   );

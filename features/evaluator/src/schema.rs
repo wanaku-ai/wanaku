@@ -79,6 +79,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_dialect_validates_prefix_items() {
+        let schema = serde_json::json!({"prefixItems": [{"type": "string"}]});
+        assert!(validate_against_schema(&schema, r#"["ok"]"#).is_ok());
+        assert!(validate_against_schema(&schema, "[1]").is_err());
+    }
+
+    #[test]
+    fn compiled_schema_distinguishes_precise_decimals() {
+        let schema: Value =
+            serde_json::from_str(r#"{"const":0.12345678901234567890123456789}"#).unwrap();
+        let validator = CompiledSchema::compile(&schema).unwrap();
+        assert!(
+            validator
+                .validate("0.12345678901234567890123456789")
+                .is_ok()
+        );
+        assert!(
+            validator
+                .validate("0.12345678901234567890123456788")
+                .is_err()
+        );
+    }
+
+    #[test]
     fn valid_instance_passes() {
         let schema = serde_json::json!({
             "type": "object",

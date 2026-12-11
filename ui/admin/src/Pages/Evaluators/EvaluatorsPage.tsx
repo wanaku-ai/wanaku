@@ -21,6 +21,7 @@ const EvaluatorsPage: React.FC = () => {
   const [active, setActive] = useState<EvaluatorRevision>();
   const [revisions, setRevisions] = useState<EvaluatorRevision[]>([]);
   const [connections, setConnections] = useState<string[]>([]);
+  const [hasLoaded, setHasLoaded] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [isMutating, setIsMutating] = useState(false);
   const { errorMessage, setErrorMessage } = useErrorNotification();
@@ -34,6 +35,7 @@ const EvaluatorsPage: React.FC = () => {
 
   const evaluators = active?.evaluators ?? [];
   const activeRef = useRef(active);
+  const historyRequest = useRef(0);
   activeRef.current = active;
 
   const {
@@ -45,18 +47,40 @@ const EvaluatorsPage: React.FC = () => {
     listLlmConnections,
   } = useEvaluators();
 
-  const fetchRevisions = useCallback(async () => {
+  const fetchHistory = useCallback(async () => {
+    const request = ++historyRequest.current;
     try {
-      const [activeState, metadata] = await Promise.all([getActiveRevision(), listRevisions()]);
+      const metadata = await listRevisions();
       const details = await Promise.all(metadata.map(({ id }) => getRevision(id)));
-      setActive(activeState.state === 'active' ? activeState.revision : undefined);
-      setRevisions(details);
+      if (request === historyRequest.current) {
+        setRevisions(details);
+      }
     } catch (error) {
-      setErrorMessage(messageOf(error, 'Failed to load evaluators'));
-      setActive(undefined);
-      setRevisions([]);
+      if (request === historyRequest.current) {
+        setErrorMessage(messageOf(error, 'Failed to load evaluator revision history'));
+      }
     }
-  }, [getActiveRevision, listRevisions, getRevision, setErrorMessage]);
+  }, [listRevisions, getRevision, setErrorMessage]);
+
+  const fetchRevisions = useCallback(
+    async (mode: 'all' | 'reload' = 'all') => {
+      const history = fetchHistory();
+      try {
+        const activeState = await getActiveRevision();
+        if (mode === 'reload' && activeState.state !== 'active') return false;
+        const latest = activeState.state === 'active' ? activeState.revision : undefined;
+        activeRef.current = latest;
+        setActive(latest);
+        setHasLoaded(true);
+      } catch (error) {
+        setErrorMessage(messageOf(error, 'Failed to load evaluators'));
+        return false;
+      }
+      if (mode === 'all') await history;
+      return true;
+    },
+    [getActiveRevision, fetchHistory, setErrorMessage],
+  );
 
   const fetchConnections = useCallback(async () => {
     try {
@@ -85,7 +109,7 @@ const EvaluatorsPage: React.FC = () => {
   };
 
   const handleEvaluatorSubmit = async (evaluator: EvaluatorDef) => {
-    if (isMutating) return;
+    if (isMutating || !hasLoaded || saveFailure?.kind === 'conflict') return;
     setIsMutating(true);
     setSaveFailure(undefined);
 
@@ -108,7 +132,7 @@ const EvaluatorsPage: React.FC = () => {
         message: messageOf(error, 'Failed to save evaluators'),
       });
       // A rejected configuration is recorded as a rejected revision.
-      if (kind === 'validation') await fetchRevisions();
+      if (kind === 'validation') await fetchHistory();
     } finally {
       setIsMutating(false);
     }
@@ -149,8 +173,13 @@ const EvaluatorsPage: React.FC = () => {
   };
 
   const reloadLatest = async () => {
-    setSaveFailure(undefined);
-    await fetchRevisions();
+    if (isMutating) return;
+    setIsMutating(true);
+    const loaded = await fetchRevisions('reload');
+    setIsMutating(false);
+    setSaveFailure(
+      loaded ? undefined : { kind: 'conflict', message: 'Could not load the latest revision' },
+    );
   };
 
   if (isLoading) return <PageSkeleton title="Evaluators" />;
@@ -185,23 +214,25 @@ const EvaluatorsPage: React.FC = () => {
             setIsEvaluatorModalOpen(true);
           }}
           onDelete={setEvaluatorDeletion}
-          disabled={isMutating}
+          disabled={isMutating || !hasLoaded}
         />
       </div>
 
       <EvaluatorRevisions
         active={active}
         revisions={revisions}
-        disabled={isMutating}
+        disabled={isMutating || !hasLoaded}
         onActivate={handleRevisionActivate}
       />
 
       {isEvaluatorModalOpen && (
         <EvaluatorModal
           evaluator={openedEvaluator}
+          latestEvaluator={evaluators.find((ev) => ev.name === openedEvaluator?.name)}
           existingNames={evaluators.map((ev) => ev.name)}
           connections={connections}
           failure={saveFailure}
+          busy={isMutating}
           onReloadLatest={reloadLatest}
           onRequestClose={closeEvaluatorModal}
           onSubmit={handleEvaluatorSubmit}
