@@ -33,7 +33,7 @@ The project name comes from the origin of [guanaco](https://en.wikipedia.org/wik
 
 ### Install
 
-On Linux or macOS, use this command to install the latest stable release.
+On Linux or macOS with Apple Silicon, use this command to install the latest stable release.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wanaku-ai/wanaku/main/get-wanaku.sh | bash
