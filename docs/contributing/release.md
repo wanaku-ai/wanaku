@@ -75,7 +75,7 @@ git tag ${RELEASE_VERSION}
 git push origin ${RELEASE_VERSION}
 ```
 
-The workflow builds the archives for four platforms, pushes the `wanaku-server` and `wanaku-server-headless` container images, and creates the GitHub release with JReleaser.
+The workflow builds the archives for Linux x86-64, Linux ARM64, and Apple Silicon, pushes the `wanaku-server` and `wanaku-server-headless` container images, and creates the GitHub release with JReleaser.
 
 ## Start the next patch version on the release branch
 

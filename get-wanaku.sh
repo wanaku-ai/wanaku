@@ -21,7 +21,6 @@ detect_platform() {
     case "${os}/${arch}" in
         Linux/x86_64|Linux/amd64) PLATFORM="linux-x86_64" ;;
         Linux/aarch64|Linux/arm64) PLATFORM="linux-aarch64" ;;
-        Darwin/x86_64|Darwin/amd64) PLATFORM="macos-x86_64" ;;
         Darwin/arm64|Darwin/aarch64) PLATFORM="macos-aarch64" ;;
         *) error "Wanaku does not provide a release for ${os}/${arch}" ;;
     esac

@@ -1,0 +1,51 @@
+name: Patronus packaging
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/early-access.yml
+      - .github/workflows/patronus-packaging.yml
+      - .github/workflows/release.yml
+      - Cargo.lock
+      - Cargo.toml
+      - Containerfile
+      - ONNX-Runtime-LICENSE
+      - features/evaluator/**
+      - server/src/default.yaml
+      - tests/patronus/**
+
+permissions:
+  contents: read
+
+jobs:
+  patronus-packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: '1.96'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Smoke test headless release binary
+        run: |
+          cargo build --release --locked -p wanaku-server --no-default-features
+          state=$(mktemp -d)
+          env -u ORT_DYLIB_PATH WANAKU_PERSIST_PATH="$state" \
+            target/release/wanaku-server --wanaku-config "$state/wanaku.yaml" >"$state/server.log" 2>&1 &
+          server=$!
+          trap 'kill "$server" 2>/dev/null || true; wait "$server" || true; cat "$state/server.log"; rm -rf "$state"' EXIT
+          bash tests/patronus/smoke.sh http://127.0.0.1:8080 http://127.0.0.1:8081/default/mcp \
+            "$PWD/features/evaluator/tests/fixtures/pass.wat"
+      - name: Smoke test headless container
+        run: |
+          docker build -f Containerfile --build-arg VARIANT=headless -t wanaku-patronus-smoke .
+          container=$(docker run --detach -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+            --mount "type=bind,source=$PWD/features/evaluator/tests/fixtures/pass.wat,target=/etc/wanaku/processor.wat,readonly" \
+            wanaku-patronus-smoke)
+          trap 'docker logs "$container"; docker rm -f "$container"' EXIT
+          docker exec "$container" sh -c 'test -z "${ORT_DYLIB_PATH+x}"'
+          docker exec "$container" cat /usr/share/licenses/wanaku/ONNX-Runtime-LICENSE |
+            cmp ONNX-Runtime-LICENSE -
+          bash tests/patronus/smoke.sh http://127.0.0.1:8080 http://127.0.0.1:8081/default/mcp \
+            /etc/wanaku/processor.wat

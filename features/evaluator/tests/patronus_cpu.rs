@@ -123,7 +123,7 @@ async fn assert_enforcement(
 
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires both FP32 model pairs, ONNX Runtime, and the example processor"]
+#[ignore = "requires both FP32 model pairs and the example processor"]
 async fn patronus_cpu_smoke() {
     let wasm = path_from_env("PATRONUS_PROCESSOR");
     let wolf = path_from_env("PATRONUS_WOLF_DIR");
@@ -221,7 +221,7 @@ fn pass_processor_path() -> PathBuf {
 #[cfg(unix)]
 #[tokio::test]
 #[serial_test::serial]
-#[ignore = "requires the Wolf Defender model pair and ONNX Runtime"]
+#[ignore = "requires the Wolf Defender model pair"]
 async fn patronus_reuses_the_active_session_for_edits_and_rollbacks() {
     let state = EvaluatorState::new();
     let temporary = tempfile::tempdir().unwrap();

@@ -34,9 +34,6 @@ jobs:
           - os: ubuntu-24.04-arm
             platform: linux-aarch64
             container: true
-          - os: macos-15-intel
-            platform: macos-x86_64
-            container: false
           - os: macos-15
             platform: macos-aarch64
             container: false
@@ -97,7 +94,7 @@ jobs:
           archive="wanaku-server-${VERSION}-${PLATFORM}"
           mkdir -p "dist/$archive"
           install -m 0755 target/release/wanaku-server "dist/$archive/wanaku-server"
-          cp LICENSE README.md "dist/$archive/"
+          cp LICENSE ONNX-Runtime-LICENSE README.md "dist/$archive/"
           mkdir -p "dist/$archive/evaluators"
           install -m 0644 actions/dist/*.wasm "dist/$archive/evaluators/"
           sed 's|actions/dist/|evaluators/|' wanaku.yaml > "dist/$archive/wanaku.yaml"
@@ -114,7 +111,7 @@ jobs:
           archive="wanaku-server-headless-${VERSION}-${PLATFORM}"
           mkdir -p "dist/$archive"
           install -m 0755 target/release/wanaku-server "dist/$archive/wanaku-server"
-          cp LICENSE README.md "dist/$archive/"
+          cp LICENSE ONNX-Runtime-LICENSE README.md "dist/$archive/"
           mkdir -p "dist/$archive/evaluators"
           install -m 0644 actions/dist/*.wasm "dist/$archive/evaluators/"
           sed 's|actions/dist/|evaluators/|' wanaku.yaml > "dist/$archive/wanaku.yaml"
