@@ -106,16 +106,8 @@ jobs:
       - name: Build evaluator actions
         uses: ./.github/actions/build-evaluator-actions
 
-      - name: Set up Intel macOS ONNX Runtime
-        if: matrix.platform == 'macos-x86_64'
-        uses: ./.github/actions/setup-intel-onnxruntime
-
       - name: Test
-        run: |
-          if [ -n "${ORT_LIB_LOCATION:-}" ]; then
-            export DYLD_LIBRARY_PATH="$ORT_LIB_LOCATION"
-          fi
-          cargo test --workspace --locked --verbose
+        run: cargo test --workspace --locked --verbose
 
       - name: Build release binary
         run: cargo build --release --locked -p wanaku-server
@@ -128,7 +120,6 @@ jobs:
           mkdir -p "dist/$archive"
           install -m 0755 target/release/wanaku-server "dist/$archive/wanaku-server"
           cp LICENSE ONNX-Runtime-LICENSE README.md "dist/$archive/"
-          bash .github/actions/setup-intel-onnxruntime/package.sh "dist/$archive"
           mkdir -p "dist/$archive/evaluators"
           install -m 0644 actions/dist/*.wasm "dist/$archive/evaluators/"
           sed 's|actions/dist/|evaluators/|' wanaku.yaml > "dist/$archive/wanaku.yaml"
@@ -146,7 +137,6 @@ jobs:
           mkdir -p "dist/$archive"
           install -m 0755 target/release/wanaku-server "dist/$archive/wanaku-server"
           cp LICENSE ONNX-Runtime-LICENSE README.md "dist/$archive/"
-          bash .github/actions/setup-intel-onnxruntime/package.sh "dist/$archive"
           mkdir -p "dist/$archive/evaluators"
           install -m 0644 actions/dist/*.wasm "dist/$archive/evaluators/"
           sed 's|actions/dist/|evaluators/|' wanaku.yaml > "dist/$archive/wanaku.yaml"

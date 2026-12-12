@@ -3,7 +3,6 @@ name: Patronus packaging
 on:
   pull_request:
     paths:
-      - .github/actions/setup-intel-onnxruntime/**
       - .github/workflows/early-access.yml
       - .github/workflows/patronus-packaging.yml
       - .github/workflows/release.yml
