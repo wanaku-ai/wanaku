@@ -314,9 +314,7 @@ The `patronus` engine runs a Small FP32 ONNX model on the CPU. It scores the com
 
 ### Install the model
 
-Wanaku links ONNX Runtime when it builds the server. Linux releases, Linux container images, and Apple Silicon releases include the runtime in the executable. The Intel macOS release archive includes the runtime library. Keep that library with the executable when you extract the archive.
-
-For an Intel macOS source build, extract the [ONNX Runtime 1.23.2 x86-64 archive](https://github.com/microsoft/onnxruntime/releases/download/v1.23.2/onnxruntime-osx-x86_64-1.23.2.tgz). Set `ORT_LIB_LOCATION` to the absolute path of the archive's `lib` directory. Set `ORT_PREFER_DYNAMIC_LINK=1` before you build. Set `DYLD_LIBRARY_PATH` to the same directory before you run the local build or tests.
+Wanaku links ONNX Runtime when it builds the server. Linux releases, Linux container images, and Apple Silicon releases include the runtime in the executable.
 
 1. Open the evaluator form in the admin UI. Select **Patronus Protect** and choose the model.
 2. Select **Install model on router**. After installation, the form fills in the model directory.
