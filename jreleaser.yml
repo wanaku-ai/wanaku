@@ -84,8 +84,6 @@ distributions:
         platform: linux-x86_64
       - path: dist/wanaku-server-{{projectVersion}}-linux-aarch64.tar.gz
         platform: linux-aarch_64
-      - path: dist/wanaku-server-{{projectVersion}}-macos-x86_64.tar.gz
-        platform: osx-x86_64
       - path: dist/wanaku-server-{{projectVersion}}-macos-aarch64.tar.gz
         platform: osx-aarch_64
 
@@ -99,8 +97,6 @@ distributions:
         platform: linux-x86_64
       - path: dist/wanaku-server-headless-{{projectVersion}}-linux-aarch64.tar.gz
         platform: linux-aarch_64
-      - path: dist/wanaku-server-headless-{{projectVersion}}-macos-x86_64.tar.gz
-        platform: osx-x86_64
       - path: dist/wanaku-server-headless-{{projectVersion}}-macos-aarch64.tar.gz
         platform: osx-aarch_64
 

@@ -24,6 +24,7 @@ Both variants provide the same MCP endpoint, management API, and filter pipeline
 ## Install the server
 
 Select a variant for your use case. You can install it in one of three ways.
+Server archives support Linux (x86-64 and ARM64) and macOS (Apple Silicon).
 
 ### Use the server installer (Linux and macOS)
 

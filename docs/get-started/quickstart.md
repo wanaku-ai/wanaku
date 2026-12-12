@@ -24,7 +24,7 @@ You need the following items:
 
 ### 1. Install the Server
 
-The installer downloads the archive of the latest stable release for your platform, verifies the checksum, and installs `wanaku-server` in `$HOME/bin`. It works on Linux and macOS:
+The installer downloads the archive of the latest stable release for your platform, verifies the checksum, and installs `wanaku-server` in `$HOME/bin`. It supports Linux (x86-64 and ARM64) and macOS (Apple Silicon):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/wanaku-ai/wanaku/main/get-wanaku.sh | bash
