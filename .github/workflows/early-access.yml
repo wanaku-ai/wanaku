@@ -22,6 +22,7 @@ env:
 
 jobs:
   build:
+    environment: publish
     name: Build (${{ matrix.platform }})
     runs-on: ${{ matrix.os }}
     strategy:
@@ -163,6 +164,7 @@ jobs:
           cargo build-image-headless --push --tag "$image:early-access"
 
   create-manifests:
+    environment: publish
     name: Publish multi-architecture container manifests
     needs: build
     runs-on: ubuntu-latest
@@ -203,6 +205,7 @@ jobs:
           cargo build-image-manifest --variant headless --tag "$image:early-access"
 
   publish:
+    environment: release
     name: Release rolling early-access build with JReleaser
     needs: [build, create-manifests]
     runs-on: ubuntu-latest

@@ -74,8 +74,9 @@ jobs:
       group: integration-tests-pr-${{ github.event.issue.number || needs.resolve-pr.outputs.number }}
       cancel-in-progress: true
     # Automatic runs (any PR author, including forks) wait for a maintainer to approve the
-    # "integration-tests" environment. Comment-triggered runs are gated by the permission check.
-    environment: ${{ github.event_name == 'workflow_run' && 'integration-tests' || '' }}
+    # "integration-tests" environment. Comment-triggered runs are gated by the permission check and use
+    # "integration-dispatch", which holds the same App secrets and allows only the default branch.
+    environment: ${{ github.event_name == 'workflow_run' && 'integration-tests' || 'integration-dispatch' }}
     steps:
       - name: Check commenter permission
         if: github.event_name == 'issue_comment'

@@ -51,6 +51,7 @@ jobs:
           echo "Resolved release version: ${version}"
 
   build:
+    environment: publish
     name: Build (${{ matrix.platform }})
     needs: setup
     runs-on: ${{ matrix.os }}
@@ -181,6 +182,7 @@ jobs:
         run: cargo build-image-headless --push --tag "${CONTAINER_REGISTRY}/${CONTAINER_GROUP}/wanaku-server-headless:${VERSION}"
 
   create-manifests:
+    environment: publish
     name: Publish multi-architecture container manifests
     needs: [setup, build]
     runs-on: ubuntu-latest
@@ -212,6 +214,7 @@ jobs:
         run: cargo build-image-manifest --variant headless --tag "${CONTAINER_REGISTRY}/${CONTAINER_GROUP}/wanaku-server-headless:${VERSION}"
 
   release:
+    environment: release
     name: Release with JReleaser
     # The GitHub release waits for the images: consumers such as the evaluator template pin the image tag.
     needs: [setup, build, create-manifests]
