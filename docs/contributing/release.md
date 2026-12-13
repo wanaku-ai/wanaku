@@ -77,6 +77,13 @@ git push origin ${RELEASE_VERSION}
 
 The workflow builds archives for Linux (x86-64 and ARM64) and macOS (Apple Silicon), pushes the `wanaku-server` and `wanaku-server-headless` container images, and creates the GitHub release with JReleaser.
 
+The workflow keeps its secrets in two GitHub environments:
+
+- The `build` and `create-manifests` jobs use the `publish` environment. It holds the Quay credentials.
+- The `release` job uses the `release` environment. It holds the GPG signing key.
+
+If the `release` environment has required reviewers, the `release` job waits until a reviewer approves the deployment in the workflow run.
+
 ## Start the next patch version on the release branch
 
 After you push the tag, set the release branch to the next patch version with the `-dev` suffix.
