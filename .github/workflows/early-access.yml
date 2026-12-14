@@ -83,6 +83,10 @@ jobs:
         uses: ./.github/actions/build-evaluator-actions
 
       - name: Test
+        env:
+          # Full debuginfo makes each test binary about 1.5 GB and fills the
+          # aarch64 runner's disk. Line tables keep backtraces readable.
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
         run: cargo test --workspace --locked --verbose
 
       - name: Build release binary
