@@ -26,7 +26,10 @@ use praxis_filter::{FilterRegistry, PipelineExtension, RequestExtensions};
 use wanaku_types::feature::{Feature, HttpContext};
 
 use crate::config::EvaluatorsConfig;
+#[cfg(feature = "patronus")]
 use crate::engines::patronus::install as patronus_install;
+#[cfg(feature = "patronus")]
+use crate::routes::PatronusRoute;
 use crate::routes::{
     EvaluatorRoute, handle_activate_revision, handle_active_revision, handle_get_revision,
     handle_list_evaluators, handle_list_llm_connections, handle_list_revisions, handle_status,
@@ -38,6 +41,7 @@ pub struct EvaluatorFeature {
     state: EvaluatorState,
     audit: Option<wanaku_types::audit::AuditHandle>,
     governance: wanaku_types::governance::GovernanceConfig,
+    #[cfg(feature = "patronus")]
     patronus_downloads: std::sync::atomic::AtomicBool,
     startup_deny: std::sync::atomic::AtomicBool,
 }
@@ -50,6 +54,7 @@ impl EvaluatorFeature {
                 .with_processor_runner(crate::runner::ProcessorRunner::from_env()),
             audit: None,
             governance: wanaku_types::governance::GovernanceConfig::default(),
+            #[cfg(feature = "patronus")]
             patronus_downloads: std::sync::atomic::AtomicBool::new(
                 std::env::var_os("WANAKU_PATRONUS_DOWNLOADS_ENABLED")
                     .is_none_or(|value| value == "true"),
@@ -198,14 +203,11 @@ impl Feature for EvaluatorFeature {
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = resolve_evaluator_route(ctx.method, ctx.path);
         let administrative_operation = administrative_operation(&route);
-        let downloads = &self.patronus_downloads;
         let response = match route {
-            EvaluatorRoute::GetPatronusDownloads => patronus_install::settings(downloads),
-            EvaluatorRoute::UpdatePatronusDownloads => {
-                patronus_install::update(downloads, ctx.body.unwrap_or(""))
-            }
-            EvaluatorRoute::InstallPatronusModel(model) => {
-                patronus_install::handle(model, downloads).await
+            #[cfg(feature = "patronus")]
+            EvaluatorRoute::Patronus(route) => {
+                let body = ctx.body.unwrap_or("");
+                patronus_install::dispatch(route, &self.patronus_downloads, body).await
             }
             EvaluatorRoute::Status => handle_status(&self.state, &self.governance, ctx.query),
             EvaluatorRoute::ListEvaluators => handle_list_evaluators(&self.state),
@@ -276,8 +278,14 @@ impl Feature for EvaluatorFeature {
 
 const fn administrative_operation(route: &EvaluatorRoute) -> Option<&'static str> {
     match route {
-        EvaluatorRoute::UpdatePatronusDownloads => Some("evaluator.patronus.downloads.update"),
-        EvaluatorRoute::InstallPatronusModel(_) => Some("evaluator.patronus.install"),
+        #[cfg(feature = "patronus")]
+        EvaluatorRoute::Patronus(PatronusRoute::UpdateDownloads) => {
+            Some("evaluator.patronus.downloads.update")
+        }
+        #[cfg(feature = "patronus")]
+        EvaluatorRoute::Patronus(PatronusRoute::InstallModel(_)) => {
+            Some("evaluator.patronus.install")
+        }
         EvaluatorRoute::UpdateEvaluators => Some("evaluator.update"),
         EvaluatorRoute::ActivateRevision(_) => Some("evaluator.revision.activate"),
         _ => None,
@@ -482,7 +490,7 @@ mod audit_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "patronus"))]
 mod patronus_download_tests {
     use super::EvaluatorFeature;
     use http::{HeaderMap, Response, StatusCode};
@@ -537,5 +545,36 @@ mod patronus_download_tests {
         );
         assert_setting(&request(&feature, "GET", SETTINGS, None).await, true);
         assert!(feature.state().active_config().revision_id.is_none());
+    }
+}
+
+#[cfg(all(test, not(feature = "patronus")))]
+mod patronus_unavailable_tests {
+    use http::HeaderMap;
+    use wanaku_types::feature::{Feature, HttpContext};
+
+    #[tokio::test]
+    async fn patronus_routes_are_absent() {
+        let feature = super::EvaluatorFeature::new();
+        let headers = HeaderMap::new();
+        for (method, path, body) in [
+            ("GET", "/api/v1/evaluators/patronus/downloads", None),
+            (
+                "PUT",
+                "/api/v1/evaluators/patronus/downloads",
+                Some(r#"{"enabled":true}"#),
+            ),
+            (
+                "POST",
+                "/api/v1/evaluators/patronus/models/wolf-defender/install",
+                None,
+            ),
+        ] {
+            let ctx = HttpContext::new(method, path, None, body, &headers);
+            assert!(
+                feature.handle_route(&ctx).await.is_none(),
+                "{method} {path}"
+            );
+        }
     }
 }

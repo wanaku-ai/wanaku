@@ -312,9 +312,32 @@ The `patronus` engine runs a Small FP32 ONNX model on the CPU. It scores the com
 | `wolf-defender` | Prompt injection detection | `BENIGN` | `INJECTION` |
 | `tiger-guard` | Content moderation | `SAFE` | `UNSAFE` |
 
-### Install the model
+### Build support
 
-Wanaku links ONNX Runtime when it builds the server. Linux releases, Linux container images, and Apple Silicon releases include the runtime in the executable.
+The `patronus` Cargo feature of `wanaku-server` controls Patronus support. The default features include it. With this feature, Wanaku links ONNX Runtime when it builds the server. Linux releases, Linux container images, and Apple Silicon releases include the runtime in the executable. The headless variants of these releases and images also include Patronus.
+
+To build a server without Patronus and ONNX Runtime, disable the default features:
+
+```bash
+cargo build -p wanaku-server --no-default-features
+```
+
+To build a headless server with Patronus, enable the feature again:
+
+```bash
+cargo build -p wanaku-server --no-default-features --features patronus
+```
+
+The `wanaku-feature-evaluator` crate does not enable Patronus by default. A project that embeds Wanaku gets Patronus from the default features of `wanaku-server`. If the project sets `default-features = false` on `wanaku-server`, or depends only on `wanaku-feature-evaluator`, it must enable the `patronus` feature to use this engine.
+
+A build without Patronus rejects evaluators that use the `patronus` engine:
+
+- A `PUT /api/v1/evaluators` request returns `422`.
+- A startup configuration or a persisted revision is invalid. The `evaluator_startup_failure` option controls the result. See [Evaluator governance startup](evaluators.md#evaluator-governance-startup).
+- Policy simulation reports `evaluator_engine_unavailable`.
+- The Patronus management routes return `404`.
+
+### Install the model
 
 1. Open the evaluator form in the admin UI. Select **Patronus Protect** and choose the model.
 2. Select **Install model on router**. After installation, the form fills in the model directory.
@@ -389,5 +412,5 @@ The CPU smoke test uses the installed model pairs and compiled example processor
 PATRONUS_WOLF_DIR=/models/wolf-defender \
 PATRONUS_TIGER_DIR=/models/tiger-guard \
 PATRONUS_PROCESSOR=/wasm/patronus-block.wasm \
-cargo test -p wanaku-feature-evaluator --test patronus_cpu -- --ignored
+cargo test -p wanaku-feature-evaluator --features patronus --test patronus_cpu -- --ignored
 ```

@@ -63,11 +63,22 @@ jobs:
       - name: Build
         run: cargo build --verbose
 
-      - name: Build (headless)
+      - name: Build (headless, without Patronus)
         run: cargo build --verbose --no-default-features -p wanaku-server
+
+      - name: Check that ONNX Runtime is optional
+        run: |
+          tree=$(cargo tree -p wanaku-server --no-default-features -e normal,build --prefix none)
+          if grep -E '^(ort|ort-sys|tokenizers) ' <<< "$tree"; then
+            echo "A build without the patronus feature must not depend on ONNX Runtime" >&2
+            exit 1
+          fi
 
       - name: Test
         run: cargo test --verbose
+
+      - name: Test evaluator without Patronus
+        run: cargo test --verbose -p wanaku-feature-evaluator
 
       - name: Test OpenAPI exporter
         run: cargo test --locked -p wanaku-server --no-default-features --example wanaku-openapi

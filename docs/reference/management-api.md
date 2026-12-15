@@ -467,7 +467,7 @@ The `PUT /api/v1/evaluators` body is `{"evaluators": [...], "expected_revision":
 
 The `activate` body is optional. To prevent a lost update, send `{"expected_revision": N}`. A mismatch returns `409`.
 
-For a Patronus install, use `wolf-defender` or `tiger-guard` as `{model}`. The request has no body. A successful response contains `data.model_dir`. Use that value in the evaluator configuration. A disabled router returns `403`. A concurrent install returns `409`. A download, verification, or storage error returns `502`. Save the evaluator separately to create a revision. See [Patronus Protect](../govern/evaluator-engines.md#patronus-protect) for storage settings.
+For a Patronus install, use `wolf-defender` or `tiger-guard` as `{model}`. The request has no body. A successful response contains `data.model_dir`. Use that value in the evaluator configuration. A disabled router returns `403`. A concurrent install returns `409`. A download, verification, or storage error returns `502`. Save the evaluator separately to create a revision. A server built without the `patronus` Cargo feature does not have the Patronus routes and returns `404`. See [Patronus Protect](../govern/evaluator-engines.md#patronus-protect) for storage settings.
 
 See [Evaluator Engine](../govern/evaluators.md) for the evaluator configuration schema.
 

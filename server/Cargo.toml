@@ -19,8 +19,9 @@ name = "wanaku-openapi"
 path = "src/openapi_export.rs"
 
 [features]
-default = ["ui"]
+default = ["ui", "patronus"]
 ui = ["dep:rust-embed"]
+patronus = ["wanaku-feature-evaluator/patronus"]
 
 [lints]
 workspace = true

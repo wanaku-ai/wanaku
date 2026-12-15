@@ -126,7 +126,7 @@ jobs:
           rm -rf "dist/$archive"
 
       - name: Build headless release binary
-        run: cargo build --release --locked -p wanaku-server --no-default-features
+        run: cargo build --release --locked -p wanaku-server --no-default-features --features patronus
 
       - name: Package headless release binary
         env:

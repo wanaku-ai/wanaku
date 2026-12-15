@@ -778,7 +778,7 @@ impl PatronusSessions {
     fn runtime(&self, directory: &Path, model: PatronusModel) -> Option<&Arc<PatronusRuntime>> {
         self.runtimes
             .get(directory)
-            .filter(|runtime| runtime.model == model)
+            .filter(|runtime| runtime.model() == model)
     }
 
     fn resolve(&self, def: &PatronusDef) -> Result<PathBuf, String> {
@@ -801,7 +801,7 @@ impl PatronusSessions {
 
         let directory = active.resolve(def)?;
         match self.runtimes.entry(directory.clone()) {
-            Entry::Occupied(entry) if entry.get().model != def.model => {
+            Entry::Occupied(entry) if entry.get().model() != def.model => {
                 return Err("Patronus model directory is shared across different models".to_owned());
             }
             Entry::Occupied(_) => {}

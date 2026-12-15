@@ -1,3 +1,4 @@
+#![cfg(feature = "patronus")]
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 //! CPU smoke tests with the pinned model pairs and compiled example processor.
 //! See docs/govern/evaluator-engines.md for the setup and command.

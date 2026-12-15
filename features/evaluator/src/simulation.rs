@@ -54,7 +54,10 @@ fn validation_codes(state: &EvaluatorState, definition: &EvaluatorDef) -> Vec<&'
     if crate::state::validate_triggers(definitions).is_err() {
         codes.push("evaluator_trigger_invalid");
     }
-    if state.validate_engines(definitions).is_err() {
+    if cfg!(not(feature = "patronus")) && matches!(definition.engine, EvaluationEngine::Patronus(_))
+    {
+        codes.push("evaluator_engine_unavailable");
+    } else if state.validate_engines(definitions).is_err() {
         codes.push("evaluator_connection_unavailable");
     }
     codes
@@ -426,6 +429,10 @@ mod tests {
                 std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
             def.engine = serde_json::from_str(engine).expect("valid engine");
             let kind = def.engine.kind();
+            if cfg!(not(feature = "patronus")) && kind == "patronus" {
+                // See `simulation_rejects_patronus_without_build_support`.
+                continue;
+            }
             let prepared = prepare(&state, vec![def]).expect("valid evaluator");
             let result = prepared.evaluate(
                 &SimulationInput {
@@ -439,6 +446,23 @@ mod tests {
             assert_eq!(result.reason_code(), expected, "{kind}");
             assert_eq!(result.engine, Some(kind));
         }
+    }
+
+    #[cfg(not(feature = "patronus"))]
+    #[test]
+    fn simulation_rejects_patronus_without_build_support() {
+        let mut def = definition("tools/call");
+        def.processor.path =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pass.wat");
+        def.engine = serde_json::from_str(
+            r#"{"type":"patronus","model":"tiger-guard","model_dir":"models/tiger"}"#,
+        )
+        .expect("valid engine");
+        let issues = prepare(&EvaluatorState::new(), vec![def])
+            .err()
+            .expect("Patronus is rejected");
+        let codes: Vec<_> = issues.iter().map(|issue| issue.reason_code).collect();
+        assert_eq!(codes, ["evaluator_engine_unavailable"]);
     }
 
     #[test]

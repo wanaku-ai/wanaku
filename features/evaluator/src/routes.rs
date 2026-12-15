@@ -2,7 +2,9 @@ use http::{Response, StatusCode};
 use tracing::info;
 use wanaku_types::http_response::{json_err, json_ok};
 
-use crate::config::{EvaluatorsConfig, PatronusModel};
+use crate::config::EvaluatorsConfig;
+#[cfg(feature = "patronus")]
+use crate::config::PatronusModel;
 use crate::revision::{RevisionError, RevisionOrigin};
 use crate::state::EvaluatorState;
 
@@ -12,9 +14,8 @@ type ParseResult<T> = Result<T, Box<Response<Vec<u8>>>>;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum EvaluatorRoute {
-    InstallPatronusModel(PatronusModel),
-    GetPatronusDownloads,
-    UpdatePatronusDownloads,
+    #[cfg(feature = "patronus")]
+    Patronus(PatronusRoute),
     ListEvaluators,
     Status,
     UpdateEvaluators,
@@ -24,6 +25,14 @@ pub(crate) enum EvaluatorRoute {
     GetRevision(u64),
     ActivateRevision(u64),
     NotFound,
+}
+
+#[cfg(feature = "patronus")]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PatronusRoute {
+    InstallModel(PatronusModel),
+    GetDownloads,
+    UpdateDownloads,
 }
 
 pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRoute {
@@ -47,8 +56,9 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
         };
     }
 
+    #[cfg(feature = "patronus")]
     if let Some(route) = resolve_patronus_route(method, suffix) {
-        return route;
+        return EvaluatorRoute::Patronus(route);
     }
 
     if let Some(rev_suffix) = suffix.strip_prefix("/revisions") {
@@ -61,10 +71,11 @@ pub(crate) fn resolve_evaluator_route(method: &str, path: &str) -> EvaluatorRout
     }
 }
 
-fn resolve_patronus_route(method: &str, suffix: &str) -> Option<EvaluatorRoute> {
+#[cfg(feature = "patronus")]
+fn resolve_patronus_route(method: &str, suffix: &str) -> Option<PatronusRoute> {
     match (method, suffix) {
-        ("GET", "/patronus/downloads") => return Some(EvaluatorRoute::GetPatronusDownloads),
-        ("PUT", "/patronus/downloads") => return Some(EvaluatorRoute::UpdatePatronusDownloads),
+        ("GET", "/patronus/downloads") => return Some(PatronusRoute::GetDownloads),
+        ("PUT", "/patronus/downloads") => return Some(PatronusRoute::UpdateDownloads),
         ("POST", _) => {}
         _ => return None,
     }
@@ -77,7 +88,7 @@ fn resolve_patronus_route(method: &str, suffix: &str) -> Option<EvaluatorRoute> 
         "tiger-guard" => PatronusModel::TigerGuard,
         _ => return None,
     };
-    Some(EvaluatorRoute::InstallPatronusModel(model))
+    Some(PatronusRoute::InstallModel(model))
 }
 
 fn resolve_llm_connections_route(method: &str, suffix: &str) -> EvaluatorRoute {
@@ -336,6 +347,7 @@ mod tests {
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 
+    #[cfg(feature = "patronus")]
     #[test]
     fn patronus_install_route_accepts_only_supported_models_and_post() {
         let prefix = "/api/v1/evaluators/patronus/models";
@@ -346,7 +358,7 @@ mod tests {
             let path = format!("{prefix}/{name}/install");
             assert_eq!(
                 resolve("POST", &path),
-                EvaluatorRoute::InstallPatronusModel(model)
+                EvaluatorRoute::Patronus(PatronusRoute::InstallModel(model))
             );
             assert_eq!(resolve("GET", &path), EvaluatorRoute::NotFound);
         }

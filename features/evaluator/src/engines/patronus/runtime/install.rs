@@ -12,8 +12,21 @@ use wanaku_types::http_response::{json_err, json_ok};
 
 use super::{Artifact, ModelSpec, PatronusModel, TOKENIZER};
 use crate::api::{PatronusDownloads, PatronusInstallResponse};
+use crate::routes::PatronusRoute;
 
 static INSTALL_SLOT: Semaphore = Semaphore::const_new(1);
+
+pub(crate) async fn dispatch(
+    route: PatronusRoute,
+    downloads: &AtomicBool,
+    body: &str,
+) -> Response<Vec<u8>> {
+    match route {
+        PatronusRoute::GetDownloads => settings(downloads),
+        PatronusRoute::UpdateDownloads => update(downloads, body),
+        PatronusRoute::InstallModel(model) => handle(model, downloads).await,
+    }
+}
 
 pub(crate) fn settings(downloads: &AtomicBool) -> Response<Vec<u8>> {
     settings_response(PatronusDownloads {
