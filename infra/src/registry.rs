@@ -342,6 +342,8 @@ impl RuntimeRegistry {
             }
             dashmap::mapref::entry::Entry::Vacant(_) => None,
         };
+        #[cfg(test)]
+        tests::reach_enablement_stage(tests::EnablementStage::AfterMutation);
         if changed.is_some() {
             self.persist();
         }
@@ -1500,6 +1502,142 @@ impl BindingRegistry for RuntimeRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{TryLockError, mpsc};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub(super) enum EnablementStage {
+        AfterSnapshot,
+        BeforeApply,
+        AfterMutation,
+    }
+
+    type EnablementHook = Box<dyn Fn(EnablementStage)>;
+
+    std::thread_local! {
+        static ENABLEMENT_HOOK: std::cell::RefCell<Option<EnablementHook>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    pub(super) fn reach_enablement_stage(stage: EnablementStage) {
+        ENABLEMENT_HOOK.with_borrow(|hook| {
+            if let Some(hook) = hook {
+                hook(stage);
+            }
+        });
+    }
+
+    #[test]
+    fn reconnect_publication_preserves_tool_enablement_under_contention() {
+        for enabled in [false, true] {
+            exercise_enablement_contention(enabled, true);
+            exercise_enablement_contention(enabled, false);
+        }
+    }
+
+    fn exercise_enablement_contention(enabled: bool, publication_first: bool) {
+        let registry = RuntimeRegistry::new();
+        registry.register_forward(sample_forward("remote", None));
+        let mut tool = owned_tool("retained", DEFAULT_NAMESPACE, "remote");
+        tool.enabled = !enabled;
+        registry.register_tool(tool.clone());
+        let request = registry
+            .begin_forward_refresh("remote")
+            .expect("refresh request");
+        tool.description = "rediscovered".to_owned();
+        let publish = || publish_retained_tool(&registry, request, tool);
+        let mutate = || {
+            let changed = registry
+                .mutate_unmanaged_tool(DEFAULT_NAMESPACE, "retained", Some(enabled))
+                .expect("management mutation")
+                .expect("retained tool");
+            assert_eq!(changed.enabled, enabled);
+        };
+
+        if publication_first {
+            contend_enablement(&registry, EnablementStage::AfterSnapshot, publish, mutate);
+        } else {
+            contend_enablement(&registry, EnablementStage::AfterMutation, mutate, publish);
+        }
+        let retained = registry
+            .get_tool(DEFAULT_NAMESPACE, "retained")
+            .expect("published tool");
+        assert_eq!(retained.description, "rediscovered");
+        assert_eq!(retained.enabled, enabled);
+    }
+
+    fn publish_retained_tool(
+        registry: &RuntimeRegistry,
+        request: ForwardDiscoveryRequest,
+        tool: ToolEntry,
+    ) {
+        let update = registry
+            .publish_forward_discovery(
+                request,
+                Ok(DiscoveredForward {
+                    server_info: None,
+                    capabilities: ForwardCapabilities {
+                        tools: vec![tool],
+                        resources: vec![],
+                        prompts: vec![],
+                    },
+                }),
+            )
+            .expect("publish recovered catalog");
+        assert!(update.forward.available);
+    }
+
+    fn contend_enablement(
+        registry: &RuntimeRegistry,
+        pause_at: EnablementStage,
+        first: impl FnOnce() + Send,
+        second: impl FnOnce(),
+    ) {
+        let (paused, at_boundary) = mpsc::channel();
+        let (resume, contender_checked) = mpsc::channel();
+        let (checked, before_apply) = mpsc::channel();
+        let publication_first = pause_at == EnablementStage::AfterSnapshot;
+        let owner = registry.clone();
+        std::thread::scope(|threads| {
+            threads.spawn(move || {
+                ENABLEMENT_HOOK.set(Some(Box::new(move |stage| {
+                    if stage == pause_at {
+                        paused.send(()).expect("notify contender");
+                        wait_for_enablement_stage(&contender_checked, "contender checks lock");
+                    } else if publication_first && stage == EnablementStage::BeforeApply {
+                        assert_enablement_lock_held(&owner);
+                        checked.send(()).expect("notify contender before apply");
+                    }
+                })));
+                first();
+            });
+            wait_for_enablement_stage(&at_boundary, "first writer reaches boundary");
+            assert_enablement_lock_held(registry);
+            resume.send(()).expect("resume first writer");
+            // Keep the contender off the mutex until the publisher checks it.
+            if publication_first {
+                wait_for_enablement_stage(&before_apply, "publisher checks lock before apply");
+            }
+            second();
+        });
+    }
+
+    fn wait_for_enablement_stage(receiver: &mpsc::Receiver<()>, stage: &str) {
+        assert!(
+            receiver.recv_timeout(Duration::from_secs(5)).is_ok(),
+            "timed out waiting for {stage}"
+        );
+    }
+
+    fn assert_enablement_lock_held(registry: &RuntimeRegistry) {
+        assert!(
+            matches!(
+                registry.namespace_lock.try_lock(),
+                Err(TryLockError::WouldBlock)
+            ),
+            "namespace lock was released during enablement contention"
+        );
+    }
 
     fn sample_tool() -> ToolEntry {
         ToolEntry {
