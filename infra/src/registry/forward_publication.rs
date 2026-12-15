@@ -371,6 +371,8 @@ impl RuntimeRegistry {
         let capabilities = discovered.capabilities;
         let mut skipped = Vec::new();
         let tools = self.prepare_tools(forward_id, namespace, capabilities.tools, &mut skipped);
+        #[cfg(test)]
+        super::tests::reach_enablement_stage(super::tests::EnablementStage::AfterSnapshot);
         let resources =
             self.prepare_resources(forward_id, namespace, capabilities.resources, &mut skipped);
         let prompts =
@@ -379,6 +381,8 @@ impl RuntimeRegistry {
         target.server_info = discovered.server_info;
         target.available = true;
         let _publication = self.lock_forward_publication();
+        #[cfg(test)]
+        super::tests::reach_enablement_stage(super::tests::EnablementStage::BeforeApply);
         let counts = PublishedCounts {
             tools: tools.apply(&self.tools),
             resources: resources.apply(&self.resources),
