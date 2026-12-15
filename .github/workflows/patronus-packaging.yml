@@ -1,26 +1,32 @@
 name: Patronus packaging
 
+# Runs for Patronus packaging changes. Run it by hand for other changes.
 on:
   pull_request:
     paths:
+      - .dockerignore
       - .github/workflows/early-access.yml
       - .github/workflows/patronus-packaging.yml
       - .github/workflows/release.yml
-      - Cargo.lock
-      - Cargo.toml
       - Containerfile
       - ONNX-Runtime-LICENSE
       - ThirdPartyNotices.txt
-      - features/evaluator/**
+      - features/evaluator/Cargo.toml
+      - features/evaluator/src/engines/patronus.rs
+      - features/evaluator/src/engines/patronus/**
       - server/Cargo.toml
-      - server/src/default.yaml
       - tests/patronus/**
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: patronus-packaging-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  patronus-packaging:
+  headless-binary:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,6 +45,11 @@ jobs:
           trap 'kill "$server" 2>/dev/null || true; wait "$server" || true; cat "$state/server.log"; rm -rf "$state"' EXIT
           bash tests/patronus/smoke.sh http://127.0.0.1:8080 http://127.0.0.1:8081/default/mcp \
             "$PWD/features/evaluator/tests/fixtures/pass.wat"
+
+  headless-container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Smoke test headless container
         run: |
           docker build -f Containerfile --build-arg VARIANT=headless -t wanaku-patronus-smoke .
