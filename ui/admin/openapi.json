@@ -3359,7 +3359,7 @@
         "operationId": "list_tools",
         "responses": {
           "200": {
-            "description": "List all tools",
+            "description": "List all tools. For forwarded tools, uri is the Wanaku MCP endpoint for the tool namespace.",
             "content": {
               "application/json": {
                 "schema": {

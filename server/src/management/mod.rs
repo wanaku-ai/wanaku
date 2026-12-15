@@ -195,7 +195,11 @@ fn dispatch_service(
 
 fn dispatch_tool(ctx: &HttpContext<'_>, registry: &RuntimeRegistry) -> Option<Response<Vec<u8>>> {
     match resolve_tool_route(ctx.method, ctx.path) {
-        ToolRoute::List => Some(handle_tool_list(registry)),
+        ToolRoute::List => Some(handle_tool_list(
+            registry,
+            ctx.headers,
+            wanaku_types::config::ENV.mcp_public_url.as_deref(),
+        )),
         ToolRoute::GetByName(name) => Some(handle_tool_get(
             registry,
             &namespace_param(ctx.query),

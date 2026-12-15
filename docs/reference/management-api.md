@@ -46,7 +46,7 @@ The `data` value can be an object, an array, or `null`. This envelope keeps the 
 | `GET` | `/openapi.json` | Get the OpenAPI document. |
 | `GET` | `/api/v1/management/info` | Get the server name, the version, and the public MCP URL (`mcpPublicUrl`, `null` when `WANAKU_MCP_PUBLIC_URL` is not set). |
 | `GET` | `/api/v1/management/statistics` | Get registry counts. |
-| `GET` | `/api/v1/tools` | List tools. |
+| `GET` | `/api/v1/tools` | List tools. For forwarded tools, `uri` gives the Wanaku MCP endpoint for the tool namespace. Set `WANAKU_MCP_PUBLIC_URL` to specify the public base URL. Otherwise, Wanaku uses the request host and port 8081. |
 | `GET` | `/api/v1/tools/{name}` | Get a tool. Use the optional `namespace` query parameter. |
 | `DELETE` | `/api/v1/tools/{name}` | Delete a tool. Use the optional `namespace` query parameter. |
 | `PUT` | `/api/v1/tools/{name}/enable` | Enable a tool. Use the optional `namespace` query parameter. |

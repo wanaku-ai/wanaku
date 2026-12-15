@@ -22,8 +22,42 @@ use wanaku_types::registry::{
     ResourceRegistry, ToolEntry, ToolRegistry,
 };
 
-pub(super) fn handle_tool_list(registry: &RuntimeRegistry) -> Response<Vec<u8>> {
-    let tools = registry.list_tools();
+pub(super) fn handle_tool_list(
+    registry: &RuntimeRegistry,
+    headers: &http::HeaderMap,
+    public_url: Option<&str>,
+) -> Response<Vec<u8>> {
+    let base = public_url.map_or_else(
+        || {
+            let authority = headers
+                .get(http::header::HOST)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<http::uri::Authority>().ok());
+            let host = authority
+                .as_ref()
+                .map_or("localhost", http::uri::Authority::host);
+            let scheme = match headers
+                .get("x-forwarded-proto")
+                .and_then(|v| v.to_str().ok())
+            {
+                Some("https") => "https",
+                _ => "http",
+            };
+            format!("{scheme}://{host}:8081")
+        },
+        str::to_owned,
+    );
+    let mut tools = registry.list_tools();
+    for tool in &mut tools {
+        if tool.is_mcp_forward() {
+            let namespace = tool
+                .namespace
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or(wanaku_types::registry::DEFAULT_NAMESPACE);
+            tool.uri = format!("{base}/{namespace}/mcp");
+        }
+    }
     json_ok(&serde_json::json!(tools))
 }
 
@@ -1942,14 +1976,63 @@ mod tests {
     #[test]
     fn tool_list_empty_then_populated() {
         let registry = RuntimeRegistry::new();
-        let resp = handle_tool_list(&registry);
+        let resp = handle_tool_list(&registry, &http::HeaderMap::new(), None);
         assert_eq!(resp.status(), 200);
         assert_eq!(data_field(&resp).as_array().map(|a| a.len()), Some(0));
 
         registry.register_tool(test_tool("t1"));
 
-        let resp = handle_tool_list(&registry);
+        let resp = handle_tool_list(&registry, &http::HeaderMap::new(), None);
         assert_eq!(data_field(&resp).as_array().map(|a| a.len()), Some(1));
+        assert_eq!(data_field(&resp)[0]["uri"], "u");
+    }
+
+    #[test]
+    fn tool_list_uses_default_namespace_for_forward_without_namespace() {
+        let registry = RuntimeRegistry::new();
+        let mut tool = test_tool("weather");
+        tool.type_ = wanaku_types::registry::MCP_FORWARD_TYPE.to_owned();
+        registry.register_tool(tool);
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("[::1]:8080"),
+        );
+        headers.insert("x-forwarded-proto", http::HeaderValue::from_static("https"));
+        let response = handle_tool_list(&registry, &headers, None);
+        assert_eq!(
+            data_field(&response)[0]["uri"],
+            "https://[::1]:8081/default/mcp"
+        );
+    }
+
+    #[test]
+    fn tool_list_advertises_namespace_endpoint_without_changing_discovery_data() {
+        let registry = RuntimeRegistry::new();
+        let mut tool = test_tool("weather");
+        tool.type_ = wanaku_types::registry::MCP_FORWARD_TYPE.to_owned();
+        tool.forward_id = Some("remote".to_owned());
+        tool.namespace = Some("sales".to_owned());
+        tool.uri = "https://downstream.example/mcp".to_owned();
+        registry.register_tool(tool);
+
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("admin.example:8080"),
+        );
+        let response = handle_tool_list(&registry, &headers, Some("https://public.example/proxy"));
+        assert_eq!(
+            data_field(&response)[0]["uri"],
+            "https://public.example/proxy/sales/mcp"
+        );
+        let response = handle_tool_list(&registry, &headers, None);
+        assert_eq!(
+            data_field(&response)[0]["uri"],
+            "http://admin.example:8081/sales/mcp"
+        );
+        let stored = handle_tool_get(&registry, "sales", "weather");
+        assert_eq!(data_field(&stored)["uri"], "https://downstream.example/mcp");
     }
 
     #[test]
@@ -2896,7 +2979,7 @@ mod tests {
     #[test]
     fn success_response_has_null_error() {
         let registry = RuntimeRegistry::new();
-        let resp = handle_tool_list(&registry);
+        let resp = handle_tool_list(&registry, &http::HeaderMap::new(), None);
         let body = parse_body(&resp);
         assert!(body.get("error").is_some());
         assert!(body["error"].is_null());

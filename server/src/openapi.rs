@@ -188,7 +188,7 @@ const fn delete_agent() {}
 // -- Tools --------------------------------------------------------------------
 
 #[utoipa::path(get, path = "/api/v1/tools", tag = "Tools",
-    responses((status = 200, description = "List all tools", body = Vec<ToolEntry>))
+    responses((status = 200, description = "List all tools. For forwarded tools, uri is the Wanaku MCP endpoint for the tool namespace.", body = Vec<ToolEntry>))
 )]
 const fn list_tools() {}
 
@@ -1430,6 +1430,17 @@ mod tests {
             delete["responses"]["409"]["description"]
                 .as_str()
                 .is_some_and(|d| d.contains("precondition"))
+        );
+    }
+
+    #[test]
+    fn tool_list_documents_forwarded_uri() {
+        let value = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
+        assert!(
+            value
+                .pointer("/paths/~1api~1v1~1tools/get/responses/200/description")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|text| text.contains("Wanaku MCP endpoint"))
         );
     }
 
