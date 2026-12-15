@@ -57,16 +57,24 @@ The default `ui` feature of `wanaku-server` embeds the admin UI. When `ui/admin/
    cargo build
    ```
 
-   To build the server without the admin UI and without Yarn, use the headless build:
+   To build the server without the admin UI and without Yarn, disable the default features. This build also excludes Patronus and ONNX Runtime:
 
    ```bash
    cargo build --no-default-features -p wanaku-server
    ```
 
+   The published headless variant includes Patronus. To build it, add `--features patronus`.
+
 2. Run the Rust tests:
 
    ```bash
    cargo test
+   ```
+
+   The workspace tests build the evaluator with Patronus. To test the evaluator without Patronus, run its tests on their own:
+
+   ```bash
+   cargo test -p wanaku-feature-evaluator
    ```
 
 3. Run the evaluator example action tests. These tests need the `.wasm` files in `actions/dist/`:

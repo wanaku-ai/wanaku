@@ -104,7 +104,7 @@ RUN mkdir -p types/src infra/src filters/src server/src \
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
     if [ "$VARIANT" = "headless" ]; then \
-      cargo build --release -p wanaku-server --no-default-features; \
+      cargo build --release -p wanaku-server --no-default-features --features patronus; \
     else \
       cargo build --release -p wanaku-server; \
     fi
@@ -127,7 +127,7 @@ RUN find types/src infra/src filters/src server/src features xtask/src \
 RUN --mount=type=cache,target=/root/.cargo/registry \
     --mount=type=cache,target=/src/target \
     if [ "$VARIANT" = "headless" ]; then \
-      cargo build --release -p wanaku-server --no-default-features; \
+      cargo build --release -p wanaku-server --no-default-features --features patronus; \
     else \
       cargo build --release -p wanaku-server; \
     fi \

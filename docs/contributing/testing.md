@@ -38,6 +38,8 @@ The evaluator crate has two in-process test suites: the default suite and the ex
 cargo test -p wanaku-feature-evaluator
 ```
 
+This command builds the evaluator without the `patronus` feature, so it does not run the Patronus tests. To include them, add `--features patronus`. The workspace `cargo test` command also includes them.
+
 The default suite also covers config parsing (including `result_schema`), trigger matching, evaluator state management, schema validation, and action result variants.
 
 **Example-action suite.** This suite tests the compiled example actions in `actions/dist/`, for example the safety-review and OPA allow algorithms. The suite contains `features/evaluator/tests/example_actions.rs` and the filter unit tests that run these actions. These tests use the `#[ignore]` attribute, so `cargo test` does not run them. If you run the suite and an action `.wasm` file is missing, the test fails.

@@ -87,7 +87,7 @@ distributions:
       - path: dist/wanaku-server-{{projectVersion}}-macos-aarch64.tar.gz
         platform: osx-aarch_64
 
-  # Headless Wanaku Server binary (built with --no-default-features).
+  # Headless Wanaku Server binary (built with --no-default-features --features patronus).
   wanaku-server-headless:
     type: BINARY
     executable:

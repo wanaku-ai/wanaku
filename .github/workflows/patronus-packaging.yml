@@ -12,6 +12,7 @@ on:
       - ONNX-Runtime-LICENSE
       - ThirdPartyNotices.txt
       - features/evaluator/**
+      - server/Cargo.toml
       - server/src/default.yaml
       - tests/patronus/**
 
@@ -30,7 +31,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Smoke test headless release binary
         run: |
-          cargo build --release --locked -p wanaku-server --no-default-features
+          cargo build --release --locked -p wanaku-server --no-default-features --features patronus
           state=$(mktemp -d)
           env -u ORT_DYLIB_PATH WANAKU_PERSIST_PATH="$state" \
             target/release/wanaku-server --wanaku-config "$state/wanaku.yaml" >"$state/server.log" 2>&1 &
