@@ -619,7 +619,7 @@ mod tests {
         {
             let backend = Arc::new(RedbRegistryPersistence::new(store.clone()));
             let registry = RuntimeRegistry::with_persistence(backend);
-            registry.load_persisted();
+            assert!(registry.load_persisted().is_ok());
             registry.register_tool(tool(None, "a", "v1"));
             registry.register_tool(tool(None, "b", "v1"));
             assert!(registry.remove_tool(DEFAULT_NAMESPACE, "b"));
@@ -628,7 +628,7 @@ mod tests {
         }
         let backend = Arc::new(RedbRegistryPersistence::new(store));
         let registry = RuntimeRegistry::with_persistence(backend);
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
         let reloaded = registry.get_tool(DEFAULT_NAMESPACE, "a").unwrap();
         assert_eq!(reloaded.description, "v1");
         assert_eq!(reloaded.uri, "test://uri");
@@ -698,7 +698,7 @@ mod tests {
         let registry = RuntimeRegistry::with_persistence(Arc::new(RedbRegistryPersistence::new(
             store.clone(),
         )));
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
         registry.register_tool(tool(None, "a", "v1"));
         registry.flush_persistence(Duration::from_secs(5)).unwrap();
 

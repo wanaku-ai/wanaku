@@ -538,7 +538,7 @@ mod tests {
             r#"{"namespaces":[{"name":"a","members":[]}],"forwards":[{"name":"f","namespace":"a","address":"http://backend/mcp"}]}"#,
         ] {
             let registry = RuntimeRegistry::with_persistence(Arc::new(SnapshotBackend(snapshot)));
-            registry.load_persisted();
+            assert!(registry.load_persisted().is_err());
             assert!(registry.get_namespace("a").is_none());
             assert!(registry.list_forwards().is_empty());
         }
@@ -549,7 +549,7 @@ mod tests {
         let registry = RuntimeRegistry::with_persistence(Arc::new(SnapshotBackend(
             r#"{"namespaces":[{"name":"integration","targets":["kafka"]},{"name":"kafka"}]}"#,
         )));
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
         assert!(registry.resolve_virtual_member("integration", "kafka"));
         assert!(
             registry
