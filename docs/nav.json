@@ -19,6 +19,7 @@
         { "text": "Pass secrets", "link": "operate/secrets" },
         { "text": "Deploy on Kubernetes and OpenShift", "link": "operate/kubernetes" },
         { "text": "Persist state", "link": "operate/persistence" },
+        { "text": "Import JSON files into redb", "link": "operate/import-redb" },
         { "text": "Authentication", "link": "operate/authentication" },
         { "text": "Secure a deployment", "link": "operate/secure-a-deployment" },
         { "text": "Admin UI", "link": "operate/admin-ui" },

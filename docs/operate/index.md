@@ -15,6 +15,7 @@ These pages are for operators who deploy and run Wanaku.
 - [Pass secrets to the Wanaku server](secrets.md): give the server the variables that `wanaku.yaml` refers to.
 - [Deploy Wanaku on Kubernetes and OpenShift](kubernetes.md): run Wanaku with plain manifests, or use the Wanaku Operator.
 - [Persist registry and revision state](persistence.md): keep the registry and the revision histories across restarts.
+- [Import JSON files into redb](import-redb.md) explains how to migrate an offline installation and preserve the source files.
 - [Authentication](authentication.md): put oauth2-proxy and Keycloak in front of Wanaku.
 - [Secure a Wanaku deployment](secure-a-deployment.md): check authentication, network exposure, secrets, and audit before you go live.
 - [Use the Wanaku Admin UI](admin-ui.md): find each page of the web console and the feature that it manages.
