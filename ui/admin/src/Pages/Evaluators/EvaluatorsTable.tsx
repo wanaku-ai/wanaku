@@ -1,4 +1,7 @@
+import { stringify } from 'lossless-json';
 import {
+  Accordion,
+  AccordionItem,
   Button,
   DataTable,
   Table,
@@ -101,6 +104,7 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
                     {header.header}
                   </TableHeader>
                 ))}
+                <TableHeader>Details</TableHeader>
                 <TableHeader>Actions</TableHeader>
               </TableRow>
             </TableHead>
@@ -108,11 +112,34 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
               {rows.map((row) => {
                 const evaluator = evaluators.find((ev) => ev.name === row.id);
                 if (evaluator) {
+                  const schema = getLlmConfiguration(evaluator)?.result_schema;
                   return (
                     <TableRow {...getRowProps({ row })}>
                       {row.cells.map((cell) => (
                         <TableCell key={cell.id}>{cell.value}</TableCell>
                       ))}
+                      <TableCell>
+                        <Accordion>
+                          <AccordionItem title="View details">
+                            <dl>
+                              <dt>Processor Path</dt>
+                              <dd>{evaluator.processor.path}</dd>
+                              {schema != null && (
+                                <>
+                                  <dt>Result Schema</dt>
+                                  <dd>
+                                    <pre
+                                      style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}
+                                    >
+                                      {stringify(schema, null, 2)}
+                                    </pre>
+                                  </dd>
+                                </>
+                              )}
+                            </dl>
+                          </AccordionItem>
+                        </Accordion>
+                      </TableCell>
                       <TableCell>
                         <Button
                           kind="ghost"
@@ -137,7 +164,7 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
               })}
               {evaluators.length === 0 && (
                 <TableEmptyState
-                  colSpan={headers.length + 1}
+                  colSpan={headers.length + 2}
                   title="No evaluators configured"
                   body="Click Add Evaluator to create your first evaluator definition."
                 />

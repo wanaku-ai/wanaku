@@ -83,7 +83,9 @@ management API, including out of evaluator revision history. See
 | `operation` | string | `classify` (pick a label), `filter` (return structured data), or `augment` (enrich prompt) |
 | `prompt` | string | System prompt for the LLM. The engine builds a user prompt with request context. |
 | `connection` | string | Name of an entry in `llm_connections` (see above) |
-| `result_schema` | object | Optional JSON Schema for validating LLM output. When set, the host validates the LLM result before passing it to the WASM guest. On mismatch, retries once with a correction prompt. |
+| `result_schema` | object or boolean | Optional JSON Schema for validating LLM output. When set, the host validates the LLM result before passing it to the WASM guest. If the result does not match, the host retries once with a correction prompt. |
+
+In the admin UI, open the evaluator editor to edit **Result Schema** for an LLM evaluator. Select **Format JSON** to indent the JSON. Clear the field to remove the schema. The editor shows syntax and schema errors next to the field. On the Evaluators page, open **View details** to see the processor path and the saved result schema.
 
 **How the LLM sees context:** The engine builds a user prompt containing:
 

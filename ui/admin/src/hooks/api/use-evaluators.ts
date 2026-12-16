@@ -1,16 +1,23 @@
 import {
-  activateEvaluatorRevision,
-  getActiveEvaluatorRevision,
-  getEvaluatorRevision,
+  getActivateEvaluatorRevisionUrl,
+  getGetActiveEvaluatorRevisionUrl,
+  getGetEvaluatorRevisionUrl,
   getPatronusDownloads,
   installPatronusModel,
+  updatePatronusDownloads,
   listEvaluatorLlmConnections,
   listEvaluatorRevisions,
-  updateEvaluators,
-  updatePatronusDownloads,
+  getUpdateEvaluatorsUrl,
 } from '../../api/wanaku-router-api';
-import { ApiError } from '../../custom-fetch';
-import type { EvaluatorRevisionResponse, PatronusModel, RevisionMetadata } from '../../models';
+import { parse, stringify } from 'lossless-json';
+import { ApiError, customFetch } from '../../custom-fetch';
+import type {
+  ActivateRevisionRequest,
+  EvaluatorRevisionResponse,
+  PatronusModel,
+  RevisionMetadata,
+  UpdateEvaluatorsRequest,
+} from '../../models';
 import { revisionErrorKind, type RevisionErrorKind } from '../../utils/revision-error';
 
 export type {
@@ -28,12 +35,31 @@ export type EvaluatorErrorKind = RevisionErrorKind;
 
 export const evaluatorErrorKind = revisionErrorKind;
 
+async function fetchEvaluatorRevision(
+  url: string,
+  options: RequestInit,
+): Promise<EvaluatorRevisionResponse> {
+  const response = await customFetch<{ data: EvaluatorRevisionResponse }>(url, options, (text) =>
+    parse(text),
+  );
+  // Convert only typed numeric fields. Schemas and Noul payloads contain arbitrary JSON.
+  const { revision, evaluators } = response.data;
+  revision.id = Number(revision.id);
+  for (const { engine } of evaluators) {
+    if (engine.type === 'patronus' && engine.threshold !== undefined) {
+      engine.threshold = Number(engine.threshold);
+    }
+  }
+  return response.data;
+}
+
 /** Loads the active revision. Only a 404 from the active-revision endpoint means `absent`. */
 export const getActiveRevision = async (): Promise<ActiveEvaluatorRevision> => {
   try {
-    const response = await getActiveEvaluatorRevision();
-    if (response.status === 200) return { state: 'active', revision: response.data };
-    return { state: 'absent' };
+    const revision = await fetchEvaluatorRevision(getGetActiveEvaluatorRevisionUrl(), {
+      method: 'GET',
+    });
+    return { state: 'active', revision };
   } catch (error) {
     if (error instanceof ApiError && error.status === 404) return { state: 'absent' };
     throw error;
@@ -48,11 +74,7 @@ export const listRevisions = async (): Promise<RevisionMetadata[]> => {
 
 /** Loads one revision. A missing revision rejects with an `ApiError` with status 404. */
 export const getRevision = async (id: number): Promise<EvaluatorRevisionResponse> => {
-  const response = await getEvaluatorRevision(id);
-  if (response.status !== 200) {
-    throw new ApiError(response.data.error, response.status, response.data.data);
-  }
-  return response.data;
+  return fetchEvaluatorRevision(getGetEvaluatorRevisionUrl(id), { method: 'GET' });
 };
 
 /**
@@ -64,14 +86,15 @@ export const saveEvaluators = async (
   evaluators: EvaluatorRevisionResponse['evaluators'],
   expectedRevision?: number,
 ): Promise<EvaluatorRevisionResponse> => {
-  const response = await updateEvaluators({
+  const body: UpdateEvaluatorsRequest = {
     evaluators,
     expected_revision: expectedRevision ?? null,
+  };
+  return fetchEvaluatorRevision(getUpdateEvaluatorsUrl(), {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: stringify(body),
   });
-  if (response.status !== 200) {
-    throw new ApiError(response.data.error, response.status, response.data.data);
-  }
-  return response.data;
 };
 
 /** Activates the configuration of a historical revision as a new revision. */
@@ -79,13 +102,12 @@ export const activateRevision = async (
   id: number,
   expectedRevision?: number,
 ): Promise<EvaluatorRevisionResponse> => {
-  const response = await activateEvaluatorRevision(id, {
-    expected_revision: expectedRevision ?? null,
+  const body: ActivateRevisionRequest = { expected_revision: expectedRevision ?? null };
+  return fetchEvaluatorRevision(getActivateEvaluatorRevisionUrl(id), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
   });
-  if (response.status !== 200) {
-    throw new ApiError(response.data.error, response.status, response.data.data);
-  }
-  return response.data;
 };
 
 export const listLlmConnections = () => listEvaluatorLlmConnections();

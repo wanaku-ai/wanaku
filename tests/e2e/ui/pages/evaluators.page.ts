@@ -48,6 +48,10 @@ export class EvaluatorsPage extends BasePage {
     return this.modal().locator(Carbon.textInput('opa-decision-path'));
   }
 
+  resultSchemaInput() {
+    return this.modal().getByRole('textbox', { name: 'Result Schema (optional)' });
+  }
+
   evaluatorRow(name: string) {
     return this.page.locator(Carbon.tableRow).filter({ hasText: name });
   }
