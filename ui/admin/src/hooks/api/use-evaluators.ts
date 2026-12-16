@@ -9,7 +9,7 @@ import {
   listEvaluatorRevisions,
   getUpdateEvaluatorsUrl,
 } from '../../api/wanaku-router-api';
-import { parse, stringify, isLosslessNumber } from 'lossless-json';
+import { parse, stringify } from 'lossless-json';
 import { ApiError, customFetch } from '../../custom-fetch';
 import type {
   ActivateRevisionRequest,
@@ -35,27 +35,21 @@ export type EvaluatorErrorKind = RevisionErrorKind;
 
 export const evaluatorErrorKind = revisionErrorKind;
 
-// Keep exact numbers inside schemas and retain the generated types for the other fields.
-function normalizeRevisionNumbers(value: unknown): unknown {
-  if (isLosslessNumber(value)) return Number(value.value);
-  if (Array.isArray(value)) return value.map(normalizeRevisionNumbers);
-  if (!value || typeof value !== 'object') return value;
-
-  return Object.fromEntries(
-    Object.entries(value).map(([key, child]) => [
-      key,
-      key === 'result_schema' ? child : normalizeRevisionNumbers(child),
-    ]),
-  );
-}
-
 async function fetchEvaluatorRevision(
   url: string,
   options: RequestInit,
 ): Promise<EvaluatorRevisionResponse> {
   const response = await customFetch<{ data: EvaluatorRevisionResponse }>(url, options, (text) =>
-    normalizeRevisionNumbers(parse(text)),
+    parse(text),
   );
+  // Convert only typed numeric fields. Schemas and Noul payloads contain arbitrary JSON.
+  const { revision, evaluators } = response.data;
+  revision.id = Number(revision.id);
+  for (const { engine } of evaluators) {
+    if (engine.type === 'patronus' && engine.threshold !== undefined) {
+      engine.threshold = Number(engine.threshold);
+    }
+  }
   return response.data;
 }
 

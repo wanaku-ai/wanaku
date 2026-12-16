@@ -16,6 +16,20 @@ const validators = new Map([
   [defaultDialect, draft2020Validator],
 ]);
 
+// Ajv applies the root metaschema to embedded resources. Let the server handle
+// documents that declare another dialect in the schema tree.
+function hasOtherDialect(value: unknown, root: string): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (
+    '$schema' in value &&
+    typeof value.$schema === 'string' &&
+    value.$schema.replace(/#$/, '') !== root
+  ) {
+    return true;
+  }
+  return Object.values(value).some((child) => hasOtherDialect(child, root));
+}
+
 export function parseResultSchema(text: string): { value?: unknown; error?: string } {
   if (!text.trim()) return {};
 
@@ -48,7 +62,7 @@ export function parseResultSchema(text: string): { value?: unknown; error?: stri
   const validator = validators.get(metaSchemaId);
   // Use only bundled metaschemas. The server resolves references and validates other dialects.
   // Ajv uses JavaScript numbers. Leave validation of exact numbers to the server.
-  if (validator && !hasLossyNumbers) {
+  if (validator && !hasLossyNumbers && !hasOtherDialect(value, metaSchemaId)) {
     const validate = validator.getSchema(metaSchemaId);
     if (validate && !validate(JSON.parse(text))) {
       return { value, error: `Invalid JSON Schema. ${validator.errorsText(validate.errors)}` };

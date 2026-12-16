@@ -125,6 +125,60 @@ test.describe('Evaluators', () => {
     await expect(schemaInput).toHaveValue('');
   });
 
+  test('processor-only edit preserves mixed drafts and exact TypeSafe sibling values', async ({ page }) => {
+    const evaluator = llmEvaluatorData();
+    const schema = {
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      $defs: {
+        tuple: {
+          $id: 'https://example.org/tuple',
+          $schema: 'http://json-schema.org/draft-07/schema#',
+          items: [{ type: 'string' }],
+        },
+      },
+      $ref: 'https://example.org/tuple',
+    };
+    const decimal = rawJSON('0.12345678901234567890123456789');
+    const sibling = {
+      ...evaluator,
+      name: 'typesafe-sibling',
+      engine: {
+        type: 'typesafe-system-one',
+        connection: 'system-one',
+        noul: {
+          id: 'score',
+          instructions: { threshold: decimal },
+          criteria: { true: [decimal], false: rawJSON('9007199254740993') },
+        },
+      },
+    };
+    const active = {
+      revision: evaluatorRevision({ id: 1 }),
+      evaluators: [
+        { ...evaluator, engine: { ...evaluator.engine, result_schema: schema } },
+        sibling,
+      ],
+    };
+    await mockEvaluators(page, {
+      revisions: [active],
+      activeId: 1,
+      updates: [{ json: { data: { ...active, revision: evaluatorRevision({ id: 2 }) } } }],
+    });
+    await evaluators.goto();
+    await evaluators.editEvaluator(evaluator.name);
+    await evaluators.modal().getByLabel('Processor Path').fill('/actions/new.wasm');
+    const put = page.waitForRequest((request) =>
+      request.method() === 'PUT' && new URL(request.url()).pathname === '/api/v1/evaluators',
+    );
+    await evaluators.submitModal();
+    const request = await put;
+    expect(request.postDataJSON().evaluators[0]).toMatchObject({
+      processor: { path: '/actions/new.wasm' },
+      engine: { result_schema: schema },
+    });
+    expect(request.postData()).toContain(JSON.stringify(sibling));
+  });
+
   test('round trips exact JSON Schema numbers through formatting and saving', async ({ page }) => {
     const integer = '9007199254740993';
     const originalFraction = '0.12345678901234567890123456789';
