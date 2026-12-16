@@ -68,11 +68,7 @@ impl crate::app::AppPersistence {
     }
 
     fn check_readable(&self) -> Result<(), String> {
-        if let Some(backend) = &self.registry {
-            backend
-                .load()
-                .map_err(|error| format!("cannot read registry: {error}"))?;
-        }
+        // Assembly restores the registry once and propagates validation and read errors.
         if let Some(backend) = &self.audit {
             backend
                 .load()

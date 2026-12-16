@@ -163,7 +163,7 @@ fn build_core(
     mut persistence: AppPersistence,
     broker: &Arc<CredentialBroker>,
 ) -> Result<CoreRuntime, String> {
-    let registry = build_registry(persistence.registry.take());
+    let registry = build_registry(persistence.registry.take())?;
     // Paired with InterceptFeature: adds x-request-id to tool schemas for conversation tracking
     registry.enable_request_id_injection();
 
@@ -257,15 +257,15 @@ fn build_pipelines(
     Ok((health_registry, kv_stores, pipelines))
 }
 
-fn build_registry(backend: Option<Arc<dyn PersistenceBackend>>) -> RuntimeRegistry {
+fn build_registry(backend: Option<Arc<dyn PersistenceBackend>>) -> Result<RuntimeRegistry, String> {
     match backend {
         Some(backend) => {
             info!("registry persistence enabled");
             let registry = RuntimeRegistry::with_persistence(backend);
-            registry.load_persisted();
-            registry
+            registry.load_persisted()?;
+            Ok(registry)
         }
-        None => RuntimeRegistry::new(),
+        None => Ok(RuntimeRegistry::new()),
     }
 }
 
@@ -643,7 +643,7 @@ bindings:
     {
         use wanaku_infra::registry::BindingWrite;
 
-        let registry = super::build_registry(Some(backend.clone()));
+        let registry = super::build_registry(Some(backend.clone()))?;
         load_bindings(config, &registry);
         let original = registry
             .get_binding("b1")
@@ -661,7 +661,7 @@ bindings:
         config: &serde_yaml::Value,
         original: &super::CredentialBinding,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let registry = super::build_registry(Some(backend));
+        let registry = super::build_registry(Some(backend))?;
         load_bindings(&serde_yaml::Value::Null, &registry);
         assert!(registry.get_binding("b1").is_none());
         load_bindings(config, &registry);
@@ -685,7 +685,7 @@ bindings:
         let config = serde_yaml::from_str(B1_BINDING)?;
         let (original, updated) = persist_runtime_update(&backend, &config)?;
 
-        let registry = super::build_registry(Some(backend.clone()));
+        let registry = super::build_registry(Some(backend.clone()))?;
         load_bindings(&serde_yaml::Value::Null, &registry);
         let restored = registry
             .get_binding("b1")

@@ -480,26 +480,31 @@ impl RuntimeRegistry {
     ///
     /// Inserts directly into the DashMaps to avoid triggering
     /// `persist()` on every entry (the data already came from disk).
-    pub fn load_persisted(&self) {
+    pub fn load_persisted(&self) -> Result<(), String> {
         let Some(persistence) = &self.persistence else {
-            return;
+            return Ok(());
         };
 
-        let snapshot = match persistence.backend.load() {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!(error = %e, "failed to load persisted registry");
-                return;
-            }
-        };
-
+        let mut snapshot = persistence
+            .backend
+            .load()
+            .map_err(|error| format!("cannot read registry: {error}"))?;
         let mut changes = self.lock_namespaces();
-        if let Err(error) = self.validate_snapshot_namespaces(&snapshot) {
-            tracing::error!(%error, "invalid persisted namespace graph; snapshot was not loaded");
-            return;
-        }
+        self.validate_snapshot_namespaces(&snapshot)
+            .map_err(|error| format!("invalid persisted namespace graph: {error}"))?;
 
-        self.load_persisted_agents(snapshot.agents);
+        // Finish all fallible preparation before publishing any records.
+        let agents = snapshot
+            .agents
+            .into_iter()
+            .map(crate::agents::RegisteredAgent::new)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| format!("invalid persisted agent: {error}"))?;
+        for binding in &mut snapshot.bindings {
+            binding.cache_generation =
+                next_binding_generation().map_err(|error| error.to_string())?;
+        }
+        self.load_persisted_agents(agents);
         self.load_persisted_entries(snapshot.tools, snapshot.resources, snapshot.prompts);
         for namespace in snapshot.namespaces {
             self.namespaces.insert(namespace.name.clone(), namespace);
@@ -507,6 +512,7 @@ impl RuntimeRegistry {
         self.load_persisted_forwards(&mut changes, snapshot.forwards, snapshot.bindings);
 
         tracing::info!("loaded registry from persistence backend");
+        Ok(())
     }
 
     /// Load the persisted forwards and credential bindings, and drop their
@@ -524,12 +530,7 @@ impl RuntimeRegistry {
             forward.is_static = false;
             self.insert_forward(forward);
         }
-        for mut binding in bindings {
-            let Ok(generation) = next_binding_generation() else {
-                tracing::error!("credential binding cache identity exhausted");
-                break;
-            };
-            binding.cache_generation = generation;
+        for binding in bindings {
             changes.bindings.remove(&binding.id);
             self.bindings.insert(binding.id.clone(), binding);
         }
@@ -537,27 +538,22 @@ impl RuntimeRegistry {
 
     /// Load the persisted agents. Each agent namespace that does not exist yet
     /// is created.
-    fn load_persisted_agents(&self, agents: Vec<wanaku_types::agents::AgentEntry>) {
+    fn load_persisted_agents(&self, agents: Vec<crate::agents::RegisteredAgent>) {
         for agent in agents {
-            match crate::agents::RegisteredAgent::new(agent) {
-                Ok(agent) => {
-                    let namespace = agent.entry.namespace.clone();
-                    self.namespaces
-                        .entry(namespace.clone())
-                        .or_insert_with(|| NamespaceEntry {
-                            members: None,
-                            name: namespace,
-                            labels: HashMap::new(),
-                            auth_required: None,
-                            audience: None,
-                        });
-                    self.agents.insert(
-                        format!("{}/{}", agent.entry.namespace, agent.entry.name),
-                        agent,
-                    );
-                }
-                Err(error) => tracing::warn!(%error, "invalid persisted agent skipped"),
-            }
+            let namespace = agent.entry.namespace.clone();
+            self.namespaces
+                .entry(namespace.clone())
+                .or_insert_with(|| NamespaceEntry {
+                    members: None,
+                    name: namespace,
+                    labels: HashMap::new(),
+                    auth_required: None,
+                    audience: None,
+                });
+            self.agents.insert(
+                format!("{}/{}", agent.entry.namespace, agent.entry.name),
+                agent,
+            );
         }
     }
 
@@ -2571,7 +2567,7 @@ mod tests {
         });
         let registry = RuntimeRegistry::with_persistence(backend);
 
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
 
         assert!(registry.get_forward("persisted-forward").is_some());
         assert!(
@@ -2608,7 +2604,7 @@ mod tests {
             "prompts": [{"name": "p"}]
         })));
         let registry = RuntimeRegistry::with_persistence(backend);
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
 
         let legacy = registry.get_tool(DEFAULT_NAMESPACE, "legacy");
         assert_eq!(
@@ -2633,7 +2629,7 @@ mod tests {
             "tools": [tool("default", "a"), tool("other", "b")]
         })));
         let registry = RuntimeRegistry::with_persistence(backend);
-        registry.load_persisted();
+        assert!(registry.load_persisted().is_ok());
 
         assert_eq!(registry.tool_count(), 2);
         assert!(registry.get_tool("default", "echo").is_some());
@@ -2954,7 +2950,7 @@ mod tests {
             .expect("persisted");
 
         let recovered = RuntimeRegistry::with_persistence(backend);
-        recovered.load_persisted();
+        assert!(recovered.load_persisted().is_ok());
 
         assert!(recovered.get_forward("from-config").is_none());
         let forward = recovered.get_forward("from-api").expect("runtime forward");
@@ -3059,14 +3055,14 @@ mod tests {
             .flush_persistence(Duration::from_secs(2))
             .expect("persisted");
         let recovered = RuntimeRegistry::with_persistence(backend);
-        recovered.load_persisted();
+        assert!(recovered.load_persisted().is_ok());
         let agent = recovered.get_agent("default", "worker").expect("recovered");
         assert_eq!(agent.labels.get("owner").map(String::as_str), Some("a"));
 
         let old = r#"{"agents":[{"name":"worker","address":"http://agent.example/rpc"}]}"#;
         let old_backend = Arc::new(Backend(Mutex::new(old.to_owned())));
         let from_old = RuntimeRegistry::with_persistence(old_backend);
-        from_old.load_persisted();
+        assert!(from_old.load_persisted().is_ok());
         let agent = from_old.get_agent("default", "worker").expect("old agent");
         assert!(agent.labels.is_empty());
     }
@@ -3166,7 +3162,7 @@ mod tests {
     /// Loads the persisted agents into a new registry and checks them.
     fn assert_agents_recovered(backend: Arc<Backend>) {
         let recovered = RuntimeRegistry::with_persistence(backend);
-        recovered.load_persisted();
+        assert!(recovered.load_persisted().is_ok());
         assert_eq!(recovered.list_agents().len(), 2);
         assert!(recovered.get_namespace("blue").is_some());
         assert!(recovered.remove_agent("blue", "worker"));

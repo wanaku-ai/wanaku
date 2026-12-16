@@ -98,7 +98,7 @@ fn measure_registry(
     }
     registry.save(&snapshot)?;
     let runtime = RuntimeRegistry::with_persistence(Arc::from(registry));
-    runtime.load_persisted();
+    runtime.load_persisted()?;
     measure(path, &format!("{backend},{count},registry"), 32, || {
         for i in 0..32 {
             snapshot.namespaces[0].audience = Some(i.to_string());
