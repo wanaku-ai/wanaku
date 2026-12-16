@@ -1,6 +1,6 @@
 ---
 title: Import JSON files into redb
-description: Move an offline Wanaku installation to a new local redb database.
+description: Import Wanaku registry data, audit events, revision history, and plugin settings into a local redb database without changing the source JSON files.
 ---
 
 # Import JSON files into redb
