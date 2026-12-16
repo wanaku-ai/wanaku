@@ -8,9 +8,11 @@ import {
   TableHead,
   TableHeader,
   TableRow,
+  TableToolbar,
+  TableToolbarContent,
   Tag,
 } from '@carbon/react';
-import { View } from '@carbon/icons-react';
+import { Add, Edit, TrashCan, View } from '@carbon/icons-react';
 import React from 'react';
 import type { CredentialBinding } from '../../models';
 import { TableEmptyState } from '../EmptyTableState';
@@ -18,7 +20,10 @@ import { formatMechanism } from './bindings';
 
 interface BindingsTableProps {
   bindings: CredentialBinding[];
+  onAdd: () => void;
   onViewDetails: (binding: CredentialBinding) => void;
+  onEdit: (binding: CredentialBinding) => void;
+  onDelete: (binding: CredentialBinding) => void;
 }
 
 const headers = [
@@ -31,7 +36,13 @@ const headers = [
   { key: 'revision', header: 'Revision' },
 ];
 
-export const BindingsTable: React.FC<BindingsTableProps> = ({ bindings, onViewDetails }) => {
+export const BindingsTable: React.FC<BindingsTableProps> = ({
+  bindings,
+  onAdd,
+  onViewDetails,
+  onEdit,
+  onDelete,
+}) => {
   const bindingsById = new Map(bindings.map((binding) => [binding.id, binding]));
 
   const rows = bindings.map((binding) => ({
@@ -50,11 +61,19 @@ export const BindingsTable: React.FC<BindingsTableProps> = ({ bindings, onViewDe
         {({
           rows: tableRows,
           headers: tableHeaders,
+          getToolbarProps,
           getTableProps,
           getHeaderProps,
           getRowProps,
         }) => (
           <TableContainer>
+            <TableToolbar {...getToolbarProps()}>
+              <TableToolbarContent>
+                <Button renderIcon={Add} onClick={onAdd}>
+                  Add Binding
+                </Button>
+              </TableToolbarContent>
+            </TableToolbar>
             <Table {...getTableProps()} aria-label="Credential bindings">
               <TableHead>
                 <TableRow>
@@ -63,7 +82,7 @@ export const BindingsTable: React.FC<BindingsTableProps> = ({ bindings, onViewDe
                       {header.header}
                     </TableHeader>
                   ))}
-                  <TableHeader>Details</TableHeader>
+                  <TableHeader>Actions</TableHeader>
                 </TableRow>
               </TableHead>
               <TableBody>
@@ -105,6 +124,20 @@ export const BindingsTable: React.FC<BindingsTableProps> = ({ bindings, onViewDe
                           iconDescription={`View binding ${binding.id}`}
                           onClick={() => onViewDetails(binding)}
                         />
+                        <Button
+                          hasIconOnly
+                          kind="ghost"
+                          renderIcon={Edit}
+                          iconDescription={`Edit binding ${binding.id}`}
+                          onClick={() => onEdit(binding)}
+                        />
+                        <Button
+                          hasIconOnly
+                          kind="ghost"
+                          renderIcon={TrashCan}
+                          iconDescription={`Delete binding ${binding.id}`}
+                          onClick={() => onDelete(binding)}
+                        />
                       </TableCell>
                     </TableRow>
                   );
@@ -113,7 +146,7 @@ export const BindingsTable: React.FC<BindingsTableProps> = ({ bindings, onViewDe
                   <TableEmptyState
                     colSpan={headers.length + 1}
                     title="No credential bindings"
-                    body="Credential bindings are created and managed by operators and are not configurable from this UI."
+                    body="Click Add Binding to connect a forward to its credentials."
                   />
                 )}
               </TableBody>

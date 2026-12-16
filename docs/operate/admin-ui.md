@@ -31,7 +31,7 @@ The side navigation shows these pages. The last column links to the page that ex
 | A2A agents | Add, edit, and delete agents for the A2A proxy. | [A2A Proxy](../connect/a2a.md) |
 | Evaluators | Add evaluators, and bind namespaces to conversations. | [Evaluators](../govern/evaluators.md) |
 | CLI Downloads | Download the Wanaku CLI for your platform. | [Quickstart](../get-started/quickstart.md) |
-| Credential Bindings | Inspect credential bindings. Operators create bindings outside the UI. | [Credential Brokerage](../govern/credential-brokerage.md) |
+| Credential Bindings | Add, edit, and delete credential bindings. Each binding holds secret references, not secret values. | [Credential Brokerage](../govern/credential-brokerage.md#manage-bindings-in-the-admin-ui) |
 | Audit | Read governance audit events. | [Governance audit trail](../govern/audit-trail.md) |
 | Action Policies | Read the active policy and its revision history. Edit the policy and activate a new revision. | [Action Policies](../govern/action-policies.md) |
 | Policy Simulation | Validate a candidate configuration, simulate one action, or replay a batch. | [Policy Simulation](../govern/policy-simulation.md) |
