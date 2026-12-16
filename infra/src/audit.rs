@@ -29,7 +29,7 @@ pub struct InMemoryAuditStore {
     failure_observer: Option<Arc<dyn AuditFailureObserver>>,
 }
 
-type PendingChange = (u64, Option<Arc<AuditEvent>>);
+type PendingChanges = BTreeMap<u64, Option<Arc<AuditEvent>>>;
 
 #[derive(Default)]
 struct StoreState {
@@ -40,27 +40,21 @@ struct StoreState {
     by_time: BTreeMap<(i128, u64), Arc<AuditEvent>>,
     by_id: HashMap<String, Arc<AuditEvent>>,
     by_operation: HashMap<String, BTreeMap<u64, Arc<AuditEvent>>>,
-    pending: Option<BTreeMap<u64, Option<Arc<AuditEvent>>>>,
+    pending: Option<PendingChanges>,
     next_sequence: u64,
     dropped: u64,
     last_error: Option<String>,
 }
 
 impl StoreState {
-    fn take_batch(&mut self, through: u64) -> Result<Vec<PendingChange>, String> {
-        let pending = self.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?;
-        let mut batch = Vec::with_capacity(128);
-        while batch.len() < 128
-            && pending
-                .first_key_value()
-                .is_some_and(|(&key, _)| key < through)
-        {
-            if let Some(change) = pending.pop_first() {
-                self.submitted = Some(self.submitted.map_or(change.0, |key| key.max(change.0)));
-                batch.push(change);
-            }
+    // Freeze one generation under the admission lock. New evictions must
+    // stay with their replacements, even if a previous drain is in flight.
+    fn take_changes(&mut self) -> Result<PendingChanges, String> {
+        let changes = std::mem::take(self.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?);
+        if let Some((&key, _)) = changes.last_key_value() {
+            self.submitted = Some(self.submitted.map_or(key, |last| last.max(key)));
         }
-        Ok(batch)
+        Ok(changes)
     }
 
     fn candidates(&self, query: &AuditQuery) -> Box<dyn Iterator<Item = &Arc<AuditEvent>> + '_> {
@@ -323,7 +317,7 @@ fn persist_generation(
         return last_saved;
     };
     if let Some(append) = backend.append_store() {
-        if let Err(error) = drain_changes(append, &inner_state, requested) {
+        if let Err(error) = drain_changes(append, &inner_state) {
             report_worker_failure(inner, observer, &error);
             return last_saved;
         }
@@ -352,48 +346,44 @@ fn persist_snapshot(
     generation
 }
 
-// Drain only through the requested generation so continuous admission cannot
-// starve shutdown. The worker starts immediately on the first notification.
 fn drain_changes(
     append: &dyn wanaku_types::audit::AuditAppend,
     inner: &Mutex<StoreState>,
-    through: u64,
 ) -> Result<(), String> {
-    loop {
-        let batch = inner
-            .lock()
-            .map_err(|error| error.to_string())?
-            .take_batch(through)?;
-        if batch.is_empty() {
-            return Ok(());
+    let changes = inner
+        .lock()
+        .map_err(|error| error.to_string())?
+        .take_changes()?;
+    if let Err(error) = apply_changes(append, &changes) {
+        // Replaying committed rows is idempotent. Concurrent evictions win.
+        let mut state = inner.lock().map_err(|error| error.to_string())?;
+        let pending = state.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?;
+        for (key, value) in changes {
+            pending.entry(key).or_insert(value);
         }
-        if let Err(error) = apply_batch(append, &batch) {
-            let mut state = inner.lock().map_err(|error| error.to_string())?;
-            let pending = state.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?;
-            for (key, value) in batch {
-                pending.entry(key).or_insert(value);
-            }
-            return Err(error);
-        }
+        return Err(error);
     }
+    Ok(())
 }
 
-// Serialize outside the admission lock. A single oversized event is its own
-// transaction. Replaying an earlier sub-batch is safe after an ambiguous error.
-fn apply_batch(
+// A crash between transactions can leave extra rows. Startup reapplies
+// retention. Never remove durable history before its replacements commit.
+fn apply_changes(
     append: &dyn wanaku_types::audit::AuditAppend,
-    batch: &[PendingChange],
+    changes: &PendingChanges,
 ) -> Result<(), String> {
-    let mut encoded = Vec::with_capacity(batch.len());
+    let inserts = changes.iter().filter(|(_, event)| event.is_some());
+    let deletes = changes.iter().filter(|(_, event)| event.is_none());
+    let mut encoded = Vec::with_capacity(128);
     let mut size = 0;
-    for (key, event) in batch {
+    for (key, event) in inserts.chain(deletes) {
         let bytes = event
             .as_deref()
             .map(serde_json::to_vec)
             .transpose()
             .map_err(|error| error.to_string())?;
         let len = bytes.as_ref().map_or(0, Vec::len);
-        if !encoded.is_empty() && size + len > 1024 * 1024 {
+        if encoded.len() == 128 || (!encoded.is_empty() && size + len > 1024 * 1024) {
             append.apply(&encoded)?;
             encoded.clear();
             size = 0;
@@ -401,7 +391,10 @@ fn apply_batch(
         encoded.push((*key, bytes));
         size += len;
     }
-    append.apply(&encoded)
+    if !encoded.is_empty() {
+        append.apply(&encoded)?;
+    }
+    Ok(())
 }
 
 fn snapshot_events(
@@ -1100,9 +1093,79 @@ mod tests {
         }
         let state = Mutex::new(state);
         let append = RetryBatch::default();
-        assert!(drain_changes(&append, &state, 260).is_err());
-        assert!(drain_changes(&append, &state, 260).is_ok());
+        assert!(drain_changes(&append, &state).is_err());
+        assert!(drain_changes(&append, &state).is_ok());
         assert_eq!(*append.0.lock().unwrap(), vec![128, 128, 128, 4]);
+    }
+
+    struct StopAfterFirst<'a> {
+        backend: &'a dyn wanaku_types::audit::AuditAppend,
+        calls: AtomicU64,
+    }
+
+    impl wanaku_types::audit::AuditAppend for StopAfterFirst<'_> {
+        fn apply(&self, changes: &[(u64, Option<Vec<u8>>)]) -> Result<(), String> {
+            if self.calls.fetch_add(1, Ordering::Relaxed) != 0 {
+                return Err("interrupted before second commit".into());
+            }
+            self.backend.apply(changes)
+        }
+    }
+
+    fn replace_window(
+        backend: &crate::redb_persistence::RedbAuditPersistence,
+    ) -> Result<(), String> {
+        let mut state = StoreState::default();
+        for sequence in 0..128 {
+            let mut event = decision_event("old");
+            event.sequence = sequence;
+            state.insert(event);
+        }
+        backend.save(
+            &state
+                .events
+                .values()
+                .map(|row| row.as_ref().clone())
+                .collect::<Vec<_>>(),
+        )?;
+        state.pending = Some(BTreeMap::new());
+        for sequence in 0..128 {
+            state.evict(sequence);
+            let mut event = decision_event("new");
+            event.sequence = 128 + sequence;
+            state.insert(event);
+        }
+        let append = StopAfterFirst {
+            backend,
+            calls: AtomicU64::new(0),
+        };
+        assert!(drain_changes(&append, &Mutex::new(state)).is_err());
+        assert_eq!(append.calls.load(Ordering::Relaxed), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn restart_between_replacement_and_retention_keeps_the_new_window()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::redb_persistence::{RedbAuditPersistence, RedbStore};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.redb");
+        replace_window(&RedbAuditPersistence::new(RedbStore::open(&path)?))?;
+        let backend = Arc::new(RedbAuditPersistence::new(RedbStore::open(&path)?));
+        let store = InMemoryAuditStore::with_persistence(128, backend.clone());
+        let page = store.query(&AuditQuery {
+            limit: 128,
+            ..Default::default()
+        });
+        assert_eq!(page.events.len(), 128);
+        assert!(page.events.iter().all(|event| event.operation == "new"));
+        store.record(decision_event("after restart"));
+        drop(store);
+        let durable = backend.load()?;
+        assert_eq!(durable.len(), 128);
+        assert_eq!(durable.first().map(|row| row.sequence), Some(129));
+        assert_eq!(durable.last().map(|row| row.sequence), Some(256));
+        Ok(())
     }
 
     fn semantic_event(id: &str) -> AuditEvent {
