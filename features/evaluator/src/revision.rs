@@ -41,6 +41,7 @@ pub enum RevisionError {
     },
     /// The requested revision was not found in history.
     NotFound(RevisionId),
+    Persistence,
     /// Validation or compilation of the evaluator configuration failed.
     ValidationFailed(String),
 }
@@ -55,6 +56,7 @@ impl std::fmt::Display for RevisionError {
                 )
             }
             Self::NotFound(id) => write!(f, "revision {id} not found"),
+            Self::Persistence => f.write_str("revision storage unavailable"),
             Self::ValidationFailed(reason) => {
                 write!(f, "validation failed: {reason}")
             }
@@ -186,24 +188,6 @@ impl RevisionStore {
         self.load_error
     }
 
-    /// Persist the current history. Best-effort: a save failure is logged but
-    /// does not fail the operation, so a full or read-only disk degrades to
-    /// in-memory-only rather than rejecting valid activations. Callers hold the
-    /// activation lock, so saves are serialized and cannot interleave.
-    pub(crate) fn persist(&self) {
-        let Some(backend) = self.persistence.as_ref() else {
-            return;
-        };
-        let Ok(snapshot) = self.history.snapshot() else {
-            tracing::warn!("revision store lock poisoned; skipping persist");
-            return;
-        };
-        let adapter = PersistenceAdapter(backend.as_ref());
-        if let Err(e) = wanaku_types::revision::RevisionPersistence::save(&adapter, &snapshot) {
-            tracing::error!(error = %e, "failed to persist evaluator revisions");
-        }
-    }
-
     /// Checksum of the active revision's configuration, if any. Used to detect
     /// whether a startup configuration matches the already-active revision.
     #[must_use]
@@ -244,28 +228,28 @@ impl RevisionStore {
         &self,
         params: &RecordRevisionParams,
     ) -> Result<Revision, RevisionError> {
-        let revision = self.commit_revision(params)?;
-        self.persist();
-        Ok(revision)
+        self.commit_revision(params)
     }
 
-    /// Commit a revision to the in-memory history WITHOUT persisting it. The
-    /// caller MUST call [`Self::persist`] afterward to make the change durable.
-    ///
-    /// Kept separate from [`Self::record_revision`] so an activation can install
-    /// the runtime snapshot between the in-memory commit and the disk write.
-    /// This keeps the disk write out of the window between "the store reports the
-    /// new active revision" and "the runtime enforces it", so a slow disk cannot
-    /// widen that inconsistency window. Callers must hold the activation lock so
-    /// the commit, the snapshot install, and the persist stay serialized.
     pub(crate) fn commit_revision(
         &self,
         params: &RecordRevisionParams,
     ) -> Result<Revision, RevisionError> {
         self.history
-            .commit(params.expected_revision, params.activate, |id| {
-                build_revision(id, params)
-            })
+            .commit_with(
+                params.expected_revision,
+                params.activate,
+                |id| build_revision(id, params),
+                |snapshot| {
+                    if let Some(backend) = &self.persistence {
+                        backend.save(snapshot).map_err(|error| {
+                            tracing::error!(%error, "revision commit failed");
+                            RevisionError::Persistence
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
             .map_err(map_history_error)
     }
 

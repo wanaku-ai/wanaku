@@ -11,7 +11,10 @@
 //! `Ok` means the change is on disk. A crash before the commit leaves the
 //! previous committed state.
 
-use std::collections::{HashMap, HashSet};
+mod governance;
+pub use governance::RevisionStream;
+
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -95,10 +98,34 @@ impl RedbStore {
     pub fn from_config() -> Result<Option<Self>, PersistenceError> {
         match wanaku_types::config::ENV.persist.as_ref() {
             Some(persist) if persist.backend == PersistBackend::Redb => {
-                Self::open(persist.dir.join(DATABASE_FILE)).map(Some)
+                Self::open_configured(&persist.dir).map(Some)
             }
             _ => Ok(None),
         }
+    }
+
+    // Older redb deployments stored governance in JSON. Refuse to
+    // silently discard those overrides or seed a new history over them.
+    fn open_configured(directory: &Path) -> Result<Self, PersistenceError> {
+        let path = directory.join(DATABASE_FILE);
+        let mut has_sidecars = false;
+        for file in [
+            "action-policy-revisions.json",
+            "evaluator-revisions.json",
+            "plugins-config.json",
+        ] {
+            has_sidecars |= directory.join(file).try_exists()?;
+        }
+        let import_required =
+            || db_error("import JSON governance files with wanaku-import before starting redb");
+        if has_sidecars && !path.try_exists()? {
+            return Err(import_required());
+        }
+        let store = Self::open(path)?;
+        if has_sidecars && !store.has_governance_cursor()? {
+            return Err(import_required());
+        }
+        Ok(store)
     }
 
     #[must_use]
@@ -127,6 +154,7 @@ impl RedbStore {
                     )));
                 }
             }
+            governance::initialize(&txn)?;
             for table in REGISTRY_TABLES {
                 txn.open_table(table).map_err(db_error)?;
             }
@@ -236,7 +264,7 @@ impl PersistenceBackend for RedbRegistryPersistence {
 
 /// Audit event persistence in one redb table, one row per event.
 ///
-/// The audit store hands over its whole retained window on each save. Events
+/// The runtime worker applies sequence deltas. For snapshot import, events
 /// do not change after they are recorded, so a save inserts only the events
 /// with a sequence above the last stored row and deletes the rows that left
 /// the window. Retention is the audit store capacity. A retried save writes
@@ -261,12 +289,18 @@ impl RedbAuditPersistence {
         let mut events = Vec::new();
         for row in table.iter().map_err(db_error)? {
             let (sequence, value) = row.map_err(db_error)?;
-            let event = serde_json::from_slice(value.value()).map_err(|error| {
+            let event: AuditEvent = serde_json::from_slice(value.value()).map_err(|error| {
                 PersistenceError::Database(format!(
                     "invalid audit event {}: {error}",
                     sequence.value()
                 ))
             })?;
+            if event.sequence != sequence.value() || event.sequence == u64::MAX {
+                return Err(PersistenceError::Database(format!(
+                    "invalid audit sequence at row {}",
+                    sequence.value()
+                )));
+            }
             events.push(event);
         }
         Ok(events)
@@ -300,7 +334,41 @@ impl RedbAuditPersistence {
     }
 }
 
+impl wanaku_types::audit::AuditAppend for RedbAuditPersistence {
+    fn apply(&self, changes: &[(u64, Option<Vec<u8>>)]) -> Result<(), String> {
+        if self.load_failed.load(Ordering::Acquire) {
+            return Err("cannot append after failed audit load".to_owned());
+        }
+        let txn = self
+            .store
+            .begin_write()
+            .map_err(|error| error.to_string())?;
+        {
+            let mut table = txn
+                .open_table(AUDIT_EVENTS)
+                .map_err(|error| error.to_string())?;
+            for (key, value) in changes {
+                match value {
+                    Some(bytes) => {
+                        table
+                            .insert(*key, bytes.as_slice())
+                            .map_err(|error| error.to_string())?;
+                    }
+                    None => {
+                        table.remove(*key).map_err(|error| error.to_string())?;
+                    }
+                }
+            }
+        }
+        txn.commit().map_err(|error| error.to_string())
+    }
+}
+
 impl AuditPersistence for RedbAuditPersistence {
+    fn append_store(&self) -> Option<&dyn wanaku_types::audit::AuditAppend> {
+        Some(self)
+    }
+
     fn load(&self) -> Result<Vec<AuditEvent>, String> {
         let result = self.read_events();
         self.load_failed.store(result.is_err(), Ordering::Release);
@@ -368,15 +436,13 @@ fn sync_records<T: Serialize>(
     records: &[T],
     key_of: impl Fn(&T) -> String,
 ) -> Result<(), PersistenceError> {
-    let mut wanted = HashMap::with_capacity(records.len());
-    for record in records {
-        wanted.insert(key_of(record), serde_json::to_vec(record)?);
-    }
     let mut table = txn.open_table(definition).map_err(db_error)?;
-    table
-        .retain(|key, _| wanted.contains_key(key))
-        .map_err(db_error)?;
-    for (key, value) in &wanted {
+    let mut wanted = HashSet::with_capacity(records.len());
+    let mut value = Vec::new();
+    for record in records {
+        let key = key_of(record);
+        value.clear();
+        serde_json::to_writer(&mut value, record)?;
         let unchanged = table
             .get(key.as_str())
             .map_err(db_error)?
@@ -386,6 +452,15 @@ fn sync_records<T: Serialize>(
                 .insert(key.as_str(), value.as_slice())
                 .map_err(db_error)?;
         }
+        if !wanted.insert(key) {
+            return Err(db_error(format!("duplicate record in {definition}")));
+        }
+    }
+    // Every requested row now exists. Only scan for deletions if extra rows remain.
+    if redb::ReadableTableMetadata::len(&table).map_err(db_error)? > wanted.len() as u64 {
+        table
+            .retain(|key, _| wanted.contains(key))
+            .map_err(db_error)?;
     }
     Ok(())
 }
@@ -662,6 +737,17 @@ mod tests {
     }
 
     #[test]
+    fn legacy_governance_files_require_offline_import() -> Result<(), PersistenceError> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("plugins-config.json"), "{}")?;
+        assert!(RedbStore::open_configured(dir.path()).is_err());
+        assert!(!dir.path().join(DATABASE_FILE).exists());
+        drop(RedbStore::open(dir.path().join(DATABASE_FILE))?);
+        assert!(RedbStore::open_configured(dir.path()).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn corrupt_file_is_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join(DATABASE_FILE);
@@ -729,6 +815,33 @@ mod tests {
     }
 
     #[test]
+    fn repeated_audit_deltas_and_restart_preserve_indexes() {
+        use crate::audit::InMemoryAuditStore;
+        use wanaku_types::audit::{AuditAppend, AuditStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DATABASE_FILE);
+        let first = audit_event(1);
+        let second = audit_event(2);
+        let third = audit_event(3);
+        {
+            let backend = RedbAuditPersistence::new(RedbStore::open(&path).unwrap());
+            backend.save(&[first.clone(), second.clone()]).unwrap();
+            let changes = [(2, None), (3, Some(serde_json::to_vec(&third).unwrap()))];
+            backend.apply(&changes).unwrap();
+            backend.apply(&changes).unwrap();
+        }
+        let store = RedbStore::open(&path).unwrap();
+        assert_eq!(audit_rows(&store), vec![1, 3]);
+        let backend = Arc::new(RedbAuditPersistence::new(store.clone()));
+        let audit = InMemoryAuditStore::with_persistence(1, backend);
+        assert_eq!(audit.get(&third.event_id), Some(third));
+        assert!(audit.get(&first.event_id).is_none());
+        drop(audit);
+        assert_eq!(audit_rows(&store), vec![3]);
+    }
+
+    #[test]
     fn repeated_audit_save_does_not_duplicate_events() {
         let dir = tempfile::tempdir().unwrap();
         let store = RedbStore::open(dir.path().join(DATABASE_FILE)).unwrap();
@@ -770,6 +883,24 @@ mod tests {
             .save(&[audit_event(1), audit_event(3), audit_event(4)])
             .unwrap();
         assert_eq!(audit_rows(&store), vec![1, 3, 4]);
+    }
+
+    #[test]
+    fn mismatched_event_sequence_prevents_worker_startup() {
+        use crate::audit::InMemoryAuditStore;
+        use wanaku_types::audit::{AuditAppend, AuditStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = RedbStore::open(dir.path().join(DATABASE_FILE)).unwrap();
+        let backend = Arc::new(RedbAuditPersistence::new(store.clone()));
+        backend
+            .apply(&[(5, Some(serde_json::to_vec(&audit_event(4)).unwrap()))])
+            .unwrap();
+        let audit = InMemoryAuditStore::with_persistence(2, backend);
+        assert!(!audit.health().healthy);
+        audit.record(audit_event(1));
+        drop(audit);
+        assert_eq!(audit_rows(&store), vec![5]);
     }
 
     #[test]

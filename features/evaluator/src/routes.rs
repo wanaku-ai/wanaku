@@ -309,6 +309,10 @@ fn revision_error_response(err: RevisionError) -> Response<Vec<u8>> {
             StatusCode::CONFLICT,
             &format!("expected active revision {expected}, but current is {actual}"),
         ),
+        RevisionError::Persistence => json_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "revision storage unavailable",
+        ),
         RevisionError::ValidationFailed(reason) => json_err(
             StatusCode::UNPROCESSABLE_ENTITY,
             &format!("configuration rejected: {reason}"),

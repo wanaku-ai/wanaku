@@ -38,7 +38,12 @@ impl PersistenceBackend for FilePersistence {
         let content = serde_json::to_string_pretty(snapshot)?;
 
         let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, content)?;
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+        }
         std::fs::rename(&tmp, &self.path)?;
         Ok(())
     }

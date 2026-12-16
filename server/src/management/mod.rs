@@ -47,11 +47,13 @@ use self::routes::{
 };
 use crate::http_response::{json_err, json_ok};
 
+#[derive(Clone)]
 pub struct WanakuManagementService {
+    writers: Arc<tokio::sync::Semaphore>,
     registry: RuntimeRegistry,
     broker: Arc<CredentialBroker>,
     audit_sink: Option<Arc<dyn CredentialAuditSink>>,
-    features: Vec<Box<dyn Feature>>,
+    features: Arc<Vec<Box<dyn Feature>>>,
     #[cfg(feature = "ui")]
     ui_path: Option<std::path::PathBuf>,
 }
@@ -74,7 +76,8 @@ impl WanakuManagementService {
             registry,
             broker,
             audit_sink,
-            features,
+            features: Arc::new(features),
+            writers: Arc::new(tokio::sync::Semaphore::new(16)),
             #[cfg(feature = "ui")]
             ui_path,
         }
@@ -85,15 +88,84 @@ impl WanakuManagementService {
     /// The Pingora service and the in-process server tests use this entry
     /// point. It does not serve the embedded admin UI.
     pub async fn dispatch(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
+        if !matches!(ctx.method, "POST" | "PUT" | "PATCH" | "DELETE") {
+            return self.route(ctx, &self.registry).await;
+        }
+        let Ok(permit) = self.writers.clone().try_acquire_owned() else {
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "management writers busy");
+        };
+        let service = self.clone();
+        let method = ctx.method.to_owned();
+        let path = ctx.path.to_owned();
+        let query = ctx.query.map(str::to_owned);
+        let body = ctx.body.map(str::to_owned);
+        let headers = ctx.headers.clone();
+        // Feature handlers can use synchronous stores. Keep all mutation
+        // handling off runtime workers, including the registry commit wait.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers);
+            service.write(&ctx)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "management writer unavailable",
+            )
+        })
+    }
+
+    fn write(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
+        use wanaku_infra::registry::CommitError;
+        let runtime = tokio::runtime::Handle::current();
+        if !registry_route(ctx) {
+            return runtime.block_on(self.route(ctx, &self.registry));
+        }
+        let transaction = self.registry.begin_transaction();
+        let response = runtime.block_on(self.route(ctx, transaction.registry()));
+        if !response.status().is_success() {
+            return response;
+        }
+        match transaction.commit() {
+            Ok(()) => response,
+            Err(CommitError::Conflict) => {
+                json_err(StatusCode::CONFLICT, "registry changed during request")
+            }
+            Err(CommitError::Unavailable) => json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "registry persistence unavailable",
+            ),
+        }
+    }
+
+    async fn route(&self, ctx: &HttpContext<'_>, registry: &RuntimeRegistry) -> Response<Vec<u8>> {
         dispatch(
             ctx,
-            &self.registry,
+            registry,
             &self.broker,
             self.audit_sink.as_deref(),
             &self.features,
         )
         .await
     }
+}
+
+fn registry_route(ctx: &HttpContext<'_>) -> bool {
+    let (method, path) = (ctx.method, ctx.path);
+    agents::owns(method, path)
+        || !matches!(resolve_tool_route(method, path), ToolRoute::NotFound)
+        || !matches!(
+            resolve_resource_route(method, path),
+            ResourceRoute::NotFound
+        )
+        || !matches!(resolve_prompt_route(method, path), PromptRoute::NotFound)
+        || !matches!(
+            resolve_namespace_route(method, path),
+            NamespaceRoute::NotFound
+        )
+        || !matches!(resolve_binding_route(method, path), BindingRoute::NotFound)
+        || !matches!(resolve_forward_route(method, path), ForwardRoute::NotFound)
 }
 
 #[async_trait]
@@ -372,6 +444,56 @@ mod dispatch_tests {
         let resp = dispatch(&ctx, &registry, &test_broker(), None, features).await;
 
         assert_eq!(resp.status(), 404);
+    }
+
+    async fn check_writer_limit(
+        service: &WanakuManagementService,
+        ctx: &HttpContext<'_>,
+    ) -> std::io::Result<()> {
+        let permits = service
+            .writers
+            .try_acquire_many(16)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            service.dispatch(ctx).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(service.registry.persistence_status().last_error.is_none());
+        drop(permits);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_rejects_full_queue_and_failed_commit_before_publication()
+    -> std::io::Result<()> {
+        use wanaku_infra::persistence::FilePersistence;
+        use wanaku_types::registry::NamespaceRegistry;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.json");
+        std::fs::create_dir(&path)?;
+        let registry = RuntimeRegistry::with_persistence(Arc::new(FilePersistence::new(&path)));
+        let service =
+            WanakuManagementService::new(registry.clone(), Arc::new(test_broker()), None, vec![]);
+        let headers = http::HeaderMap::new();
+        let ctx = HttpContext::new(
+            "POST",
+            "/api/v1/namespaces",
+            None,
+            Some(r#"{"name":"test-ns"}"#),
+            &headers,
+        );
+        check_writer_limit(&service, &ctx).await?;
+        assert_eq!(
+            service.dispatch(&ctx).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(registry.persistence_status().last_error.is_some());
+        assert!(registry.get_namespace("test-ns").is_none());
+        std::fs::remove_dir(&path)?;
+        assert_eq!(service.dispatch(&ctx).await.status(), StatusCode::OK);
+        assert!(registry.get_namespace("test-ns").is_some());
+        assert!(std::fs::read_to_string(path)?.contains("test-ns"));
+        Ok(())
     }
 
     #[tokio::test]

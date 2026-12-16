@@ -36,7 +36,12 @@ pub(crate) async fn handle_install_plugin(
 
     let req: InstallPluginRequest = match serde_json::from_str(raw_body) {
         Ok(r) => r,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+        Err(e) => {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                &format!("invalid request JSON: {e}"),
+            );
+        }
     };
 
     match install_plugin_from_url(client, plugins_dir, &req.id, &req.version, &req.url).await {
@@ -58,14 +63,30 @@ pub(crate) async fn handle_install_plugin(
 
 const fn install_error_status(error: &InstallError) -> StatusCode {
     match error {
-        InstallError::PluginsPathNotConfigured | InstallError::InsecurePath(_) | InstallError::InvalidManifest | InstallError::IdMismatch(_, _) => {
-            StatusCode::BAD_REQUEST
-        }
+        InstallError::PluginsPathNotConfigured
+        | InstallError::InsecurePath(_)
+        | InstallError::InvalidManifest
+        | InstallError::IdMismatch(_, _) => StatusCode::BAD_REQUEST,
         InstallError::DownloadFailed(_) => StatusCode::BAD_GATEWAY,
         InstallError::InvalidArchive(_) | InstallError::ManifestError(_) | InstallError::Io(_) => {
             StatusCode::UNPROCESSABLE_ENTITY
         }
     }
+}
+
+fn save_config(
+    persistence: &dyn PluginConfigPersistence,
+    plugin_id: &str,
+    request: &ConfigurePluginRequest,
+) -> Result<(), wanaku_types::persistence::PersistenceError> {
+    let mut snapshot: PluginsConfigSnapshot = persistence.load()?;
+    snapshot.insert(plugin_id.to_owned(), request.services.clone());
+    persistence.save(&snapshot)
+}
+
+fn parse_config(body: Option<&str>) -> Result<ConfigurePluginRequest, String> {
+    let raw = body.ok_or("request body required")?;
+    serde_json::from_str(raw).map_err(|error| format!("invalid request JSON: {error}"))
 }
 
 pub(crate) fn handle_configure_plugin(
@@ -74,38 +95,30 @@ pub(crate) fn handle_configure_plugin(
     persistence: Option<&Arc<dyn PluginConfigPersistence>>,
     body: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let Some(raw_body) = body else {
-        return json_err(StatusCode::BAD_REQUEST, "request body required");
+    let req = match parse_config(body) {
+        Ok(request) => request,
+        Err(message) => return json_err(StatusCode::BAD_REQUEST, &message),
     };
 
-    let req: ConfigurePluginRequest = match serde_json::from_str(raw_body) {
-        Ok(r) => r,
-        Err(e) => return json_err(StatusCode::BAD_REQUEST, &format!("invalid request JSON: {e}")),
+    let Ok(mut guard) = service_map.write() else {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin configuration unavailable",
+        );
     };
-
-    // Update in-memory service map
-    if let Ok(mut guard) = service_map.write() {
-        // Remove existing mappings for this plugin
-        guard.retain(|(p_id, _), _| p_id != plugin_id);
-        for (svc_id, target) in &req.services {
-            guard.insert((plugin_id.to_owned(), svc_id.clone()), target.target.clone());
-        }
+    if let Some(persist) = persistence
+        && let Err(error) = save_config(persist.as_ref(), plugin_id, &req)
+    {
+        warn!(plugin = %plugin_id, %error, "failed to persist plugin configuration");
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "failed to persist configuration",
+        );
     }
 
-    // Persist to default data directory
-    if let Some(persist) = persistence {
-        let mut snapshot: PluginsConfigSnapshot = match persist.load() {
-            Ok(s) => s,
-            Err(e) => {
-                warn!(plugin = %plugin_id, error = %e, "failed to load existing plugin configuration for update");
-                return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to read configuration before updating");
-            }
-        };
-        snapshot.insert(plugin_id.to_owned(), req.services);
-        if let Err(e) = persist.save(&snapshot) {
-            warn!(plugin = %plugin_id, error = %e, "failed to persist plugin configuration");
-            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "failed to persist configuration");
-        }
+    guard.retain(|(id, _), _| id != plugin_id);
+    for (service, target) in req.services {
+        guard.insert((plugin_id.to_owned(), service), target.target);
     }
 
     json_ok(&serde_json::json!({"status": "ok"}))
@@ -274,6 +287,31 @@ fn mime_for_path(path: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::mime_for_path;
+
+    #[test]
+    fn failed_write_keeps_previous_service_target() -> Result<(), Box<dyn std::error::Error>> {
+        use super::{
+            Arc, HashMap, PluginConfigPersistence, RwLock, StatusCode, handle_configure_plugin,
+        };
+        use crate::persistence::FilePluginConfigPersistence;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("plugins.json");
+        std::fs::create_dir(path.with_extension("json.tmp"))?;
+        let persistence: Arc<dyn PluginConfigPersistence> =
+            Arc::new(FilePluginConfigPersistence::new(path));
+        let key = ("example".to_owned(), "chat".to_owned());
+        let services = RwLock::new(HashMap::from([(key.clone(), "original".to_owned())]));
+        let response = handle_configure_plugin(
+            "example",
+            &services,
+            Some(&persistence),
+            Some(r#"{"services":{"chat":{"target":"replacement"}}}"#),
+        );
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let map = services.into_inner().map_err(|_| "poisoned service map")?;
+        assert_eq!(map.get(&key).map(String::as_str), Some("original"));
+        Ok(())
+    }
 
     #[test]
     fn mime_for_path_serves_wasm_for_streaming_instantiation() {

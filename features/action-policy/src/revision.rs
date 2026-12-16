@@ -33,6 +33,7 @@ pub enum RevisionError {
         actual: RevisionId,
     },
     NotFound(RevisionId),
+    Persistence,
     ValidationFailed(String),
 }
 
@@ -44,6 +45,7 @@ impl std::fmt::Display for RevisionError {
                 "conflict: expected active revision {expected}, but current is {actual}"
             ),
             Self::NotFound(id) => write!(f, "revision {id} not found"),
+            Self::Persistence => f.write_str("revision storage unavailable"),
             Self::ValidationFailed(reason) => write!(f, "validation failed: {reason}"),
         }
     }
@@ -97,19 +99,6 @@ impl RevisionStore {
         }
     }
 
-    pub(crate) fn persist(&self) {
-        let Some(persistence) = &self.persistence else {
-            return;
-        };
-        let Ok(snapshot) = self.history.snapshot() else {
-            tracing::error!("action policy revision history lock is unavailable");
-            return;
-        };
-        if let Err(error) = persistence.save(&snapshot) {
-            tracing::error!(error = %error, "failed to persist action policy revisions");
-        }
-    }
-
     pub fn active_revision(&self) -> Option<ActionPolicyRevision> {
         self.history.active_revision()
     }
@@ -128,9 +117,20 @@ impl RevisionStore {
         params: &RecordRevisionParams,
     ) -> Result<ActionPolicyRevision, RevisionError> {
         self.history
-            .commit(params.expected_revision, params.activate, |id| {
-                build_revision(id, params)
-            })
+            .commit_with(
+                params.expected_revision,
+                params.activate,
+                |id| build_revision(id, params),
+                |snapshot| {
+                    if let Some(backend) = &self.persistence {
+                        backend.save(snapshot).map_err(|error| {
+                            tracing::error!(%error, "revision commit failed");
+                            RevisionError::Persistence
+                        })?;
+                    }
+                    Ok(())
+                },
+            )
             .map_err(map_error)
     }
 
