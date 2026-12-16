@@ -226,7 +226,9 @@ export WANAKU_PERSIST_BACKEND=file
 export WANAKU_PERSIST_PATH=/data/registry
 ```
 
-On startup, the server loads `registry.json` from `WANAKU_PERSIST_PATH`. After each registry change, the server queues a snapshot and writes it in the background. On an orderly shutdown, it waits up to 10 seconds for the last write. Set `WANAKU_PERSIST_BACKEND=none` to disable persistence. File persistence supports one writer; it is not a shared production database.
+The startup adapter selects JSON files by default. It can also open one embedded redb database or disable persistence with `WANAKU_PERSIST_BACKEND=none`. Application assembly injects the registry, audit, revision, and plugin adapters. The registry restores runtime data before the YAML overlay and forward discovery.
+
+Management writes run on bounded blocking tasks. The registry writer orders snapshots and reports commit results before publication. It can combine pending background snapshots. Shutdown waits up to 10 seconds for the registry writer. Audit has a separate queue and retention window. Both writers share the redb writer lock. Each feature owns its commit boundary. See [Persistence](../operate/persistence.md) for retry and recovery rules.
 
 ## The Audit Store
 

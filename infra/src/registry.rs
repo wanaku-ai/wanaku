@@ -1,5 +1,7 @@
 mod forward_publication;
+mod transaction;
 mod virtual_namespaces;
+pub use transaction::{CommitError, RegistryTransaction};
 
 use forward_publication::ForwardChanges;
 pub use forward_publication::{
@@ -116,6 +118,8 @@ pub struct RuntimeRegistry {
     persistence: Option<PersistenceCoordinator>,
     persistence_lock: Arc<Mutex<()>>,
     namespace_lock: Arc<Mutex<ForwardChanges>>,
+    generation: Arc<AtomicU64>,
+    staged: bool,
     inject_request_id: Arc<AtomicBool>,
 }
 
@@ -145,15 +149,19 @@ impl RuntimeRegistry {
             persistence: None,
             persistence_lock: Arc::new(Mutex::new(())),
             namespace_lock: Arc::new(Mutex::new(ForwardChanges::default())),
+            generation: Arc::new(AtomicU64::new(0)),
+            staged: false,
             inject_request_id: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn list_agents(&self) -> Vec<wanaku_types::agents::AgentEntry> {
-        self.agents
-            .iter()
-            .map(|agent| agent.entry.clone())
-            .collect()
+        self.read_forward_publication(|| {
+            self.agents
+                .iter()
+                .map(|agent| agent.entry.clone())
+                .collect()
+        })
     }
 
     pub fn get_agent(
@@ -161,9 +169,11 @@ impl RuntimeRegistry {
         namespace: &str,
         name: &str,
     ) -> Option<wanaku_types::agents::AgentEntry> {
-        self.agents
-            .get(&format!("{namespace}/{name}"))
-            .map(|agent| agent.entry.clone())
+        self.read_forward_publication(|| {
+            self.agents
+                .get(&format!("{namespace}/{name}"))
+                .map(|agent| agent.entry.clone())
+        })
     }
 
     pub fn agent_endpoint(
@@ -172,15 +182,17 @@ impl RuntimeRegistry {
         name: &str,
         card: bool,
     ) -> Option<crate::agents::AgentEndpoint> {
-        self.agents
-            .get(&format!("{namespace}/{name}"))
-            .map(|agent| {
-                if card {
-                    agent.card.clone()
-                } else {
-                    agent.rpc.clone()
-                }
-            })
+        self.read_forward_publication(|| {
+            self.agents
+                .get(&format!("{namespace}/{name}"))
+                .map(|agent| {
+                    if card {
+                        agent.card.clone()
+                    } else {
+                        agent.rpc.clone()
+                    }
+                })
+        })
     }
 
     pub fn save_agent(
@@ -216,6 +228,7 @@ impl RuntimeRegistry {
     }
 
     pub fn remove_agent(&self, namespace: &str, name: &str) -> bool {
+        let _guard = self.lock_namespaces();
         let removed = self.agents.remove(&format!("{namespace}/{name}")).is_some();
         if removed {
             self.persist();
@@ -233,6 +246,7 @@ impl RuntimeRegistry {
         name: &str,
         predicate: impl FnOnce(&wanaku_types::agents::AgentEntry) -> bool,
     ) -> ConditionalRemoval<wanaku_types::agents::AgentEntry> {
+        let _guard = self.lock_namespaces();
         let outcome = match self.agents.entry(format!("{namespace}/{name}")) {
             dashmap::mapref::entry::Entry::Occupied(occupied)
                 if predicate(&occupied.get().entry) =>
@@ -278,7 +292,9 @@ impl RuntimeRegistry {
         }
         {
             let _publication = self.lock_forward_publication();
-            if let Some((_, registration)) = self.forwards.remove(name) {
+            if let Some((_, registration)) = self.forwards.remove(name)
+                && !self.staged
+            {
                 registration.close_admission();
             }
             self.remove_forward_capabilities(forward.forward_id());
@@ -584,17 +600,20 @@ impl RuntimeRegistry {
     fn snapshot(&self) -> RegistrySnapshot {
         RegistrySnapshot {
             agents: self.list_agents(),
-            tools: persisted_entries(self.list_tools(), |t| (t.forward_id.as_deref(), t.enabled)),
-            resources: persisted_entries(self.list_resources(), |r| {
-                (r.forward_id.as_deref(), r.enabled)
+            tools: durable_inventory(&self.tools, |tool| {
+                tool.forward_id.is_none() || !tool.enabled
             }),
-            prompts: persisted_entries(self.list_prompts(), |p| {
-                (p.forward_id.as_deref(), p.enabled)
+            resources: durable_inventory(&self.resources, |resource| {
+                resource.forward_id.is_none() || !resource.enabled
+            }),
+            prompts: durable_inventory(&self.prompts, |prompt| {
+                prompt.forward_id.is_none() || !prompt.enabled
             }),
             forwards: self
-                .list_forwards()
-                .into_iter()
-                .filter(|forward| !forward.is_static)
+                .forwards
+                .iter()
+                .filter(|entry| !entry.forward.is_static)
+                .map(|entry| entry.forward.clone())
                 .collect(),
             namespaces: self.list_namespaces(),
             bindings: self.list_bindings(),
@@ -642,6 +661,7 @@ impl RuntimeRegistry {
     }
 
     fn persist_locked(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
         if let Some(persistence) = &self.persistence {
             let snapshot = self.snapshot();
             if let Err(error) = persistence.enqueue(snapshot) {
@@ -710,6 +730,19 @@ impl RuntimeRegistry {
     }
 }
 
+/// Snapshot callers hold the writer lock. Filter transient inventory before
+/// cloning it, including potentially large schemas and metadata.
+fn durable_inventory<T: Clone>(
+    entries: &DashMap<EntryKey, T>,
+    keep: impl Fn(&T) -> bool,
+) -> Vec<T> {
+    entries
+        .iter()
+        .filter(|entry| keep(entry.value()))
+        .map(|entry| entry.value().clone())
+        .collect()
+}
+
 /// Keep the entries that are not discovered, and the discovered entries that
 /// are disabled.
 fn persisted_entries<T>(entries: Vec<T>, meta: impl Fn(&T) -> (Option<&str>, bool)) -> Vec<T> {
@@ -753,6 +786,7 @@ struct PersistenceState {
 }
 
 struct PendingSnapshot {
+    reply: Option<std::sync::mpsc::Sender<bool>>,
     generation: u64,
     snapshot: RegistrySnapshot,
 }
@@ -809,6 +843,14 @@ impl PersistenceCoordinator {
     }
 
     fn enqueue(&self, snapshot: RegistrySnapshot) -> Result<(), PersistenceError> {
+        self.submit(snapshot, None)
+    }
+
+    fn submit(
+        &self,
+        snapshot: RegistrySnapshot,
+        reply: Option<std::sync::mpsc::Sender<bool>>,
+    ) -> Result<(), PersistenceError> {
         let worker_available = self
             .join
             .lock()
@@ -824,11 +866,26 @@ impl PersistenceCoordinator {
         state.next_generation = state.next_generation.saturating_add(1);
         let generation = state.next_generation;
         state.pending = Some(PendingSnapshot {
+            reply,
             generation,
             snapshot,
         });
         self.shared.ready.notify_one();
         Ok(())
+    }
+
+    // Only management transactions wait here. Their writer lock prevents
+    // coalescing this generation with a subsequent unrelated mutation.
+    fn commit(&self, snapshot: RegistrySnapshot) -> Result<(), PersistenceError> {
+        let (reply, result) = std::sync::mpsc::channel();
+        self.submit(snapshot, Some(reply))?;
+        if matches!(result.recv(), Ok(true)) {
+            Ok(())
+        } else {
+            Err(PersistenceError::Coordination(
+                REGISTRY_PERSISTENCE_ERROR.to_owned(),
+            ))
+        }
     }
 
     fn flush(&self, timeout: Duration) -> Result<(), PersistenceError> {
@@ -910,6 +967,7 @@ fn persistence_loop(shared: &PersistenceShared, backend: &Arc<dyn PersistenceBac
         let result = backend.save(&pending.snapshot);
         let mut state = lock_state(shared);
         state.completed_generation = state.completed_generation.max(pending.generation);
+        let saved = result.is_ok();
         match result {
             Ok(()) => {
                 state.last_successful_generation = Some(pending.generation);
@@ -924,6 +982,9 @@ fn persistence_loop(shared: &PersistenceShared, backend: &Arc<dyn PersistenceBac
             }
         }
         shared.completed.notify_all();
+        if let Some(reply) = pending.reply {
+            let _ = reply.send(saved);
+        }
     }
 }
 
@@ -1305,14 +1366,18 @@ impl PromptRegistry for RuntimeRegistry {
 
 impl NamespaceRegistry for RuntimeRegistry {
     fn list_namespaces(&self) -> Vec<NamespaceEntry> {
-        self.namespaces
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.read_forward_publication(|| {
+            self.namespaces
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
     }
 
     fn get_namespace(&self, name: &str) -> Option<NamespaceEntry> {
-        self.namespaces.get(name).map(|entry| entry.value().clone())
+        self.read_forward_publication(|| {
+            self.namespaces.get(name).map(|entry| entry.value().clone())
+        })
     }
 
     fn register_namespace(&self, namespace: NamespaceEntry) {
@@ -1423,6 +1488,7 @@ impl RuntimeRegistry {
         binding.cache_generation = next_binding_generation()?;
         let _persistence_guard = self.lock_persistence();
         self.enqueue_binding_change(&binding.id, Some(&binding))?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         changes.bindings.remove(&binding.id);
         self.bindings.insert(binding.id.clone(), binding.clone());
         Ok(binding)
@@ -1436,6 +1502,7 @@ impl RuntimeRegistry {
         }
         let _persistence_guard = self.lock_persistence();
         self.enqueue_binding_change(id, None)?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
         self.bindings.remove(id);
         changes.bindings.remove(id);
         Ok(true)
@@ -1462,22 +1529,26 @@ impl RuntimeRegistry {
 
 impl BindingRegistry for RuntimeRegistry {
     fn list_bindings(&self) -> Vec<CredentialBinding> {
-        self.bindings
-            .iter()
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.read_forward_publication(|| {
+            self.bindings
+                .iter()
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
     }
 
     fn list_bindings_for_forward(&self, forward_id: &str) -> Vec<CredentialBinding> {
-        self.bindings
-            .iter()
-            .filter(|entry| entry.value().forward_id == forward_id)
-            .map(|entry| entry.value().clone())
-            .collect()
+        self.read_forward_publication(|| {
+            self.bindings
+                .iter()
+                .filter(|entry| entry.value().forward_id == forward_id)
+                .map(|entry| entry.value().clone())
+                .collect()
+        })
     }
 
     fn get_binding(&self, id: &str) -> Option<CredentialBinding> {
-        self.bindings.get(id).map(|entry| entry.value().clone())
+        self.read_forward_publication(|| self.bindings.get(id).map(|entry| entry.value().clone()))
     }
 
     fn register_binding(&self, binding: CredentialBinding) {
@@ -1495,7 +1566,7 @@ impl BindingRegistry for RuntimeRegistry {
     }
 
     fn binding_count(&self) -> usize {
-        self.bindings.len()
+        self.read_forward_publication(|| self.bindings.len())
     }
 }
 
@@ -2651,9 +2722,7 @@ mod tests {
 
     #[test]
     fn persistence_coalesces_pending_snapshots_and_flushes_latest_generation() {
-        let (first_entered_tx, first_entered_rx) = std::sync::mpsc::channel();
-        let (release_first_tx, release_first_rx) = std::sync::mpsc::channel();
-        let backend = Arc::new(BlockingBackend::new(first_entered_tx, release_first_rx));
+        let (backend, first_entered_rx, release_first_tx) = blocking_backend();
         let registry = RuntimeRegistry::with_persistence(backend.clone());
 
         registry.register_tool(sample_tool());
@@ -2691,6 +2760,69 @@ mod tests {
         fn save(&self, _snapshot: &RegistrySnapshot) -> Result<(), PersistenceError> {
             Err(PersistenceError::Coordination("write failed".to_owned()))
         }
+    }
+
+    #[test]
+    fn failed_commit_keeps_the_old_inventory_and_admission() -> Result<(), CommitError> {
+        let registry = RuntimeRegistry::with_persistence(Arc::new(FailingBackend));
+        registry.register_forward(sample_forward("owner", None));
+        registry.register_tool(owned_tool("echo", "default", "owner"));
+        let admission = registry
+            .resolve_tool("default", "echo")
+            .and_then(|(_, forward)| forward)
+            .ok_or(CommitError::Conflict)?
+            .admission;
+        let transaction = registry.begin_transaction();
+        assert!(transaction.registry().remove_forward("owner"));
+        assert!(admission.admit().is_ok());
+        assert!(matches!(
+            transaction.commit(),
+            Err(CommitError::Unavailable)
+        ));
+        assert!(registry.resolve_tool("default", "echo").is_some());
+        assert!(admission.admit().is_ok());
+        assert!(registry.persistence_status().last_error.is_some());
+        Ok(())
+    }
+
+    fn blocking_backend() -> (
+        Arc<BlockingBackend>,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let (release, resume) = std::sync::mpsc::channel();
+        let backend = Arc::new(BlockingBackend::new(entered, resume));
+        (backend, waiting, release)
+    }
+
+    #[test]
+    fn transaction_rechecks_generation_and_publishes_after_save()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (backend, waiting, release) = blocking_backend();
+        let registry = RuntimeRegistry::with_persistence(backend.clone());
+        let first = registry.begin_transaction();
+        let stale = registry.begin_transaction();
+        first
+            .registry()
+            .register_forward(sample_forward("owner", None));
+        first
+            .registry()
+            .register_tool(owned_tool("echo", "default", "owner"));
+        stale.registry().register_tool(sample_tool());
+        let writer = std::thread::Builder::new().spawn(move || first.commit())?;
+        waiting.recv_timeout(Duration::from_secs(5))?;
+        let before = registry.forward_inventory_snapshot();
+        assert!(before.tools.is_empty() && before.forwards.is_empty());
+        release.send(())?;
+        writer.join().map_err(|_| "writer failed")??;
+        assert!(matches!(stale.commit(), Err(CommitError::Conflict)));
+        let after = registry.forward_inventory_snapshot();
+        assert_eq!(after.forwards.len(), 1);
+        assert_eq!(after.tools.len(), 1);
+        assert_eq!(after.tools[0].name, "echo");
+        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        Ok(())
     }
 
     #[test]

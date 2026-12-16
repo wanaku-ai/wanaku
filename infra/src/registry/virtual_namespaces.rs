@@ -37,21 +37,26 @@ impl RuntimeRegistry {
     }
 
     pub fn resolve_virtual_member(&self, name: &str, member: &str) -> bool {
-        self.get_namespace(name)
-            .and_then(|entry| entry.members)
-            .is_some_and(|members| members.iter().any(|name| name == member))
-            && self
-                .get_namespace(member)
-                .is_some_and(|entry| !entry.is_virtual())
+        self.read_forward_publication(|| {
+            self.virtual_members_unlocked(name)
+                .iter()
+                .any(|item| item == member)
+        })
     }
 
     pub fn virtual_members(&self, name: &str) -> Vec<String> {
-        self.get_namespace(name)
-            .and_then(|entry| entry.members)
+        self.read_forward_publication(|| self.virtual_members_unlocked(name))
+    }
+
+    fn virtual_members_unlocked(&self, name: &str) -> Vec<String> {
+        self.namespaces
+            .get(name)
+            .and_then(|entry| entry.members.clone())
             .unwrap_or_default()
             .into_iter()
             .filter(|member| {
-                self.get_namespace(member)
+                self.namespaces
+                    .get(member)
                     .is_some_and(|entry| !entry.is_virtual())
             })
             .collect()
@@ -167,7 +172,9 @@ impl RuntimeRegistry {
         changes.forwards.remove(&forward.name);
         {
             let _publication = self.lock_forward_publication();
-            if let Some((_, registration)) = self.forwards.remove(&forward.name) {
+            if let Some((_, registration)) = self.forwards.remove(&forward.name)
+                && !self.staged
+            {
                 registration.close_admission();
             }
             self.insert_forward(forward);
@@ -177,23 +184,26 @@ impl RuntimeRegistry {
     }
 
     pub fn list_virtual_agents(&self, name: &str) -> Vec<wanaku_types::agents::AgentEntry> {
-        let members = self.virtual_members(name);
-        let mut agents: Vec<_> = self
-            .list_agents()
-            .into_iter()
-            .filter(|agent| members.contains(&agent.namespace))
-            .map(|mut agent| {
-                agent.name = format!("{}/{}", agent.namespace, agent.name);
-                agent
-            })
-            .collect();
-        agents.sort_by(|a, b| a.name.cmp(&b.name));
-        agents
+        self.read_forward_publication(|| {
+            let members = self.virtual_members_unlocked(name);
+            let mut agents: Vec<_> = self
+                .agents
+                .iter()
+                .filter(|agent| members.contains(&agent.entry.namespace))
+                .map(|agent| {
+                    let mut entry = agent.entry.clone();
+                    entry.name = format!("{}/{}", entry.namespace, entry.name);
+                    entry
+                })
+                .collect();
+            agents.sort_by(|a, b| a.name.cmp(&b.name));
+            agents
+        })
     }
 
     pub(super) fn virtual_tools(&self, name: &str) -> Vec<ToolEntry> {
         let mut tools: Vec<_> = self
-            .virtual_members(name)
+            .virtual_members_unlocked(name)
             .into_iter()
             .flat_map(|member| {
                 self.list_tools_in_namespace_unlocked(&member)
@@ -210,7 +220,7 @@ impl RuntimeRegistry {
 
     pub(super) fn virtual_resources(&self, name: &str) -> Vec<ResourceEntry> {
         let mut resources: Vec<_> = self
-            .virtual_members(name)
+            .virtual_members_unlocked(name)
             .into_iter()
             .flat_map(|member| {
                 self.list_resources_in_namespace_unlocked(&member)
@@ -228,7 +238,7 @@ impl RuntimeRegistry {
 
     pub(super) fn virtual_prompts(&self, name: &str) -> Vec<PromptEntry> {
         let mut prompts: Vec<_> = self
-            .virtual_members(name)
+            .virtual_members_unlocked(name)
             .into_iter()
             .flat_map(|member| {
                 self.list_prompts_in_namespace_unlocked(&member)

@@ -4,7 +4,7 @@
 //! module owns the concrete store, the persistence worker, retention, and
 //! checked semantic admission.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use serde_json::Value;
@@ -29,12 +29,118 @@ pub struct InMemoryAuditStore {
     failure_observer: Option<Arc<dyn AuditFailureObserver>>,
 }
 
+type PendingChange = (u64, Option<Arc<AuditEvent>>);
+
 #[derive(Default)]
 struct StoreState {
-    events: VecDeque<Arc<AuditEvent>>,
+    events: BTreeMap<u64, Arc<AuditEvent>>,
+    external: BTreeSet<u64>,
+    by_source: HashMap<(String, String), u64>,
+    submitted: Option<u64>,
+    by_time: BTreeMap<(i128, u64), Arc<AuditEvent>>,
+    by_id: HashMap<String, Arc<AuditEvent>>,
+    by_operation: HashMap<String, BTreeMap<u64, Arc<AuditEvent>>>,
+    pending: Option<BTreeMap<u64, Option<Arc<AuditEvent>>>>,
     next_sequence: u64,
     dropped: u64,
     last_error: Option<String>,
+}
+
+impl StoreState {
+    fn take_batch(&mut self, through: u64) -> Result<Vec<PendingChange>, String> {
+        let pending = self.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?;
+        let mut batch = Vec::with_capacity(128);
+        while batch.len() < 128
+            && pending
+                .first_key_value()
+                .is_some_and(|(&key, _)| key < through)
+        {
+            if let Some(change) = pending.pop_first() {
+                self.submitted = Some(self.submitted.map_or(change.0, |key| key.max(change.0)));
+                batch.push(change);
+            }
+        }
+        Ok(batch)
+    }
+
+    fn candidates(&self, query: &AuditQuery) -> Box<dyn Iterator<Item = &Arc<AuditEvent>> + '_> {
+        if let Some(operation) = &query.operation {
+            return Box::new(
+                self.by_operation
+                    .get(operation)
+                    .into_iter()
+                    .flat_map(|index| index.values().rev()),
+            );
+        }
+        if query.from.is_some() || query.to.is_some() {
+            let start = time_bound(query.from.as_deref(), i128::MIN);
+            let end = time_bound(query.to.as_deref(), i128::MAX);
+            if start > end {
+                return Box::new(std::iter::empty());
+            }
+            // Source timestamps can arrive out of order. Preserve sequence pagination.
+            let mut matches: Vec<_> = self
+                .by_time
+                .range((start, 0)..=(end, u64::MAX))
+                .map(|(_, event)| event)
+                .collect();
+            matches.sort_unstable_by_key(|event| std::cmp::Reverse(event.sequence));
+            return Box::new(matches.into_iter());
+        }
+        Box::new(self.events.values().rev())
+    }
+
+    fn insert(&mut self, event: AuditEvent) {
+        let event = Arc::new(event);
+        if let Some(time) = timestamp_key(&event.timestamp) {
+            self.by_time.insert((time, event.sequence), event.clone());
+        }
+        self.by_id.insert(event.event_id.clone(), event.clone());
+        self.by_operation
+            .entry(event.operation.clone())
+            .or_default()
+            .insert(event.sequence, event.clone());
+        if let Some(pending) = &mut self.pending {
+            pending.insert(event.sequence, Some(event.clone()));
+        }
+        if let Some(source) = &event.source {
+            self.external.insert(event.sequence);
+            self.by_source.insert(
+                (source.instance_id.clone(), source.event_id.clone()),
+                event.sequence,
+            );
+        }
+        self.events.insert(event.sequence, event);
+    }
+
+    fn evict(&mut self, sequence: u64) {
+        let Some(event) = self.events.remove(&sequence) else {
+            return;
+        };
+        if let Some(time) = timestamp_key(&event.timestamp) {
+            self.by_time.remove(&(time, event.sequence));
+        }
+        self.by_id.remove(&event.event_id);
+        if let Some(source) = &event.source {
+            self.external.remove(&sequence);
+            self.by_source
+                .remove(&(source.instance_id.clone(), source.event_id.clone()));
+        }
+        if let Some(index) = self.by_operation.get_mut(&event.operation) {
+            index.remove(&event.sequence);
+            if index.is_empty() {
+                self.by_operation.remove(&event.operation);
+            }
+        }
+        // Only cancel inserts never submitted. An ambiguous commit can leave
+        // a retried insertion both in the queue and on disk.
+        if let Some(pending) = &mut self.pending
+            && (pending.remove(&event.sequence).is_none()
+                || self.submitted.is_some_and(|key| event.sequence <= key))
+        {
+            pending.insert(event.sequence, None);
+        }
+    }
 }
 
 struct PersistenceQueue {
@@ -205,7 +311,7 @@ fn persist_generation(
     requested: u64,
     last_saved: u64,
 ) -> u64 {
-    if requested <= last_saved {
+    if requested <= last_saved && backend.append_store().is_none() {
         return last_saved;
     }
     let Some(inner_state) = inner.upgrade() else {
@@ -216,7 +322,23 @@ fn persist_generation(
         );
         return last_saved;
     };
-    let (generation, retained) = snapshot_events(&inner_state, observer);
+    if let Some(append) = backend.append_store() {
+        if let Err(error) = drain_changes(append, &inner_state, requested) {
+            report_worker_failure(inner, observer, &error);
+            return last_saved;
+        }
+        return requested;
+    }
+    persist_snapshot(backend, &inner_state, observer, last_saved)
+}
+
+fn persist_snapshot(
+    backend: &Arc<dyn AuditPersistence>,
+    inner_state: &Arc<Mutex<StoreState>>,
+    observer: Option<&Arc<dyn AuditFailureObserver>>,
+    last_saved: u64,
+) -> u64 {
+    let (generation, retained) = snapshot_events(inner_state, observer);
     if generation <= last_saved {
         return last_saved;
     }
@@ -225,9 +347,61 @@ fn persist_generation(
         .map(|event| event.as_ref().clone())
         .collect::<Vec<_>>();
     if let Err(error) = backend.save(&snapshot) {
-        report_worker_failure(inner, observer, &error);
+        mark_failure_shared(inner_state, observer, &error);
     }
     generation
+}
+
+// Drain only through the requested generation so continuous admission cannot
+// starve shutdown. The worker starts immediately on the first notification.
+fn drain_changes(
+    append: &dyn wanaku_types::audit::AuditAppend,
+    inner: &Mutex<StoreState>,
+    through: u64,
+) -> Result<(), String> {
+    loop {
+        let batch = inner
+            .lock()
+            .map_err(|error| error.to_string())?
+            .take_batch(through)?;
+        if batch.is_empty() {
+            return Ok(());
+        }
+        if let Err(error) = apply_batch(append, &batch) {
+            let mut state = inner.lock().map_err(|error| error.to_string())?;
+            let pending = state.pending.as_mut().ok_or(AUDIT_STORAGE_ERROR)?;
+            for (key, value) in batch {
+                pending.entry(key).or_insert(value);
+            }
+            return Err(error);
+        }
+    }
+}
+
+// Serialize outside the admission lock. A single oversized event is its own
+// transaction. Replaying an earlier sub-batch is safe after an ambiguous error.
+fn apply_batch(
+    append: &dyn wanaku_types::audit::AuditAppend,
+    batch: &[PendingChange],
+) -> Result<(), String> {
+    let mut encoded = Vec::with_capacity(batch.len());
+    let mut size = 0;
+    for (key, event) in batch {
+        let bytes = event
+            .as_deref()
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|error| error.to_string())?;
+        let len = bytes.as_ref().map_or(0, Vec::len);
+        if !encoded.is_empty() && size + len > 1024 * 1024 {
+            append.apply(&encoded)?;
+            encoded.clear();
+            size = 0;
+        }
+        encoded.push((*key, bytes));
+        size += len;
+    }
+    append.apply(&encoded)
 }
 
 fn snapshot_events(
@@ -235,7 +409,10 @@ fn snapshot_events(
     observer: Option<&Arc<dyn AuditFailureObserver>>,
 ) -> (u64, Vec<Arc<AuditEvent>>) {
     match inner.lock() {
-        Ok(state) => (state.next_sequence, state.events.iter().cloned().collect()),
+        Ok(state) => (
+            state.next_sequence,
+            state.events.values().cloned().collect(),
+        ),
         Err(error) => {
             tracing::error!(error = %error, "audit store lock poisoned");
             if let Some(observer) = observer {
@@ -244,7 +421,10 @@ fn snapshot_events(
             let mut state = error.into_inner();
             state.dropped = state.dropped.saturating_add(1);
             state.last_error = Some(AUDIT_STORAGE_ERROR.to_owned());
-            (state.next_sequence, state.events.iter().cloned().collect())
+            (
+                state.next_sequence,
+                state.events.values().cloned().collect(),
+            )
         }
     }
 }
@@ -325,7 +505,11 @@ impl InMemoryAuditStore {
             capture_payloads,
             failure_observer,
         };
-        store.load_persisted();
+        // Never overwrite unreadable history with an empty runtime window.
+        if let Err(error) = store.load_persisted() {
+            store.mark_failure(&error);
+            return store;
+        }
         store.persistence_worker = store.persistence.as_ref().and_then(|backend| {
             PersistenceWorker::start(
                 backend.clone(),
@@ -333,28 +517,39 @@ impl InMemoryAuditStore {
                 store.failure_observer.as_ref(),
             )
         });
+        store.flush_retention();
         store
+    }
+
+    fn flush_retention(&self) {
+        let Some(worker) = &self.persistence_worker else {
+            return;
+        };
+        let generation = self.inner.lock().ok().and_then(|state| {
+            state
+                .pending
+                .as_ref()
+                .filter(|changes| !changes.is_empty())
+                .map(|_| state.next_sequence)
+        });
+        if let Some(generation) = generation
+            && let Err(error) = worker.enqueue(generation)
+        {
+            self.mark_failure(&error);
+        }
     }
 
     #[must_use]
     pub fn with_external_capacity(mut self, capacity: usize) -> Self {
         self.external_capacity = capacity.min(self.capacity.saturating_sub(1));
         if let Ok(mut state) = self.inner.lock() {
-            while state
-                .events
-                .iter()
-                .filter(|event| event.source.is_some())
-                .count()
-                > self.external_capacity
-            {
-                match state.events.iter().position(|event| event.source.is_some()) {
-                    Some(position) => {
-                        state.events.remove(position);
-                    }
-                    None => break,
+            while state.external.len() > self.external_capacity {
+                if let Some(sequence) = state.external.first().copied() {
+                    state.evict(sequence);
                 }
             }
         }
+        self.flush_retention();
         self
     }
 
@@ -392,29 +587,28 @@ impl InMemoryAuditStore {
         Ok(accepted)
     }
 
-    fn load_persisted(&self) {
+    fn load_persisted(&self) -> Result<(), String> {
         let Some(backend) = &self.persistence else {
-            return;
+            return Ok(());
         };
-        match backend.load() {
-            Ok(events) => {
-                if let Ok(mut state) = self.inner.lock() {
-                    for event in events
-                        .into_iter()
-                        .rev()
-                        .take(self.capacity)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                    {
-                        state.next_sequence =
-                            state.next_sequence.max(event.sequence.saturating_add(1));
-                        state.events.push_back(Arc::new(event));
-                    }
-                }
+        let events = backend.load()?;
+        let mut state = self.inner.lock().map_err(|error| error.to_string())?;
+        let skipped = events.len().saturating_sub(self.capacity);
+        let deletes = backend.append_store().map(|_| {
+            events
+                .iter()
+                .take(skipped)
+                .map(|event| (event.sequence, None))
+                .collect()
+        });
+        for (index, event) in events.into_iter().enumerate() {
+            state.next_sequence = state.next_sequence.max(event.sequence.saturating_add(1));
+            if index >= skipped {
+                state.insert(event);
             }
-            Err(error) => self.mark_failure(&error),
         }
+        state.pending = deletes;
+        Ok(())
     }
 
     fn prepare_event(&self, event: &mut AuditEvent) {
@@ -454,17 +648,16 @@ impl InMemoryAuditStore {
         state.next_sequence = state.next_sequence.saturating_add(1);
         event.dropped_events = state.dropped;
         event.coverage_complete = state.dropped == 0;
-        if state.events.len() >= self.capacity {
-            match state.events.iter().position(|event| event.source.is_some()) {
-                Some(position) => {
-                    state.events.remove(position);
-                }
-                None => {
-                    state.events.pop_front();
-                }
-            }
+        if state.events.len() >= self.capacity
+            && let Some(sequence) = state
+                .external
+                .first()
+                .or_else(|| state.events.keys().next())
+                .copied()
+        {
+            state.evict(sequence);
         }
-        state.events.push_back(Arc::new(event));
+        state.insert(event);
         state.next_sequence
     }
 
@@ -481,18 +674,17 @@ fn semantic_duplicate(
     wanaku_types::semantic_audit::SemanticAdmissionError,
 > {
     use wanaku_types::semantic_audit::{SemanticAdmissionError, SemanticAuditAcceptance};
-    let duplicate = state.events.iter().find(|event| {
-        event.source.as_ref().is_some_and(|previous| {
-            previous.instance_id == source.instance_id && previous.event_id == source.event_id
-        })
-    });
+    let duplicate = state
+        .by_source
+        .get(&(source.instance_id.clone(), source.event_id.clone()))
+        .and_then(|sequence| state.events.get(sequence));
     let Some(event) = duplicate else {
         return Ok(None);
     };
-    if !event
+    if event
         .source
         .as_ref()
-        .is_some_and(|previous| previous.fingerprint == source.fingerprint)
+        .is_none_or(|previous| previous.fingerprint != source.fingerprint)
     {
         return Err(SemanticAdmissionError::Conflict);
     }
@@ -511,18 +703,13 @@ fn reserve_external(
     if external_capacity == 0 {
         return Err(SemanticAdmissionError::Capacity);
     }
-    let count = state
-        .events
-        .iter()
-        .filter(|event| event.source.is_some())
-        .count();
-    if count >= external_capacity || state.events.len() >= total_capacity {
-        let position = state
-            .events
-            .iter()
-            .position(|event| event.source.is_some())
+    if state.external.len() >= external_capacity || state.events.len() >= total_capacity {
+        let sequence = state
+            .external
+            .first()
+            .copied()
             .ok_or(SemanticAdmissionError::Capacity)?;
-        state.events.remove(position);
+        state.evict(sequence);
     }
     Ok(())
 }
@@ -535,7 +722,7 @@ fn retain_semantic(
     event.dropped_events = state.dropped;
     event.coverage_complete = state.dropped == 0;
     let event_id = event.event_id.clone();
-    state.events.push_back(Arc::new(event));
+    state.insert(event);
     wanaku_types::semantic_audit::SemanticAuditAcceptance {
         status: "accepted_in_memory".to_owned(),
         event_id,
@@ -562,35 +749,30 @@ impl AuditStore for InMemoryAuditStore {
         } else {
             query.limit.min(1000)
         };
-        let matched = self
-            .inner
-            .lock()
-            .map(|state| {
-                state
-                    .events
-                    .iter()
-                    .rev()
-                    .filter(|event| matches_query(event, query))
-                    .map(|event| event.as_ref().clone())
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let total = matched.len();
-        AuditPage {
-            events: matched.into_iter().skip(query.offset).take(limit).collect(),
+        let mut page = AuditPage {
+            events: Vec::new(),
             offset: query.offset,
             limit,
-            total,
+            total: 0,
+        };
+        if let Ok(state) = self.inner.lock() {
+            let candidates = state.candidates(query);
+            for event in candidates.filter(|event| matches_query(event, query)) {
+                if page.total >= query.offset && page.events.len() < limit {
+                    page.events.push(event.as_ref().clone());
+                }
+                page.total += 1;
+            }
         }
+        page
     }
 
     fn get(&self, event_id: &str) -> Option<AuditEvent> {
         self.inner
             .lock()
             .ok()?
-            .events
-            .iter()
-            .find(|event| event.event_id == event_id)
+            .by_id
+            .get(event_id)
             .map(|event| event.as_ref().clone())
     }
 
@@ -834,17 +1016,22 @@ fn matches_source(event: &AuditEvent, query: &AuditQuery) -> bool {
         })
 }
 
-fn timestamp_matches(timestamp: &str, from: Option<&str>, to: Option<&str>) -> bool {
-    use time::format_description::well_known::Rfc3339;
+fn time_bound(value: Option<&str>, fallback: i128) -> i128 {
+    value.and_then(timestamp_key).unwrap_or(fallback)
+}
 
-    let Ok(timestamp) = time::OffsetDateTime::parse(timestamp, &Rfc3339) else {
+fn timestamp_key(timestamp: &str) -> Option<i128> {
+    time::OffsetDateTime::parse(timestamp, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(time::OffsetDateTime::unix_timestamp_nanos)
+}
+
+fn timestamp_matches(timestamp: &str, from: Option<&str>, to: Option<&str>) -> bool {
+    let Some(timestamp) = timestamp_key(timestamp) else {
         return false;
     };
-    from.is_none_or(|value| {
-        time::OffsetDateTime::parse(value, &Rfc3339).is_ok_and(|from| timestamp >= from)
-    }) && to.is_none_or(|value| {
-        time::OffsetDateTime::parse(value, &Rfc3339).is_ok_and(|to| timestamp <= to)
-    })
+    from.is_none_or(|value| timestamp_key(value).is_some_and(|from| timestamp >= from))
+        && to.is_none_or(|value| timestamp_key(value).is_some_and(|to| timestamp <= to))
 }
 
 #[cfg(test)]
@@ -863,6 +1050,59 @@ mod tests {
             "allowed",
             "Allowed",
         )
+    }
+
+    #[test]
+    fn indexed_queries_follow_retention_and_page_order() {
+        let store = InMemoryAuditStore::new(3);
+        let first = decision_event("a");
+        let id = first.event_id.clone();
+        store.record(first);
+        store.record(decision_event("a"));
+        store.record(decision_event("b"));
+        store.record(decision_event("a"));
+        assert!(store.get(&id).is_none());
+        let page = store.query(&AuditQuery {
+            operation: Some("a".to_owned()),
+            offset: 1,
+            limit: 1,
+            ..Default::default()
+        });
+        assert_eq!(page.total, 2);
+        assert_eq!(page.events[0].sequence, 1);
+        assert_eq!(store.get(&page.events[0].event_id).unwrap().sequence, 1);
+    }
+
+    #[derive(Default)]
+    struct RetryBatch(Mutex<Vec<usize>>);
+
+    impl wanaku_types::audit::AuditAppend for RetryBatch {
+        fn apply(&self, changes: &[(u64, Option<Vec<u8>>)]) -> Result<(), String> {
+            let mut calls = self.0.lock().unwrap();
+            calls.push(changes.len());
+            if calls.len() == 1 {
+                return Err("retry".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn failed_append_is_requeued_in_bounded_batches() {
+        let mut state = StoreState {
+            pending: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        for sequence in 0..260 {
+            let mut event = decision_event("record");
+            event.sequence = sequence;
+            state.insert(event);
+        }
+        let state = Mutex::new(state);
+        let append = RetryBatch::default();
+        assert!(drain_changes(&append, &state, 260).is_err());
+        assert!(drain_changes(&append, &state, 260).is_ok());
+        assert_eq!(*append.0.lock().unwrap(), vec![128, 128, 128, 4]);
     }
 
     fn semantic_event(id: &str) -> AuditEvent {
