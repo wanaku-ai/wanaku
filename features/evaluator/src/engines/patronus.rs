@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::revision::RevisionError;
 
@@ -27,13 +27,25 @@ pub struct PatronusDef {
     /// Directory containing the matching model.onnx and tokenizer.json.
     #[cfg_attr(feature = "openapi", schema(value_type = String))]
     pub model_dir: PathBuf,
-    #[serde(default = "default_threshold")]
+    #[serde(
+        default = "default_threshold",
+        deserialize_with = "deserialize_threshold"
+    )]
     #[cfg_attr(feature = "openapi", schema(default = 0.5, minimum = 0, maximum = 1))]
     pub threshold: f64,
 }
 
 const fn default_threshold() -> f64 {
     0.5
+}
+
+// With serde_json's `arbitrary_precision`, a decimal inside an internally tagged
+// enum such as `EvaluationEngine` reaches an `f64` field as a map, and parsing
+// fails. `serde_json::Number` accepts that form and every other number spelling.
+fn deserialize_threshold<'de, D: Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    serde_json::Number::deserialize(deserializer)?
+        .as_f64()
+        .ok_or_else(|| serde::de::Error::custom("Patronus threshold must be a finite number"))
 }
 
 impl PatronusDef {
@@ -80,6 +92,50 @@ impl PatronusRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::EvaluationEngine;
+
+    fn threshold(engine: &EvaluationEngine) -> Option<f64> {
+        match engine {
+            EvaluationEngine::Patronus(definition) => Some(definition.threshold),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn threshold_parses_every_number_spelling_inside_the_tagged_engine() {
+        for (spelling, expected) in [("0.7", 0.7), ("0.70", 0.7), ("7e-1", 0.7), ("1", 1.0)] {
+            let json = format!(
+                r#"{{"type":"patronus","model":"wolf-defender","model_dir":"/models/wolf","threshold":{spelling}}}"#
+            );
+            let engine: EvaluationEngine = serde_json::from_str(&json).unwrap();
+            assert!(threshold(&engine).is_some_and(|t| (t - expected).abs() < f64::EPSILON));
+
+            // A persisted engine must parse again.
+            let saved = serde_json::to_string(&engine).unwrap();
+            let reloaded: EvaluationEngine = serde_json::from_str(&saved).unwrap();
+            assert!(threshold(&reloaded).is_some_and(|t| (t - expected).abs() < f64::EPSILON));
+        }
+
+        // Startup YAML also goes through the tagged engine.
+        let yaml: EvaluationEngine = serde_yaml::from_str(
+            "type: patronus\nmodel: wolf-defender\nmodel_dir: /models/wolf\nthreshold: 0.7",
+        )
+        .unwrap();
+        assert!(threshold(&yaml).is_some_and(|t| (t - 0.7).abs() < f64::EPSILON));
+
+        for (invalid, message) in [
+            ("\"0.7\"", "expected a JSON number"),
+            ("1e400", "Patronus threshold must be a finite number"),
+        ] {
+            let json = format!(
+                r#"{{"type":"patronus","model":"wolf-defender","model_dir":"/models/wolf","threshold":{invalid}}}"#
+            );
+            let error = serde_json::from_str::<EvaluationEngine>(&json)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(message), "{invalid}: {error}");
+        }
+    }
 
     #[cfg(feature = "patronus")]
     #[test]
