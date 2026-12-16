@@ -328,6 +328,23 @@ mod tests {
         assert!(state.revision_store().active_revision_id().is_none());
     }
 
+    #[test]
+    fn update_request_accepts_patronus_threshold() {
+        let body = r#"{"expected_revision":3,"evaluators":[{"name":"guard",
+            "trigger":{"method":"tools/call"},
+            "engine":{"type":"patronus","model":"wolf-defender","model_dir":"/models/wolf","threshold":0.70},
+            "processor":{"path":"guard.wasm"}}]}"#;
+        let parsed = parse_update_request(body);
+        assert!(parsed.is_ok_and(|(evaluators, expected_revision)| {
+            expected_revision == Some(3)
+                && matches!(&evaluators[..], [evaluator] if matches!(
+                    &evaluator.engine,
+                    crate::config::EvaluationEngine::Patronus(definition)
+                        if (definition.threshold - 0.7).abs() < f64::EPSILON
+                ))
+        }));
+    }
+
     #[tokio::test]
     async fn cancelled_response_keeps_activation_permit_until_worker_finishes() {
         let (started, running) = tokio::sync::oneshot::channel();

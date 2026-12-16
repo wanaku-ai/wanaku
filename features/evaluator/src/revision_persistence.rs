@@ -121,4 +121,34 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn patronus_revision_survives_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("evaluator-revisions.json");
+        // The file as an earlier build stored it.
+        std::fs::write(
+            &path,
+            r#"{"revisions":[{"metadata":{"id":1,"created_at":"2026-12-16T00:00:00Z",
+                "activated_at":"2026-12-16T00:00:00Z","status":"active","checksum":"c",
+                "origin":"api","actor":null,"failure_reason":null},
+              "evaluators":[{"name":"guard","trigger":{"method":"tools/call","namespace":null},
+                "engine":{"type":"patronus","model":"wolf-defender","model_dir":"/models/wolf","threshold":0.7},
+                "processor":{"path":"guard.wasm"}}]}],
+              "active_id":1,"next_id":2}"#,
+        )
+        .unwrap();
+        let backend = FileRevisionPersistence::new(&path);
+
+        let loaded = backend.load().unwrap();
+        backend.save(&loaded).unwrap();
+        let reloaded = backend.load().unwrap();
+
+        assert_eq!(reloaded.active_id, Some(1));
+        assert!(matches!(
+            &reloaded.revisions[0].evaluators[0].engine,
+            crate::config::EvaluationEngine::Patronus(definition)
+                if (definition.threshold - 0.7).abs() < f64::EPSILON
+        ));
+    }
 }
