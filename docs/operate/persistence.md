@@ -127,7 +127,7 @@ Each registry record kind has its own table. Each row holds one record. The row 
 - A successful registry mutation waits for the write. A background refresh can still have a pending snapshot at shutdown.
 - Audit events use a separate background writer and separate transactions. The worker wakes on notification. Each transaction has a limit of 128 changes and 1 MiB of encoded events. One larger event uses its own transaction. The worker combines changes for the same sequence. A later admission retries pending changes after a failure.
 - An audit commit inserts only new events. It does not write stored events again. A retried commit writes each event to the same row, so a retry does not duplicate events.
-- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. An audit commit removes the events that are no longer in the audit store. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
+- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
 - Audit queries use in-memory indexes for event ID, operation, and time. Wanaku rebuilds these indexes from retained rows at startup.
 
 ### Recovery and failures
@@ -195,9 +195,13 @@ The server stops at startup if legacy fields remain in the revision file. `evalu
 
 ## Action Policy Revision Persistence
 
-Action-policy revision history uses the same persistence settings. Wanaku writes `action-policy-revisions.json` in `WANAKU_PERSIST_PATH`. The action-policy stream is independent from the evaluator stream.
+The action-policy stream is independent from the evaluator stream. `WANAKU_PERSIST_BACKEND` selects the storage for both streams.
 
-Wanaku writes the file after each revision change. Wanaku validates and installs the persisted active policy during startup. See [Action Policies](../govern/action-policies.md) for the policy schema and lifecycle.
+- With `file`, back up `action-policy-revisions.json` in `WANAKU_PERSIST_PATH`.
+- With `redb`, back up `wanaku.redb` in `WANAKU_PERSIST_PATH`. It contains the revision records and the active revision ID.
+- With `none`, Wanaku keeps revisions in memory. Restart removes the history. There is no revision file to back up.
+
+Stop Wanaku before you copy a durable store. Wanaku commits each revision change before activation. Wanaku validates and installs the persisted active policy during startup. See [Action Policies](../govern/action-policies.md) for the policy schema and lifecycle.
 
 ## Next steps
 
