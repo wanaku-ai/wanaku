@@ -91,6 +91,18 @@ Tools, resources, and prompts carry no secret or binding reference of their own.
 > [!NOTE]
 > The admin UI forward form shows a binding selector for each purpose. The selector lists only the bindings that this forward owns. A binding is owned by one forward, so its `forward_id` must equal the forward name. Type the exact forward name in the form. If no binding matches the forward name and the purpose, the selector shows an empty state. Create the binding with a `forward_id` that equals the forward name.
 
+## Manage Bindings in the Admin UI
+
+Open **Credential Bindings** in the admin UI to list the bindings. The page uses the [binding management API](../reference/management-api.md#manage-credential-bindings).
+
+- To add a binding, click **Add Binding**. Enter the ID, the owning forward, the origin, the injection mechanism, and the secret references. Select at least one purpose.
+- To change a binding, click **Edit**. You cannot change the ID or the owning forward. To move a binding to a different forward, delete it and add it again.
+- To remove a binding, click **Delete**, and then confirm. Forwards that reference the binding keep the reference. Their requests fail closed until you add the binding again.
+
+The form sends secret references, such as `env:API_TOKEN`, not secret values. Basic auth takes two references: the username, then the password. Restrictions are comma-separated lists. An empty list allows every value.
+
+A binding that `wanaku.yaml` defines comes back at the next startup, and the file definition replaces a UI edit. To make a lasting change to such a binding, change `wanaku.yaml`.
+
 ## Configuring Credentials in wanaku.yaml
 
 You author forwards and their credential bindings in the `wanaku.yaml` configuration file. Wanaku reads the top-level `forwards` and `bindings` keys at startup. A binding is a separate top-level resource, so you declare it under `bindings` and then reference it by id from a forward's `credential_bindings` map.
