@@ -19,7 +19,7 @@ use wanaku_types::feature::{Feature, HttpContext};
 use wanaku_types::http_response::json_err;
 
 use crate::manifest::PluginManifest;
-use crate::persistence::{FilePluginConfigPersistence, PluginConfigPersistence};
+use crate::persistence::PluginConfigPersistence;
 use crate::routes::{PluginRoute, resolve_plugin_route};
 
 /// One entry of the `plugins` section of `wanaku.yaml`.
@@ -70,27 +70,11 @@ impl PluginsFeature {
             None => Vec::new(),
         };
 
-        let persistence = FilePluginConfigPersistence::from_config();
-        let service_map = RwLock::new(HashMap::new());
-
-        // Load persisted service configs
-        if let Some(persist) = &persistence {
-            if let Ok(snapshot) = persist.load() {
-                if let Ok(mut guard) = service_map.write() {
-                    for (plugin_id, services) in snapshot {
-                        for (svc_id, target) in services {
-                            guard.insert((plugin_id.clone(), svc_id), target.target);
-                        }
-                    }
-                }
-            }
-        }
-
         Self {
             plugins_path,
             manifests: RwLock::new(manifests),
-            service_map,
-            persistence,
+            service_map: RwLock::new(HashMap::new()),
+            persistence: None,
             client: reqwest::Client::new(),
             catalog_source: catalog::CatalogSource::from_config(),
         }
@@ -207,11 +191,10 @@ impl PluginsFeature {
         service_id: &str,
         proxy_path: &str,
     ) -> Response<Vec<u8>> {
-        let target = self
-            .service_map
-            .read()
-            .ok()
-            .and_then(|g| g.get(&(plugin_id.to_owned(), service_id.to_owned())).cloned());
+        let target = self.service_map.read().ok().and_then(|g| {
+            g.get(&(plugin_id.to_owned(), service_id.to_owned()))
+                .cloned()
+        });
         match target {
             Some(target_url) => {
                 handlers::handle_proxy_service(

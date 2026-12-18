@@ -7,6 +7,7 @@ mod conversation_trace;
 pub mod http_response;
 pub mod management;
 pub mod openapi;
+pub mod persistence;
 pub mod pipelines;
 pub mod startup;
 

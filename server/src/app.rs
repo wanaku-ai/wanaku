@@ -42,6 +42,7 @@ pub struct AppSettings<'a> {
 /// Optional persistence backends. `None` keeps the state in memory only.
 #[derive(Default)]
 pub struct AppPersistence {
+    pub plugins: Option<Arc<dyn wanaku_feature_plugins::persistence::PluginConfigPersistence>>,
     /// Local WASM tool-handler binding snapshot.
     pub tool_handlers: Option<PathBuf>,
     /// Registry persistence (tools, resources, prompts, namespaces, forwards).
@@ -159,28 +160,22 @@ struct CoreRuntime {
 
 fn build_core(
     settings: &AppSettings<'_>,
-    persistence: AppPersistence,
+    mut persistence: AppPersistence,
     broker: &Arc<CredentialBroker>,
 ) -> Result<CoreRuntime, String> {
-    let registry = build_registry(persistence.registry);
+    let registry = build_registry(persistence.registry.take())?;
     // Paired with InterceptFeature: adds x-request-id to tool schemas for conversation tracking
     registry.enable_request_id_injection();
 
     let metrics_store = MetricsStore::new();
-    let audit = build_audit(&metrics_store, settings.wanaku_config, persistence.audit);
+    let audit = build_audit(
+        &metrics_store,
+        settings.wanaku_config,
+        persistence.audit.take(),
+    );
     let audit_store = audit.store();
     let audit_sink = audit.credential_audit_sink();
-    let features = build_features(
-        audit,
-        &metrics_store,
-        settings,
-        &registry,
-        FeaturePersistence {
-            action_policy: persistence.action_policy,
-            evaluator: persistence.evaluator,
-            tool_handlers: persistence.tool_handlers,
-        },
-    )?;
+    let features = build_features(audit, &metrics_store, settings, &registry, persistence)?;
 
     configure_features(
         settings.wanaku_config,
@@ -262,23 +257,16 @@ fn build_pipelines(
     Ok((health_registry, kv_stores, pipelines))
 }
 
-fn build_registry(backend: Option<Arc<dyn PersistenceBackend>>) -> RuntimeRegistry {
+fn build_registry(backend: Option<Arc<dyn PersistenceBackend>>) -> Result<RuntimeRegistry, String> {
     match backend {
         Some(backend) => {
             info!("registry persistence enabled");
             let registry = RuntimeRegistry::with_persistence(backend);
-            registry.load_persisted();
-            registry
+            registry.load_persisted()?;
+            Ok(registry)
         }
-        None => RuntimeRegistry::new(),
+        None => Ok(RuntimeRegistry::new()),
     }
-}
-
-struct FeaturePersistence {
-    tool_handlers: Option<PathBuf>,
-    action_policy:
-        Option<Arc<dyn wanaku_feature_action_policy::revision_persistence::RevisionPersistence>>,
-    evaluator: Option<Arc<dyn wanaku_feature_evaluator::revision_persistence::RevisionPersistence>>,
 }
 
 /// Build the feature set around the shared audit feature.
@@ -290,7 +278,7 @@ fn build_features(
     metrics_store: &MetricsStore,
     settings: &AppSettings<'_>,
     registry: &RuntimeRegistry,
-    persistence: FeaturePersistence,
+    persistence: AppPersistence,
 ) -> Result<Vec<Box<dyn Feature>>, String> {
     let action_policy = build_action_policy(persistence.action_policy);
     let evaluator = build_evaluator(
@@ -301,6 +289,12 @@ fn build_features(
     );
     let simulation = build_simulation(&action_policy, &evaluator, registry, settings, &audit);
     let handlers = build_tool_handlers(registry, persistence.tool_handlers)?;
+
+    let plugins = wanaku_feature_plugins::PluginsFeature::new(settings.plugins_dir.clone());
+    let plugins = match persistence.plugins {
+        Some(backend) => plugins.with_persistence(backend),
+        None => plugins,
+    };
 
     Ok(vec![
         Box::new(crate::conversation_trace::ConversationTraceFeature::from_env()),
@@ -314,9 +308,7 @@ fn build_features(
         Box::new(evaluator),
         Box::new(simulation),
         Box::new(handlers),
-        Box::new(wanaku_feature_plugins::PluginsFeature::new(
-            settings.plugins_dir.clone(),
-        )),
+        Box::new(plugins),
     ])
 }
 
@@ -651,7 +643,7 @@ bindings:
     {
         use wanaku_infra::registry::BindingWrite;
 
-        let registry = super::build_registry(Some(backend.clone()));
+        let registry = super::build_registry(Some(backend.clone()))?;
         load_bindings(config, &registry);
         let original = registry
             .get_binding("b1")
@@ -669,7 +661,7 @@ bindings:
         config: &serde_yaml::Value,
         original: &super::CredentialBinding,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let registry = super::build_registry(Some(backend));
+        let registry = super::build_registry(Some(backend))?;
         load_bindings(&serde_yaml::Value::Null, &registry);
         assert!(registry.get_binding("b1").is_none());
         load_bindings(config, &registry);
@@ -693,7 +685,7 @@ bindings:
         let config = serde_yaml::from_str(B1_BINDING)?;
         let (original, updated) = persist_runtime_update(&backend, &config)?;
 
-        let registry = super::build_registry(Some(backend.clone()));
+        let registry = super::build_registry(Some(backend.clone()))?;
         load_bindings(&serde_yaml::Value::Null, &registry);
         let restored = registry
             .get_binding("b1")

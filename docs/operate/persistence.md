@@ -90,6 +90,16 @@ A snapshot from an earlier version can contain forwards from `wanaku.yaml` and a
 
 An earlier version can read a snapshot from this version, but it does not discover the restored forwards at startup. After a downgrade, refresh each forward to get its entries back.
 
+## Commit and retry rules
+
+Use one process per local persistence directory. The server accepts up to 16 concurrent management writes. Additional requests get HTTP 503. Blocking tasks run these requests. A client disconnect does not cancel a task that has started.
+
+The server stages each core registry mutation in a private view. It checks the registry generation after discovery. If another writer changed the registry, the server returns HTTP 409. Read the current state before you retry. The server commits the durable records before it publishes the view. A storage failure returns HTTP 503. If a response is lost, read the state before you repeat a request.
+
+Each policy or evaluator revision stream has its own transaction. It includes the active ID, next ID, and bounded history. A storage error prevents activation. A plugin update saves the service overrides before it replaces the runtime mappings. Persisted overrides take precedence over YAML defaults. No request can commit multiple independent feature streams as a unit. Keep credential values in resolvers. Store only binding references in registry data.
+
+The file backend writes a temporary file, synchronizes its contents, and renames it in the same directory. Each file is a separate commit unit. The server does not synchronize the parent directory. A power failure can lose the last rename. Back up the directory with the server stopped.
+
 ## Embedded redb Persistence
 
 Wanaku can keep the registry and the audit trail in an embedded [redb](https://www.redb.org) database instead of `registry.json`. redb runs inside the Wanaku process. It needs no external database or storage service.
@@ -101,7 +111,7 @@ export WANAKU_PERSIST_PATH=/data/registry
 
 On startup, Wanaku opens `wanaku.redb` in `WANAKU_PERSIST_PATH`. If the file does not exist, Wanaku creates it. The default backend stays `file`.
 
-The redb backend stores the registry (agents, tools, resources, prompts, forwards, namespaces, and credential bindings) and the audit events. Evaluator revisions, action-policy revisions, WASM tool handlers, and plugin configuration stay in their JSON files in the same directory.
+The redb backend stores the registry (agents, tools, resources, prompts, forwards, namespaces, and credential bindings) and the audit events. The database also stores evaluator revisions, action-policy revisions, and plugin service overrides. WASM tool handlers use the separate `tool-handlers.json` file in both durable modes.
 
 ### Storage layout
 
@@ -114,11 +124,11 @@ Each registry record kind has its own table. Each row holds one record. The row 
 - The writer applies each snapshot in one redb write transaction. The transaction writes only the rows that changed and removes the rows that are gone. It does not replace the whole registry.
 - The transaction commits with immediate durability. A commit returns after the data is on disk.
 - If a commit fails, the database keeps the previous committed state. The registry persistence status or the audit health reports the error.
-- A management API call returns before the background writer commits its change. A process stop before the commit loses that change.
-- Audit events use a separate background writer and separate transactions. The writer collects the events recorded since its last commit and writes them in one transaction.
+- A successful registry mutation waits for the write. A background refresh can still have a pending snapshot at shutdown.
+- Audit events use a separate background writer and separate transactions. The worker wakes on notification. Each transaction has a limit of 128 changes and 1 MiB of encoded events. One larger event uses its own transaction. The worker combines changes for the same sequence. A later admission retries pending changes after a failure.
 - An audit commit inserts only new events. It does not write stored events again. A retried commit writes each event to the same row, so a retry does not duplicate events.
-- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. An audit commit removes the events that are no longer in the audit store.
-- Audit queries read the events in memory, not the database. The database holds the same events.
+- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
+- Audit queries use in-memory indexes for event ID, operation, and time. Wanaku rebuilds these indexes from retained rows at startup.
 
 ### Recovery and failures
 
@@ -131,7 +141,7 @@ Each registry record kind has its own table. Each row holds one record. The row 
 
 - redb locks the database file. Only one Wanaku process can use a database file at a time.
 - redb does not replicate data to other hosts. Do not put the file on a shared file system for multiple replicas.
-- Wanaku does not import `registry.json` or `audit-events.json` into `wanaku.redb`. When you change the backend, the registry and the audit trail start empty, and Wanaku keeps the JSON files unchanged.
+- Wanaku does not convert data at startup. [Import the JSON files](import-redb.md) before the first redb start. This step also applies to existing redb installations with JSON revision or plugin files. The importer requires a new destination. Startup stops if it finds JSON feature files without both revision cursors in redb.
 
 ## WASM tool handler persistence
 
@@ -185,12 +195,51 @@ The server stops at startup if legacy fields remain in the revision file. `evalu
 
 ## Action Policy Revision Persistence
 
-Action-policy revision history uses the same persistence settings. Wanaku writes `action-policy-revisions.json` in `WANAKU_PERSIST_PATH`. The action-policy stream is independent from the evaluator stream.
+The action-policy stream is independent from the evaluator stream. `WANAKU_PERSIST_BACKEND` selects the storage for both streams.
 
-Wanaku writes the file after each revision change. Wanaku validates and installs the persisted active policy during startup. See [Action Policies](../govern/action-policies.md) for the policy schema and lifecycle.
+- With `file`, back up `action-policy-revisions.json` in `WANAKU_PERSIST_PATH`.
+- With `redb`, back up `wanaku.redb` in `WANAKU_PERSIST_PATH`. It contains the revision records and the active revision ID.
+- With `none`, Wanaku keeps revisions in memory. Restart removes the history. There is no revision file to back up.
+
+Stop Wanaku before you copy a durable store. Wanaku commits each revision change before activation. Wanaku validates and installs the persisted active policy during startup. See [Action Policies](../govern/action-policies.md) for the policy schema and lifecycle.
 
 ## Next steps
 
 - [Wanaku environment variables](../reference/environment-variables.md): find the defaults of the persistence variables.
 - [Deploy Wanaku on Kubernetes and OpenShift](kubernetes.md): mount a persistent volume for the persistence directory.
 - [FAQ and Troubleshooting](troubleshooting.md): find out why registry data is lost on restart.
+
+## Measure local storage costs
+
+Run the benchmark on Linux from the repository root. It uses temporary directories and the system allocator. It does not open the configured server directory.
+
+```bash
+cargo run --locked --no-default-features -p wanaku-server --example persistence-benchmark
+```
+
+The benchmark uses the same inputs for each backend. Each run updates one namespace 32 times in a registry with 128 or 1,024 seeded namespaces. It then records one audit event per seeded namespace and waits for the writer to drain. It reopens the audit store and runs 200 operation queries with a page limit of 20.
+
+The output shows mean elapsed time per operation. Allocation counts and allocated bytes cover the complete workload. The Linux `/proc/self/io` counter measures bytes charged for storage writes. File growth is the change in logical file size. It excludes initial database allocation. A database can reuse space without file growth. Run the command several times on the deployment file system before you set capacity limits.
+
+Registry staging still copies the runtime maps. The redb adapter compares the serialized rows and writes only changed records. Audit admission can combine multiple writes. The number of commits depends on scheduling.
+
+### Example measurements
+
+One unoptimized Linux run produced the following results. Use these values to compare the workloads in this run only. The run does not establish a production throughput limit.
+
+| Records | Workload | Backend | µs per operation | Allocations | Allocated bytes | Write bytes | Growth in bytes |
+|---:|---|---|---:|---:|---:|---:|---:|
+| 128 | ingest | file | 108.5 | 5047 | 697806 | 143360 | 71620 |
+| 128 | ingest | redb | 128.9 | 3834 | 601184 | 61440 | 69632 |
+| 128 | query | file | 34.8 | 14800 | 1592000 | 0 | 0 |
+| 128 | query | redb | 48.7 | 14800 | 1592000 | 0 | 0 |
+| 128 | registry | file | 2933.9 | 49216 | 11276752 | 262144 | 81 |
+| 128 | registry | redb | 6672.6 | 62219 | 12903587 | 32768 | 0 |
+| 1024 | ingest | file | 104.9 | 46006 | 6641701 | 1445888 | 573740 |
+| 1024 | ingest | redb | 98.4 | 27975 | 4547153 | 471040 | 974848 |
+| 1024 | query | file | 101.7 | 36400 | 6082400 | 0 | 0 |
+| 1024 | query | redb | 103.1 | 36400 | 6082400 | 0 | 0 |
+| 1024 | registry | file | 11525.4 | 136831 | 27360544 | 1966080 | 81 |
+| 1024 | registry | redb | 19013.4 | 178314 | 28538920 | 32768 | 0 |
+
+At 1,024 records, redb reduced write volume in both write workloads. Registry mutations took more time and used more allocations with redb. Audit ingestion used fewer allocations with redb. Its database file grew more than the JSON file. Both query workloads used the same in-memory index.
