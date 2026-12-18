@@ -25,7 +25,7 @@ async-trait = { workspace = true }
 bytes = { workspace = true }
 http = { workspace = true }
 jsonschema = { version = "0.65", default-features = false, features = ["arbitrary-precision"] }
-ort = { version = "=2.0.0-rc.12", optional = true, default-features = false, features = ["std", "api-24", "download-binaries", "tls-native"] }
+ort = { version = "=2.0.0-rc.15", optional = true, default-features = false, features = ["std", "api-24", "download-binaries", "tls-native"] }
 tokenizers = { version = "0.22", optional = true, default-features = false, features = ["fancy-regex"] }
 praxis-filter = { workspace = true }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
