@@ -219,6 +219,7 @@ Unit tests in modules (`#[cfg(test)]`). Composition tests in `server/tests/app_a
 - New features should have documentation
 - Feature updates should include documentation updates
 - Amended similar commits before sending pull requests
+- When a change alters operator, CLI or server behavior, search the [wanaku-tests plans](https://github.com/wanaku-ai/wanaku-tests/tree/main/plans) for it and update the plans that check it
 
 ## Documentation
 
