@@ -95,70 +95,77 @@ impl CompiledPredicate {
 mod tests {
     use super::*;
 
+    /// `(actual, expected, equal)`: whether the two JSON documents compare equal.
+    const NUMBER_CASES: &[(&str, &str, bool)] = &[
+        ("1.25", "1.250", true),
+        ("1e400", "1e400", true),
+        ("1e400", "2e400", false),
+        ("1e400", "10e399", false),
+        ("1e400", "1e300", false),
+        ("[1e400]", "[1e400]", true),
+        ("1.25", "125e-2", true),
+        ("1.25", "1.26", false),
+        ("1", "1.0", false),
+        ("-1", "-1.0", false),
+        ("-0", "0.0", true),
+        ("-0", "0", false),
+        ("18446744073709551615", "18446744073709551615", true),
+        ("18446744073709551615", "18446744073709551614", false),
+        ("-9223372036854775808", "-9223372036854775807", false),
+        (
+            r#"{"items":[1.25,{"amount":-2.5}]}"#,
+            r#"{"items":[1.250,{"amount":-2.500}]}"#,
+            true,
+        ),
+        (
+            r#"{"items":[1.25,{"amount":-2}]}"#,
+            r#"{"items":[1.250,{"amount":-2.0}]}"#,
+            false,
+        ),
+        ("[1,2]", "[2,1]", false),
+        (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#, true),
+    ];
+
+    /// The four equality predicates against `expected`, each with its expected result.
+    fn equality_predicates(expected: &Value, equal: bool) -> [(Predicate, bool); 4] {
+        [
+            (
+                Predicate::Equals {
+                    pointer: String::new(),
+                    value: expected.clone(),
+                },
+                equal,
+            ),
+            (
+                Predicate::NotEquals {
+                    pointer: String::new(),
+                    value: expected.clone(),
+                },
+                !equal,
+            ),
+            (
+                Predicate::OneOf {
+                    pointer: String::new(),
+                    values: vec![Value::Null, expected.clone()],
+                },
+                equal,
+            ),
+            (
+                Predicate::NotOneOf {
+                    pointer: String::new(),
+                    values: vec![Value::Null, expected.clone()],
+                },
+                !equal,
+            ),
+        ]
+    }
+
     #[test]
     fn comparisons_preserve_json_number_categories() {
-        for (actual, expected, equal) in [
-            ("1.25", "1.250", true),
-            ("1e400", "1e400", true),
-            ("1e400", "2e400", false),
-            ("1e400", "10e399", false),
-            ("1e400", "1e300", false),
-            ("[1e400]", "[1e400]", true),
-            ("1.25", "125e-2", true),
-            ("1.25", "1.26", false),
-            ("1", "1.0", false),
-            ("-1", "-1.0", false),
-            ("-0", "0.0", true),
-            ("-0", "0", false),
-            ("18446744073709551615", "18446744073709551615", true),
-            ("18446744073709551615", "18446744073709551614", false),
-            ("-9223372036854775808", "-9223372036854775807", false),
-            (
-                r#"{"items":[1.25,{"amount":-2.5}]}"#,
-                r#"{"items":[1.250,{"amount":-2.500}]}"#,
-                true,
-            ),
-            (
-                r#"{"items":[1.25,{"amount":-2}]}"#,
-                r#"{"items":[1.250,{"amount":-2.0}]}"#,
-                false,
-            ),
-            ("[1,2]", "[2,1]", false),
-            (r#"{"a":1,"b":2}"#, r#"{"b":2,"a":1}"#, true),
-        ] {
+        for &(actual, expected, equal) in NUMBER_CASES {
             let document = serde_json::from_str(actual).unwrap();
             let expected_value: Value = serde_json::from_str(expected).unwrap();
-            let predicates = [
-                (
-                    Predicate::Equals {
-                        pointer: String::new(),
-                        value: expected_value.clone(),
-                    },
-                    equal,
-                ),
-                (
-                    Predicate::NotEquals {
-                        pointer: String::new(),
-                        value: expected_value.clone(),
-                    },
-                    !equal,
-                ),
-                (
-                    Predicate::OneOf {
-                        pointer: String::new(),
-                        values: vec![Value::Null, expected_value.clone()],
-                    },
-                    equal,
-                ),
-                (
-                    Predicate::NotOneOf {
-                        pointer: String::new(),
-                        values: vec![Value::Null, expected_value],
-                    },
-                    !equal,
-                ),
-            ];
-            for (predicate, matches) in predicates {
+            for (predicate, matches) in equality_predicates(&expected_value, equal) {
                 let compiled = CompiledPredicate::new(predicate);
                 assert_eq!(
                     compiled.matches(&document),

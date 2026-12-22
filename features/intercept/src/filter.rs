@@ -121,6 +121,29 @@ impl InterceptFilter {
 
     /// The conversation owner, when the principal may use the configured
     /// conversation namespace.
+    /// Record the conversation id and keep the request until the response completes.
+    fn start_interaction(
+        &self,
+        ctx: &mut HttpFilterContext<'_>,
+        path: String,
+        body: Bytes,
+        conversation_id: String,
+    ) {
+        ctx.set_metadata(
+            wanaku_types::metadata::TRACE_CONVERSATION_KEY,
+            &conversation_id,
+        );
+        let owner = self.conversation_owner(ctx);
+        ctx.insert_filter_state(InterceptState {
+            path,
+            body,
+            conversation_id,
+            owner,
+            start: Instant::now(),
+            status: AtomicU16::new(0),
+        });
+    }
+
     fn conversation_owner(&self, ctx: &HttpFilterContext<'_>) -> Option<InteractionOwner> {
         self.conversation_namespace
             .as_deref()
@@ -242,6 +265,14 @@ fn envelope_metadata(
     (completion_id, model)
 }
 
+/// The valid conversation id that the client requested in `x-conversation-id`.
+fn requested_conversation_id(headers: &http::HeaderMap) -> Option<&str> {
+    headers
+        .get("x-conversation-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(wanaku_types::trace::conversation_id)
+}
+
 #[async_trait]
 impl HttpFilter for InterceptFilter {
     fn name(&self) -> &'static str {
@@ -292,13 +323,7 @@ impl HttpFilter for InterceptFilter {
         let path = ctx.request.uri.path().to_owned();
         let body_bytes = body.clone().unwrap_or_default();
         let generated_id = correlation::generate_short_id();
-
-        let requested_id = ctx
-            .request
-            .headers
-            .get("x-conversation-id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(wanaku_types::trace::conversation_id);
+        let requested_id = requested_conversation_id(&ctx.request.headers);
         let (enriched, conversation_id) =
             inject_system_prompt(&body_bytes, &generated_id, requested_id);
         if let Some(new_body) = enriched {
@@ -312,20 +337,7 @@ impl HttpFilter for InterceptFilter {
             "intercepted request"
         );
 
-        ctx.set_metadata(
-            wanaku_types::metadata::TRACE_CONVERSATION_KEY,
-            &conversation_id,
-        );
-        let owner = self.conversation_owner(ctx);
-        ctx.insert_filter_state(InterceptState {
-            path,
-            body: body_bytes,
-            conversation_id,
-            owner,
-            start: Instant::now(),
-            status: AtomicU16::new(0),
-        });
-
+        self.start_interaction(ctx, path, body_bytes, conversation_id);
         Ok(FilterAction::Continue)
     }
 
