@@ -2826,8 +2826,7 @@ mod tests {
             broker
                 .broker(
                     &binding,
-                    forward_id,
-                    "https://api.example.com/mcp",
+                    (forward_id, "https://api.example.com/mcp"),
                     CredentialPurpose::Invocation,
                     &UseScope::default(),
                 )

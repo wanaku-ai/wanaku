@@ -57,13 +57,7 @@ pub(crate) async fn call_handler(
         "wasm",
     );
     if let Err(message) = validate_traced(ctx, tool, arguments) {
-        let action =
-            crate::response::json_rpc_error(id, crate::response::JSONRPC_INVALID_PARAMS, &message);
-        return Ok(crate::routing_audit::RoutingAudit::reject(
-            audit,
-            action,
-            "invalid_arguments",
-        ));
+        return Ok(invalid_arguments(audit, id, &message));
     }
     let span = RequestTrace::child(ctx, SpanCategory::WasmAction)
         .map(|span| span.with_component(&tool.name));
@@ -72,15 +66,29 @@ pub(crate) async fn call_handler(
     }
     let result = Span::instrument(span.as_ref(), execute(ctx, tool, json!(arguments))).await;
     if let Some(span) = span {
-        span.finish(match &result {
-            Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => {
-                SpanStatus::Ok
-            }
-            Err(error) if error.kind == HostErrorKind::Timeout => SpanStatus::Timeout,
-            Err(error) if error.kind == HostErrorKind::Denied => SpanStatus::Rejected,
-            _ => SpanStatus::Error,
-        });
+        span.finish(span_status(&result));
     }
+    finish_audit(audit, &result);
+    Ok(match result {
+        Ok(result) => success_response(ctx, id, tool, result),
+        Err(error) => error_response(id, &error),
+    })
+}
+
+fn invalid_arguments(
+    audit: Option<crate::routing_audit::RoutingAudit>,
+    id: &Value,
+    message: &str,
+) -> FilterAction {
+    let action =
+        crate::response::json_rpc_error(id, crate::response::JSONRPC_INVALID_PARAMS, message);
+    crate::routing_audit::RoutingAudit::reject(audit, action, "invalid_arguments")
+}
+
+fn finish_audit(
+    audit: Option<crate::routing_audit::RoutingAudit>,
+    result: &Result<Value, HostError>,
+) {
     crate::routing_audit::RoutingAudit::finish(
         audit,
         result.as_ref().err().map(|error| error.kind),
@@ -88,10 +96,15 @@ pub(crate) async fn call_handler(
             .as_ref()
             .is_ok_and(|result| result["isError"].as_bool() == Some(true)),
     );
-    Ok(match result {
-        Ok(result) => success_response(ctx, id, tool, result),
-        Err(error) => error_response(id, &error),
-    })
+}
+
+fn span_status(result: &Result<Value, HostError>) -> SpanStatus {
+    match result {
+        Ok(value) if value.get("isError").and_then(Value::as_bool) != Some(true) => SpanStatus::Ok,
+        Err(error) if error.kind == HostErrorKind::Timeout => SpanStatus::Timeout,
+        Err(error) if error.kind == HostErrorKind::Denied => SpanStatus::Rejected,
+        _ => SpanStatus::Error,
+    }
 }
 
 fn success_response(
