@@ -24,6 +24,7 @@ Default configs: `server/src/default.yaml` (embedded, pipeline), `wanaku.yaml` (
 
 - Rust 2024, MSRV 1.96
 - Lints: `#![deny(unsafe_code, unwrap_used, expect_used, panic)]` in all crates
+- `clippy::too_many_lines` (30 lines) and `clippy::too_many_arguments` (5) are `deny` in `Cargo.toml`, so CI fails on them. Split the function or group its parameters. Use `#[expect(..., reason = "...")]` only when the function cannot be split, for example one large struct literal
 - Jemalloc on Unix platforms
 
 ## Architecture
