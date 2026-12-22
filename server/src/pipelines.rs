@@ -18,12 +18,8 @@ use wanaku_types::governance::GovernanceConfig;
 /// extensions so that [`resolve_pipelines`] receives a single context
 /// instead of many individual references.
 pub struct PipelineDeps<'a> {
-    /// Praxis filter registry (all registered HTTP filters).
-    pub filter_registry: &'a FilterRegistry,
-    /// Health-check registry for liveness/readiness probes.
-    pub health_registry: &'a praxis_core::health::HealthRegistry,
-    /// Key-value store registry for filter state.
-    pub kv_stores: &'a praxis_core::kv::KvStoreRegistry,
+    /// Praxis filter, health-check, and key-value registries.
+    pub praxis_context: PraxisContext<'a>,
     /// Wanaku in-memory registry (tools, resources, prompts, namespaces, forwards).
     pub wanaku_registry: &'a RuntimeRegistry,
     /// Immutable governance posture configuration.
@@ -34,22 +30,28 @@ pub struct PipelineDeps<'a> {
     pub features: &'a [Box<dyn Feature>],
 }
 
+/// The Praxis registries that every listener pipeline shares.
+pub struct PraxisContext<'a> {
+    /// Praxis filter registry (all registered HTTP filters).
+    pub filters: &'a FilterRegistry,
+    /// Health-check registry for liveness/readiness probes.
+    pub health: &'a praxis_core::health::HealthRegistry,
+    /// Key-value store registry for filter state.
+    pub kv_stores: &'a praxis_core::kv::KvStoreRegistry,
+}
+
 impl<'a> PipelineDeps<'a> {
     /// Creates pipeline dependencies from all required registries and features.
     #[must_use]
-    pub fn new(
-        filter_registry: &'a FilterRegistry,
-        health_registry: &'a praxis_core::health::HealthRegistry,
-        kv_stores: &'a praxis_core::kv::KvStoreRegistry,
+    pub const fn new(
+        praxis_context: PraxisContext<'a>,
         wanaku_registry: &'a RuntimeRegistry,
         governance: &'a GovernanceConfig,
         broker: &'a Arc<CredentialBroker>,
         features: &'a [Box<dyn Feature>],
     ) -> Self {
         Self {
-            filter_registry,
-            health_registry,
-            kv_stores,
+            praxis_context,
             wanaku_registry,
             governance,
             broker,
@@ -147,7 +149,7 @@ fn build_listener_pipeline(
 
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,
-        deps.filter_registry,
+        deps.praxis_context.filters,
         chains,
         &config.insecure_options,
         &config.clusters,
@@ -187,12 +189,12 @@ fn listener_entries(
 /// Add the shared health, KV, registry, governance, broker, invoker, and
 /// feature extensions.
 fn add_wanaku_extensions(pipeline: &mut FilterPipeline, deps: &PipelineDeps<'_>) {
-    if !deps.health_registry.is_empty() {
-        pipeline.set_health_registry(Arc::clone(deps.health_registry));
+    if !deps.praxis_context.health.is_empty() {
+        pipeline.set_health_registry(Arc::clone(deps.praxis_context.health));
     }
 
-    if !deps.kv_stores.is_empty() {
-        pipeline.set_kv_stores(deps.kv_stores.clone());
+    if !deps.praxis_context.kv_stores.is_empty() {
+        pipeline.set_kv_stores(deps.praxis_context.kv_stores.clone());
     }
 
     pipeline.add_pipeline_extension(Box::new(RegistryExtension {
@@ -251,15 +253,12 @@ mod tests {
 
         for allow_private_upstreams in [false, true] {
             let config = private_upstream_config(allow_private_upstreams);
-            let deps = PipelineDeps::new(
-                &filter_registry,
-                &health_registry,
-                &kv_stores,
-                &registry,
-                &governance,
-                &broker,
-                &[],
-            );
+            let praxis_context = PraxisContext {
+                filters: &filter_registry,
+                health: &health_registry,
+                kv_stores: &kv_stores,
+            };
+            let deps = PipelineDeps::new(praxis_context, &registry, &governance, &broker, &[]);
             let pipelines = resolve_pipelines(&config, &deps).expect("pipelines resolve");
 
             for listener in ["a2a", "mcp"] {

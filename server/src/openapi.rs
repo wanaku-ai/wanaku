@@ -1010,7 +1010,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn conversation_trace_contract_exposes_paging_timing_and_retention() {
+    fn conversation_trace_paths_expose_paging() {
         let document = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
         for path in [
             "/api/v1/conversations",
@@ -1032,6 +1032,11 @@ mod tests {
                 .get("200")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn conversation_trace_schemas_expose_timing_and_retention() {
+        let document = serde_json::to_value(ApiDoc::openapi()).unwrap_or_default();
         let schemas = &document["components"]["schemas"];
         for property in [
             "observed_us",

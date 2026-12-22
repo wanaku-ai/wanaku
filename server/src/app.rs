@@ -25,7 +25,7 @@ use wanaku_types::persistence::PersistenceBackend;
 use wanaku_types::registry::{ForwardEntry, ForwardRegistry, NamespaceEntry};
 
 use crate::management::WanakuManagementService;
-use crate::pipelines::{PipelineDeps, resolve_pipelines};
+use crate::pipelines::{PipelineDeps, PraxisContext, resolve_pipelines};
 
 /// Startup settings that the startup adapter resolved before assembly.
 pub struct AppSettings<'a> {
@@ -249,9 +249,11 @@ fn build_pipelines(
     let pipelines = resolve_pipelines(
         settings.pipeline,
         &PipelineDeps::new(
-            filter_registry,
-            &health_registry,
-            &kv_stores,
+            PraxisContext {
+                filters: filter_registry,
+                health: &health_registry,
+                kv_stores: &kv_stores,
+            },
             &core.registry,
             &settings.governance,
             broker,

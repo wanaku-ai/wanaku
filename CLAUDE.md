@@ -36,7 +36,7 @@ Feature crates that only need `Feature`/`HttpContext`/registry traits depend on 
 
 - `HttpContext` (`feature.rs`) — HTTP method, path, query, body, headers. Passed to `Feature::handle_route`.
 - `McpContext` (`mcp.rs`) — MCP method, tool name, arguments, tool list, conversation history. Used by evaluator LLM operations.
-- `PipelineDeps` (`server/src/pipelines.rs`) — filter registry, health, KV, wanaku registry, features. Used by `resolve_pipelines`.
+- `PipelineDeps` (`server/src/pipelines.rs`) — Praxis registries (`PraxisContext`: filters, health, KV), wanaku registry, governance, broker, features. Used by `resolve_pipelines`.
 
 **Dependencies:** praxis-proxy (crates.io), praxis-ai (git dep — NOT on crates.io), rmcp (upstream MCP calls).
 

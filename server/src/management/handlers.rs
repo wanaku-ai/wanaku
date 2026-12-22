@@ -22,31 +22,31 @@ use wanaku_types::registry::{
     ResourceRegistry, ToolEntry, ToolRegistry,
 };
 
+/// The MCP base URL derived from the `Host` and `X-Forwarded-Proto` request headers.
+fn request_mcp_base(headers: &http::HeaderMap) -> String {
+    let authority = headers
+        .get(http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<http::uri::Authority>().ok());
+    let host = authority
+        .as_ref()
+        .map_or("localhost", http::uri::Authority::host);
+    let scheme = match headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some("https") => "https",
+        _ => "http",
+    };
+    format!("{scheme}://{host}:8081")
+}
+
 pub(super) fn handle_tool_list(
     registry: &RuntimeRegistry,
     headers: &http::HeaderMap,
     public_url: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let base = public_url.map_or_else(
-        || {
-            let authority = headers
-                .get(http::header::HOST)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse::<http::uri::Authority>().ok());
-            let host = authority
-                .as_ref()
-                .map_or("localhost", http::uri::Authority::host);
-            let scheme = match headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-            {
-                Some("https") => "https",
-                _ => "http",
-            };
-            format!("{scheme}://{host}:8081")
-        },
-        str::to_owned,
-    );
+    let base = public_url.map_or_else(|| request_mcp_base(headers), str::to_owned);
     let mut tools = registry.list_tools();
     for tool in &mut tools {
         if tool.is_mcp_forward() {
