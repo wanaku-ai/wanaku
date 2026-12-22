@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use bytes::Bytes;
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
@@ -8,7 +6,7 @@ use wanaku_infra::registry::{ForwardInvocation, RuntimeRegistry};
 use wanaku_types::registry::PromptEntry;
 use wanaku_types::wasm::HostErrorKind;
 
-use crate::credentials::{ForwardTarget, open_forward_exchange, start_forward_call};
+use crate::credentials::{ForwardTarget, open_forward_call};
 use crate::routing_audit::RoutingAudit;
 
 crate::body_filter_boilerplate!(PromptGetFilter, "wanaku_prompt_get");
@@ -214,14 +212,9 @@ impl PromptGetFilter {
         invocation: Option<&ForwardInvocation>,
         parsed: &ParsedBody,
     ) -> Result<FilterAction, FilterError> {
-        let call = match start_forward_call(ctx, target, invocation, &parsed.id) {
-            Ok(call) => call,
-            Err(action) => return Ok(action),
-        };
-        let address = call.invocation.forward.address.clone();
-        let exchange = open_forward_exchange(ctx, target, call, &parsed.id, HashMap::new()).await;
-        let (exchange, audit) = match exchange {
-            Ok(exchange) => exchange,
+        let opened = open_forward_call(ctx, target, invocation, &parsed.id).await;
+        let (address, exchange, audit) = match opened {
+            Ok(opened) => opened,
             Err(action) => return Ok(action),
         };
         let prompt_name = target.item;

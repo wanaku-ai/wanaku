@@ -243,8 +243,7 @@ impl CredentialBroker {
     pub async fn broker(
         &self,
         binding: &CredentialBinding,
-        forward_id: &str,
-        address: &str,
+        (forward_id, address): (&str, &str),
         purpose: CredentialPurpose,
         scope: &UseScope<'_>,
     ) -> Result<BrokeredCredential, BrokerError> {
@@ -272,29 +271,43 @@ impl CredentialBroker {
         binding
             .authorize_use(forward_id, address, purpose, scope)
             .map_err(|e| fail(ResolutionOutcome::Denied, e.into()))?;
-        let context = resolution_context(scope, forward_id, &origin, purpose);
+        let target = UseTarget {
+            forward_id,
+            origin: &origin,
+            purpose,
+            scope,
+        };
+        self.resolve_all(binding, &target, (now, admission))
+            .await
+            .and_then(|resolution| resolution.finish(binding, forward_id, &origin, purpose))
+            .map_err(|kind| fail(ResolutionOutcome::Failed, kind))
+    }
 
+    /// Resolve every secret reference of the binding, in order.
+    async fn resolve_all(
+        &self,
+        binding: &CredentialBinding,
+        target: &UseTarget<'_>,
+        (now, admission): (OffsetDateTime, Option<&crate::registry::ForwardAdmission>),
+    ) -> Result<Resolution, BrokerErrorKind> {
+        let context = resolution_context(target);
         let mut resolution = Resolution::new(binding.secret_refs.len());
         for secret_ref in &binding.secret_refs {
             resolution
                 .resolver_types
                 .push(secret_ref.scheme().to_owned());
-            let key = build_cache_key(binding, purpose, forward_id, &origin, secret_ref, scope);
+            let key = build_cache_key(binding, target, secret_ref);
             let resolved = self
-                .resolve_one(binding, secret_ref, &key, &context, (now, admission))
-                .await
-                .map_err(|kind| fail(ResolutionOutcome::Failed, kind))?;
+                .resolve_one(binding, &key, &context, (now, admission))
+                .await?;
             resolution.record(resolved);
         }
-        resolution
-            .finish(binding, forward_id, &origin, purpose)
-            .map_err(|kind| fail(ResolutionOutcome::Failed, kind))
+        Ok(resolution)
     }
 
     async fn resolve_one(
         &self,
         binding: &CredentialBinding,
-        secret_ref: &SecretRef,
         key: &CacheKey,
         context: &ResolutionContext,
         (now, admission): (OffsetDateTime, Option<&crate::registry::ForwardAdmission>),
@@ -322,7 +335,7 @@ impl CredentialBroker {
             });
         }
 
-        let resolution = self.resolvers.resolve(secret_ref, context).await;
+        let resolution = self.resolvers.resolve(&key.secret_ref, context).await;
         let result = match resolution {
             Ok(resolved) => Ok(self.cache_resolved(binding, key, resolved, (now, admission))),
             Err(error) => Err(error.into()),
@@ -491,12 +504,22 @@ impl Resolution {
 }
 
 /// The resolver context of a brokerage request.
-fn resolution_context(
-    scope: &UseScope<'_>,
-    forward_id: &str,
-    origin: &str,
+/// The authorized use that one brokerage call serves.
+#[derive(Clone, Copy)]
+struct UseTarget<'a> {
+    forward_id: &'a str,
+    origin: &'a str,
     purpose: CredentialPurpose,
-) -> ResolutionContext {
+    scope: &'a UseScope<'a>,
+}
+
+fn resolution_context(target: &UseTarget<'_>) -> ResolutionContext {
+    let UseTarget {
+        forward_id,
+        origin,
+        purpose,
+        scope,
+    } = *target;
     ResolutionContext {
         namespace: scope.namespace.map(str::to_owned),
         governed_item_type: None,
@@ -535,12 +558,15 @@ fn mechanism_name(binding: &CredentialBinding) -> String {
 
 fn build_cache_key(
     binding: &CredentialBinding,
-    purpose: CredentialPurpose,
-    forward_id: &str,
-    origin: &str,
+    target: &UseTarget<'_>,
     secret_ref: &SecretRef,
-    scope: &UseScope<'_>,
 ) -> CacheKey {
+    let UseTarget {
+        forward_id,
+        origin,
+        purpose,
+        scope,
+    } = *target;
     CacheKey {
         binding_id: binding.id.clone(),
         binding_revision: binding.revision,
@@ -595,8 +621,7 @@ mod tests {
         let out = broker
             .broker(
                 &binding(),
-                "fwd-a",
-                "https://api.example.com/mcp",
+                ("fwd-a", "https://api.example.com/mcp"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -617,8 +642,7 @@ mod tests {
         broker
             .broker(
                 &binding(),
-                "fwd-a",
-                "https://api.example.com",
+                ("fwd-a", "https://api.example.com"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -635,8 +659,7 @@ mod tests {
         let first = broker
             .broker(
                 &b,
-                "fwd-a",
-                "https://api.example.com",
+                ("fwd-a", "https://api.example.com"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -647,8 +670,7 @@ mod tests {
         let second = broker
             .broker(
                 &b,
-                "fwd-a",
-                "https://api.example.com",
+                ("fwd-a", "https://api.example.com"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -674,8 +696,7 @@ mod tests {
             let credential = broker
                 .broker(
                     binding,
-                    "fwd-a",
-                    "https://api.example.com",
+                    ("fwd-a", "https://api.example.com"),
                     CredentialPurpose::Invocation,
                     &UseScope::default(),
                 )
@@ -697,8 +718,7 @@ mod tests {
         let err = broker
             .broker(
                 &binding(),
-                "fwd-a",
-                "https://evil.example.com",
+                ("fwd-a", "https://evil.example.com"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -717,8 +737,7 @@ mod tests {
         let err = broker
             .broker(
                 &b,
-                "fwd-a",
-                "https://api.example.com",
+                ("fwd-a", "https://api.example.com"),
                 CredentialPurpose::Invocation,
                 &UseScope::default(),
             )
@@ -734,42 +753,33 @@ mod tests {
     fn cache_key_includes_unrestricted_resolver_context() {
         let binding = binding();
         let reference = SecretRef::parse("fake:token").unwrap();
-        let prod = build_cache_key(
-            &binding,
-            CredentialPurpose::Invocation,
-            "fwd-a",
-            binding.origin.as_str(),
-            &reference,
-            &UseScope {
-                namespace: Some("prod"),
+        let key = |namespace| {
+            let scope = UseScope {
+                namespace: Some(namespace),
                 ..UseScope::default()
-            },
-        );
-        let dev = build_cache_key(
-            &binding,
-            CredentialPurpose::Invocation,
-            "fwd-a",
-            binding.origin.as_str(),
-            &reference,
-            &UseScope {
-                namespace: Some("dev"),
-                ..UseScope::default()
-            },
-        );
+            };
+            let target = UseTarget {
+                forward_id: "fwd-a",
+                origin: binding.origin.as_str(),
+                purpose: CredentialPurpose::Invocation,
+                scope: &scope,
+            };
+            build_cache_key(&binding, &target, &reference)
+        };
+        let (prod, dev) = (key("prod"), key("dev"));
         assert_ne!(prod, dev);
     }
 
     /// Cache key of the `fake:token` reference with the default scope.
     fn token_key(purpose: CredentialPurpose, forward_id: &str, origin: &str) -> CacheKey {
         let reference = SecretRef::parse("fake:token").unwrap();
-        build_cache_key(
-            &binding(),
-            purpose,
+        let target = UseTarget {
             forward_id,
             origin,
-            &reference,
-            &UseScope::default(),
-        )
+            purpose,
+            scope: &UseScope::default(),
+        };
+        build_cache_key(&binding(), &target, &reference)
     }
 
     #[test]

@@ -4,7 +4,7 @@ use bytes::Bytes;
 use http::{HeaderName, HeaderValue};
 use praxis_filter::{FilterAction, FilterError, HttpFilterContext};
 use tracing::{trace, warn};
-use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, ToolInvocation};
+use wanaku_infra::mcp_client::{CallToolResponse, McpClientError, McpInvoker, ToolInvocation};
 use wanaku_infra::registry::{ForwardAdmission, ForwardInvocation, RuntimeRegistry};
 use wanaku_infra::trace::{RequestTrace, Span};
 use wanaku_types::config::ENV;
@@ -435,29 +435,15 @@ impl ToolCallFilter {
         // error path redacts it by exact match, even when it has no known shape.
         let forwarded_values = forwarded_header_values(&forward_headers);
 
-        let trace_meta = match &span {
-            Some(span) => span.propagation(exchange.trace_meta),
-            None => exchange.trace_meta,
+        let invocation = ToolInvocation {
+            address,
+            tool_name,
+            arguments,
+            headers: forward_headers,
+            trace_meta: exchange.trace_meta,
+            admission,
         };
-        let result = Span::instrument(
-            span.as_ref(),
-            exchange.invoker.call_tool(ToolInvocation {
-                address,
-                tool_name,
-                arguments,
-                headers: forward_headers,
-                trace_meta,
-                admission,
-            }),
-        )
-        .await;
-        if let Some(span) = span {
-            span.finish(match &result {
-                Ok(result) if !result.is_error => SpanStatus::Ok,
-                Err(McpClientError::Timeout { .. }) => SpanStatus::Timeout,
-                _ => SpanStatus::Error,
-            });
-        }
+        let result = traced_call(exchange.invoker.as_ref(), invocation, span).await;
         finish_call_audit(audit, &result);
         Ok(forwarded_response(
             tool_name,
@@ -470,6 +456,26 @@ impl ToolCallFilter {
 }
 
 /// Record the outcome of a forwarded call in its routing audit.
+/// Call the tool inside its trace span and record the span status.
+async fn traced_call(
+    invoker: &dyn McpInvoker,
+    mut invocation: ToolInvocation<'_>,
+    span: Option<Span>,
+) -> Result<CallToolResponse, McpClientError> {
+    if let Some(span) = &span {
+        invocation.trace_meta = span.propagation(std::mem::take(&mut invocation.trace_meta));
+    }
+    let result = Span::instrument(span.as_ref(), invoker.call_tool(invocation)).await;
+    if let Some(span) = span {
+        span.finish(match &result {
+            Ok(result) if !result.is_error => SpanStatus::Ok,
+            Err(McpClientError::Timeout { .. }) => SpanStatus::Timeout,
+            _ => SpanStatus::Error,
+        });
+    }
+    result
+}
+
 fn finish_call_audit(
     audit: Option<RoutingAudit>,
     result: &Result<CallToolResponse, McpClientError>,

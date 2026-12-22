@@ -492,7 +492,6 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
         admission,
         trace_meta: values,
     } = request;
-    let meta = trace_meta(values);
     admission.admit()?;
     let url = address.to_owned();
     let transport = tool_transport(&url, headers, admission)?;
@@ -503,7 +502,7 @@ pub async fn call_tool(request: ToolInvocation<'_>) -> Result<CallToolResponse, 
         .map_err(|e| connect_error(&url, &e))?;
 
     let mut params = tool_params(tool_name, &arguments);
-    params.meta = meta;
+    params.meta = trace_meta(values);
     let result = tokio::time::timeout(TIMEOUT, Box::pin(client.peer().call_tool(params)))
         .await
         .map_err(|_| McpClientError::Timeout { url: url.clone() })?

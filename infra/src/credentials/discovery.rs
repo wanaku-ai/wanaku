@@ -90,8 +90,7 @@ pub async fn resolve_discovery_headers(
     let brokered = broker
         .broker(
             &binding,
-            forward.forward_id(),
-            &forward.address,
+            (forward.forward_id(), &forward.address),
             CredentialPurpose::Discovery,
             &discovery_scope(forward),
         )

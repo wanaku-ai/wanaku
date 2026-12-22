@@ -142,6 +142,21 @@ pub(crate) async fn open_forward_exchange(
     }
 }
 
+/// Start a forwarded call and open its upstream exchange without extra headers.
+/// Returns the forward address, the exchange and the routing audit.
+pub(crate) async fn open_forward_call(
+    ctx: &HttpFilterContext<'_>,
+    target: &ForwardTarget<'_>,
+    invocation: Option<&ForwardInvocation>,
+    id: &serde_json::Value,
+) -> Result<(String, ForwardExchange, Option<RoutingAudit>), FilterAction> {
+    let call = start_forward_call(ctx, target, invocation, id)?;
+    let address = call.invocation.forward.address.clone();
+    let exchange = open_forward_exchange(ctx, target, call, id, HashMap::new());
+    let (exchange, audit) = Box::pin(exchange).await?;
+    Ok((address, exchange, audit))
+}
+
 /// Prepare credentials first, then admit the request immediately before invocation.
 pub(crate) async fn prepare_forward_exchange(
     ctx: &HttpFilterContext<'_>,
