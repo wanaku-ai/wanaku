@@ -214,6 +214,25 @@ async fn validate_and_retry(
     }
 }
 
+/// The schema correction span and its LLM attempt span, under the evaluation span.
+fn retry_spans(trace: Option<&Span>) -> (Option<Span>, Option<Span>) {
+    let correction = trace.map(|span| span.child(SpanCategory::SchemaRetry));
+    let attempt = correction
+        .as_ref()
+        .map(|span| span.child(SpanCategory::EvaluatorLlm));
+    (correction, attempt)
+}
+
+fn validate_retried(
+    schema: &CompiledSchema,
+    retried: String,
+    trace: Option<&Span>,
+) -> Result<String, EvaluationError> {
+    validate(schema, &retried, trace)
+        .map(|()| retried)
+        .map_err(|_| EvaluationError::Schema)
+}
+
 async fn retry_invalid_result(
     evaluator_name: &str,
     llm: crate::engines::llm::ResolvedLlm<'_>,
@@ -231,12 +250,7 @@ async fn retry_invalid_result(
         retried.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    let correction = context
-        .trace
-        .map(|span| span.child(SpanCategory::SchemaRetry));
-    let attempt = correction
-        .as_ref()
-        .map(|span| span.child(SpanCategory::EvaluatorLlm));
+    let (correction, attempt) = retry_spans(context.trace);
     let retry = crate::engines::llm::retry_with_schema_correction(
         llm,
         context.mcp,
@@ -247,11 +261,8 @@ async fn retry_invalid_result(
     .await
     .map_err(llm_failure);
     finish_attempt(attempt, &retry);
-    let validated = retry.and_then(|retried| {
-        validate(schema, &retried, correction.as_ref())
-            .map(|()| retried)
-            .map_err(|_| EvaluationError::Schema)
-    });
+    let validated =
+        retry.and_then(|retried| validate_retried(schema, retried, correction.as_ref()));
     finish_attempt(correction, &validated);
     if let Some(store) = context.metrics {
         store.record_schema_retry(evaluator_name, validated.is_ok());

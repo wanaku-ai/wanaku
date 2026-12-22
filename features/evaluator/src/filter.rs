@@ -213,20 +213,17 @@ async fn run_selected(
         Err(outcome) => return outcome,
     };
     let request = RequestInputs::new(ctx, body, audit.scope, &selected.evaluator, &inputs);
-    let schema = selected
-        .config
-        .get_compiled_schema(&selected.evaluator.name);
-    let metrics = ctx.extensions.get::<MetricsStore>();
+    let processor = ProcessorRun {
+        ctx,
+        selected,
+        inputs,
+        schema: selected
+            .config
+            .get_compiled_schema(&selected.evaluator.name),
+    };
     let evaluation = RequestTrace::child(ctx, SpanCategory::Evaluator)
         .map(|span| span.with_component(&selected.evaluator.name));
-    let engine = Box::pin(run_engine(
-        selected,
-        audit,
-        &request,
-        schema.as_deref(),
-        metrics,
-        evaluation.as_ref(),
-    ));
+    let engine = Box::pin(processor.run_engine(audit, &request, evaluation.as_ref()));
     let llm_result = match engine.await {
         Ok(result) => result,
         Err(error) => {
@@ -237,46 +234,7 @@ async fn run_selected(
         }
     };
     let eval_ctx = request.into_evaluation_context(audit, llm_result);
-    let processor = ProcessorRun {
-        ctx,
-        selected,
-        inputs,
-        schema,
-    };
     Box::pin(processor.run(audit, eval_ctx, evaluation)).await
-}
-
-/// Runs the evaluation engine (for example an LLM) of the selected evaluator. A failure
-/// is counted for the evaluator and becomes the outcome.
-async fn run_engine(
-    selected: &SelectedEvaluator,
-    audit: &RequestAudit<'_>,
-    request: &RequestInputs,
-    schema: Option<&crate::schema::CompiledSchema>,
-    metrics: Option<&MetricsStore>,
-    trace: Option<&Span>,
-) -> Result<String, crate::evaluation::EvaluationError> {
-    let mcp = request.mcp_context(audit.method);
-    Span::instrument(
-        trace,
-        crate::evaluation::execute_with_snapshot(
-            &selected.evaluator,
-            &selected.evaluator.engine,
-            &selected.config,
-            &crate::evaluation::EvaluationContext {
-                state: &selected.state,
-                mcp: &mcp,
-                namespace: audit.namespace,
-                arguments: &request.raw_arguments,
-                schema_retry: Some(&audit.schema_retry),
-                compiled_schema: schema,
-                metrics,
-                trace,
-            },
-        ),
-    )
-    .await
-    .inspect_err(|_| selected.config.record_failure(&selected.evaluator.name))
 }
 
 /// The parsed request data that the engine and the processor read.
@@ -349,7 +307,7 @@ impl RequestInputs {
     }
 }
 
-/// One run of the action processor of the selected evaluator.
+/// One run of the selected evaluator: its engine, then its action processor.
 struct ProcessorRun<'a> {
     ctx: &'a HttpFilterContext<'a>,
     selected: &'a SelectedEvaluator,
@@ -358,6 +316,38 @@ struct ProcessorRun<'a> {
 }
 
 impl ProcessorRun<'_> {
+    /// Runs the evaluation engine (for example an LLM) of the selected evaluator. A failure
+    /// is counted for the evaluator and becomes the outcome.
+    async fn run_engine(
+        &self,
+        audit: &RequestAudit<'_>,
+        request: &RequestInputs,
+        trace: Option<&Span>,
+    ) -> Result<String, crate::evaluation::EvaluationError> {
+        let selected = self.selected;
+        let mcp = request.mcp_context(audit.method);
+        Span::instrument(
+            trace,
+            crate::evaluation::execute_with_snapshot(
+                &selected.evaluator,
+                &selected.evaluator.engine,
+                &selected.config,
+                &crate::evaluation::EvaluationContext {
+                    state: &selected.state,
+                    mcp: &mcp,
+                    namespace: audit.namespace,
+                    arguments: &request.raw_arguments,
+                    schema_retry: Some(&audit.schema_retry),
+                    compiled_schema: self.schema.as_deref(),
+                    metrics: self.ctx.extensions.get::<MetricsStore>(),
+                    trace,
+                },
+            ),
+        )
+        .await
+        .inspect_err(|_| selected.config.record_failure(&selected.evaluator.name))
+    }
+
     async fn run(
         self,
         audit: &RequestAudit<'_>,
@@ -869,8 +859,10 @@ mod tests {
     use crate::evaluation::EvaluationError;
     use praxis_filter::Request;
     use wanaku_infra::audit::InMemoryAuditStore;
+    use wanaku_infra::trace::TraceStore;
     use wanaku_types::governance::{FailureBehavior, NoMatchBehavior};
     use wanaku_types::registry::ToolRegistry;
+    use wanaku_types::trace::{SpanStatus, Timeline, TimelineQuery, TracePage};
     static EMPTY_SCOPE: std::sync::LazyLock<AuthorizedScope> =
         std::sync::LazyLock::new(AuthorizedScope::default);
     fn test_filter() -> EvaluatorFilter {
@@ -1407,44 +1399,8 @@ mod tests {
 
     #[tokio::test]
     async fn live_evaluator_traces_schema_correction_and_wasm() {
-        use wanaku_infra::trace::TraceStore;
-        use wanaku_types::trace::{SpanStatus, TimelineQuery, TracePage};
         let server = wiremock::MockServer::start().await;
-        let state = traced_llm_state(&server).await;
-        let request = request();
-        let store = TraceStore::new(32);
-        let mut ctx = make_filter_context(&request);
-        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
-        ctx.extensions.insert(state);
-        ctx.extensions.insert(RuntimeRegistry::new());
-        ctx.extensions.insert(InMemoryInteractionStore::new(10));
-        ctx.extensions.insert(store.clone());
-        RequestTrace::start(
-            &mut ctx,
-            SpanCategory::McpRequest,
-            None,
-            Some("evaluation-session"),
-        );
-        let action = Box::pin(
-            EvaluatorFilter {
-                max_body_bytes: 1024,
-            }
-            .handle_body(&mut ctx, &mut None),
-        )
-        .await
-        .unwrap();
-        assert!(matches!(action, FilterAction::Continue));
-        drop(ctx);
-
-        let timeline = store
-            .timeline(
-                TimelineQuery::Conversation("evaluation-session"),
-                TracePage {
-                    offset: 0,
-                    limit: 100,
-                },
-            )
-            .unwrap();
+        let timeline = traced_timeline(traced_llm_state(&server).await).await;
         let span = |category| {
             timeline
                 .spans
@@ -1461,18 +1417,7 @@ mod tests {
             Some(&evaluator.span_id)
         );
         for category in [SpanCategory::EvaluatorLlm, SpanCategory::SchemaValidation] {
-            let spans: Vec<_> = timeline
-                .spans
-                .iter()
-                .filter(|span| span.category == category)
-                .collect();
-            assert_eq!(spans.len(), 2);
-            assert!(
-                spans
-                    .iter()
-                    .any(|span| span.parent_span_id.as_ref() == Some(&retry.span_id)
-                        && span.status == SpanStatus::Ok)
-            );
+            assert_one_of_two_under_retry(&timeline, category, &retry.span_id);
         }
         assert_eq!(
             span(SpanCategory::SchemaValidation).status,
@@ -1481,7 +1426,56 @@ mod tests {
         server.verify().await;
     }
 
-    async fn traced_llm_state(server: &wiremock::MockServer) -> EvaluatorState {
+    /// Two spans of `category` exist, and one of them succeeded under the retry span.
+    fn assert_one_of_two_under_retry(
+        timeline: &Timeline,
+        category: SpanCategory,
+        retry_span_id: &String,
+    ) {
+        let spans: Vec<_> = timeline
+            .spans
+            .iter()
+            .filter(|span| span.category == category)
+            .collect();
+        assert_eq!(spans.len(), 2);
+        assert!(spans.iter().any(|span| {
+            span.parent_span_id.as_ref() == Some(retry_span_id) && span.status == SpanStatus::Ok
+        }));
+    }
+
+    /// Runs the evaluator filter for one traced `tools/call` request and returns its timeline.
+    async fn traced_timeline(state: EvaluatorState) -> Timeline {
+        const SESSION: &str = "evaluation-session";
+        let request = request();
+        let store = TraceStore::new(32);
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.extensions.insert(state);
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        ctx.extensions.insert(store.clone());
+        RequestTrace::start(&mut ctx, SpanCategory::McpRequest, None, Some(SESSION));
+        let action = Box::pin(
+            EvaluatorFilter {
+                max_body_bytes: 1024,
+            }
+            .handle_body(&mut ctx, &mut None),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(action, FilterAction::Continue));
+        drop(ctx);
+        let page = TracePage {
+            offset: 0,
+            limit: 100,
+        };
+        store
+            .timeline(TimelineQuery::Conversation(SESSION), page)
+            .unwrap()
+    }
+
+    /// Mounts two LLM replies: one that fails the result schema, then a valid one.
+    async fn mount_llm_replies(server: &wiremock::MockServer) {
         for content in ["{}", r#"{"allowed":true}"#] {
             wiremock::Mock::given(wiremock::matchers::method("POST"))
                 .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(
@@ -1492,6 +1486,10 @@ mod tests {
                 .mount(server)
                 .await;
         }
+    }
+
+    async fn traced_llm_state(server: &wiremock::MockServer) -> EvaluatorState {
+        mount_llm_replies(server).await;
         let state = EvaluatorState::new();
         state
             .load_llm_connections(vec![crate::config::LlmConnection {

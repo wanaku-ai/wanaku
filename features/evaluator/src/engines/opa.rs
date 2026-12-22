@@ -310,24 +310,31 @@ mod tests {
                 EvaluationError::RemoteTimeout,
             ),
         ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(template)
-                .mount(&server)
-                .await;
             let timeout = if expected == EvaluationError::RemoteTimeout {
                 Duration::from_millis(200)
             } else {
                 Duration::from_secs(5)
             };
-            let client = OpaClient::new(&server.uri(), None, timeout, None).expect("client");
-            let definition = OpaDef {
-                connection: "opa".to_owned(),
-                decision_path: "wanaku/allow".to_owned(),
-            };
-            let result = execute(&definition, &client, &serde_json::json!({})).await;
-            assert_eq!(result, Err(expected));
+            assert_eq!(execute_against(template, timeout).await, Err(expected));
         }
+    }
+
+    /// Runs one decision against an OPA server that answers with `template`.
+    async fn execute_against(
+        template: ResponseTemplate,
+        timeout: Duration,
+    ) -> Result<String, EvaluationError> {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(template)
+            .mount(&server)
+            .await;
+        let client = OpaClient::new(&server.uri(), None, timeout, None).expect("client");
+        let definition = OpaDef {
+            connection: "opa".to_owned(),
+            decision_path: "wanaku/allow".to_owned(),
+        };
+        execute(&definition, &client, &serde_json::json!({})).await
     }
 
     #[tokio::test]
