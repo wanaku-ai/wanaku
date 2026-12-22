@@ -32,26 +32,35 @@ impl Drop for TestServer {
     }
 }
 
+fn write_pipeline_config(
+    config_dir: &tempfile::TempDir,
+    mcp_address: SocketAddr,
+    otlp_endpoint: Option<&str>,
+) -> std::path::PathBuf {
+    let listener_config = config_dir.path().join("pipeline.yaml");
+    let mut config: serde_yaml::Value =
+        serde_yaml::from_str(include_str!("../src/default.yaml")).unwrap();
+    let listeners = config["listeners"].as_sequence_mut().unwrap();
+    listeners.retain(|listener| listener["name"].as_str() == Some("mcp"));
+    listeners[0]["address"] = serde_yaml::Value::String(mcp_address.to_string());
+    listeners[0]["downstream_read_timeout_ms"] = 250.into();
+    if let Some(endpoint) = otlp_endpoint {
+        config["telemetry"] = serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
+            ("otlp_endpoint".into(), endpoint.into()),
+            ("batch_interval_secs".into(), 1.into()),
+            ("sampling_rate".into(), 1.0.into()),
+        ]));
+    }
+    std::fs::write(&listener_config, serde_yaml::to_string(&config).unwrap()).unwrap();
+    listener_config
+}
+
 impl TestServer {
     fn start(config_dir: &tempfile::TempDir, otlp_endpoint: Option<&str>) -> Self {
         let [mcp, management] = [(); 2].map(|()| TcpListener::bind("127.0.0.1:0").unwrap());
-        let listener_config = config_dir.path().join("pipeline.yaml");
-        let mut config: serde_yaml::Value =
-            serde_yaml::from_str(include_str!("../src/default.yaml")).unwrap();
-        let listeners = config["listeners"].as_sequence_mut().unwrap();
-        listeners.retain(|listener| listener["name"].as_str() == Some("mcp"));
         let mcp_address = mcp.local_addr().unwrap();
         let management_address = management.local_addr().unwrap();
-        listeners[0]["address"] = serde_yaml::Value::String(mcp_address.to_string());
-        listeners[0]["downstream_read_timeout_ms"] = 250.into();
-        if let Some(endpoint) = otlp_endpoint {
-            config["telemetry"] = serde_yaml::Value::Mapping(serde_yaml::Mapping::from_iter([
-                ("otlp_endpoint".into(), endpoint.into()),
-                ("batch_interval_secs".into(), 1.into()),
-                ("sampling_rate".into(), 1.0.into()),
-            ]));
-        }
-        std::fs::write(&listener_config, serde_yaml::to_string(&config).unwrap()).unwrap();
+        let listener_config = write_pipeline_config(config_dir, mcp_address, otlp_endpoint);
         drop((mcp, management));
 
         let child = Command::new(env!("CARGO_BIN_EXE_wanaku-server"))

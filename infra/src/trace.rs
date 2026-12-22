@@ -12,7 +12,7 @@ use opentelemetry::{
 use opentelemetry_sdk::trace::{Sampler, SdkTracer, SdkTracerProvider};
 use praxis_filter::{
     ErrorResponseContext, ErrorResponseFormatter, ErrorResponseFormatterHandle, FilterAction,
-    FilterError, FormattedErrorResponse, HttpFilterContext,
+    FilterError, FormattedErrorResponse, HttpFilterContext, RequestExtensions,
 };
 use serde_json::{Map, Value};
 use tracing::Instrument as _;
@@ -113,26 +113,11 @@ impl TraceStore {
             || spans.len() + previous_len > self.capacity
             || state.retired.contains(trace_id)
         {
-            if let Some(index) = previous {
-                state.evict(index, self.capacity);
-            } else {
-                state.retire(trace_id.clone(), self.capacity);
-            }
-            state.retention.dropped_spans +=
-                u64::try_from(spans.len()).unwrap_or(u64::MAX) + overflow;
-            state.retention.incomplete = true;
+            let dropped = u64::try_from(spans.len()).unwrap_or(u64::MAX) + overflow;
+            state.discard(previous, trace_id, dropped, self.capacity);
             return;
         }
-        let mut trace = previous
-            .and_then(|index| state.traces.remove(index))
-            .unwrap_or_default();
-        state.span_count -= trace.len();
-        trace.extend(spans);
-        while state.span_count + trace.len() > self.capacity {
-            state.evict(0, self.capacity);
-        }
-        state.span_count += trace.len();
-        state.traces.push_back(trace);
+        state.append(previous, spans, self.capacity);
     }
 
     pub fn conversations(
@@ -141,22 +126,8 @@ impl TraceStore {
         filter: ConversationFilter<'_>,
     ) -> ConversationPage {
         let state = lock(&self.state);
-        let mut summaries = BTreeMap::<_, ConversationSummary>::new();
-        for trace in &state.traces {
-            for (id, latest) in conversations_in(trace) {
-                if filter.prefix.is_some_and(|prefix| !id.starts_with(prefix)) {
-                    continue;
-                }
-                let entry = summaries.entry(id).or_insert_with(|| ConversationSummary {
-                    conversation_id: id.to_owned(),
-                    trace_count: 0,
-                    last_start_unix_us: 0,
-                });
-                entry.trace_count += 1;
-                entry.last_start_unix_us = entry.last_start_unix_us.max(latest);
-            }
-        }
-        let mut conversations: Vec<_> = summaries
+        let mut conversations: Vec<_> = state
+            .conversation_summaries(filter.prefix)
             .into_values()
             .filter(|entry| {
                 filter
@@ -179,30 +150,8 @@ impl TraceStore {
     pub fn timeline(&self, query: TimelineQuery<'_>, page: TracePage) -> Option<Timeline> {
         let (spans, retention, possibly_partial_trace_ids) = {
             let state = lock(&self.state);
-            let spans: Vec<_> = state
-                .traces
-                .iter()
-                .filter(|trace| match query {
-                    TimelineQuery::Trace(id) => trace[0].trace_id == id,
-                    TimelineQuery::Conversation(id) => {
-                        trace.iter().any(|span| span.conversation_id == id)
-                    }
-                })
-                .flatten()
-                .filter(|span| match query {
-                    TimelineQuery::Trace(_) => true,
-                    TimelineQuery::Conversation(id) => span.conversation_id == id,
-                })
-                .cloned()
-                .collect();
-            let possibly_partial_trace_ids = spans
-                .iter()
-                .map(|span| span.trace_id.as_str())
-                .filter(|id| state.retirement_history.may_contain(id))
-                .collect::<BTreeSet<_>>()
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+            let spans = state.matching_spans(query);
+            let possibly_partial_trace_ids = state.possibly_partial_trace_ids(&spans);
             (spans, state.retention, possibly_partial_trace_ids)
         };
         (!spans.is_empty()).then(|| {
@@ -214,6 +163,77 @@ impl TraceStore {
 }
 
 impl StoreState {
+    fn discard(&mut self, previous: Option<usize>, trace_id: &str, dropped: u64, capacity: usize) {
+        if let Some(index) = previous {
+            self.evict(index, capacity);
+        } else {
+            self.retire(trace_id.to_owned(), capacity);
+        }
+        self.retention.dropped_spans += dropped;
+        self.retention.incomplete = true;
+    }
+
+    fn append(&mut self, previous: Option<usize>, spans: Vec<SpanRecord>, capacity: usize) {
+        let mut trace = previous
+            .and_then(|index| self.traces.remove(index))
+            .unwrap_or_default();
+        self.span_count -= trace.len();
+        trace.extend(spans);
+        while self.span_count + trace.len() > capacity {
+            self.evict(0, capacity);
+        }
+        self.span_count += trace.len();
+        self.traces.push_back(trace);
+    }
+
+    fn conversation_summaries(&self, prefix: Option<&str>) -> BTreeMap<&str, ConversationSummary> {
+        let mut summaries = BTreeMap::<_, ConversationSummary>::new();
+        for trace in &self.traces {
+            for (id, latest) in conversations_in(trace) {
+                if prefix.is_some_and(|prefix| !id.starts_with(prefix)) {
+                    continue;
+                }
+                let entry = summaries.entry(id).or_insert_with(|| ConversationSummary {
+                    conversation_id: id.to_owned(),
+                    trace_count: 0,
+                    last_start_unix_us: 0,
+                });
+                entry.trace_count += 1;
+                entry.last_start_unix_us = entry.last_start_unix_us.max(latest);
+            }
+        }
+        summaries
+    }
+
+    fn matching_spans(&self, query: TimelineQuery<'_>) -> Vec<SpanRecord> {
+        self.traces
+            .iter()
+            .filter(|trace| match query {
+                TimelineQuery::Trace(id) => trace[0].trace_id == id,
+                TimelineQuery::Conversation(id) => {
+                    trace.iter().any(|span| span.conversation_id == id)
+                }
+            })
+            .flatten()
+            .filter(|span| match query {
+                TimelineQuery::Trace(_) => true,
+                TimelineQuery::Conversation(id) => span.conversation_id == id,
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn possibly_partial_trace_ids(&self, spans: &[SpanRecord]) -> Vec<String> {
+        spans
+            .iter()
+            .map(|span| span.trace_id.as_str())
+            .filter(|id| self.retirement_history.may_contain(id))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(str::to_owned)
+            .collect()
+    }
+
     fn evict(&mut self, index: usize, capacity: usize) {
         if let Some(trace) = self.traces.remove(index) {
             self.span_count -= trace.len();
@@ -272,15 +292,7 @@ fn summarize(mut spans: Vec<SpanRecord>, page: TracePage, retention: Retention) 
         ..Timeline::default()
     };
     summarize_requests(&spans, &mut timeline);
-    let mut children = BTreeMap::<_, Vec<_>>::new();
-    for span in &spans {
-        if let Some(parent) = &span.parent_span_id {
-            children
-                .entry((span.trace_id.clone(), parent.clone()))
-                .or_default()
-                .push(interval(span));
-        }
-    }
+    let mut children = child_intervals(&spans);
     for span in &mut spans {
         let (start, end) = interval(span);
         let overlap = children
@@ -303,6 +315,22 @@ fn summarize(mut spans: Vec<SpanRecord>, page: TracePage, retention: Retention) 
         .take(page.limit)
         .collect();
     timeline
+}
+
+/// Child intervals keyed by `(trace_id, parent_span_id)`.
+type ChildIntervals = BTreeMap<(String, String), Vec<(u64, u64)>>;
+
+fn child_intervals(spans: &[SpanRecord]) -> ChildIntervals {
+    let mut children = BTreeMap::<_, Vec<_>>::new();
+    for span in spans {
+        if let Some(parent) = &span.parent_span_id {
+            children
+                .entry((span.trace_id.clone(), parent.clone()))
+                .or_default()
+                .push(interval(span));
+        }
+    }
+    children
 }
 
 fn summarize_requests(spans: &[SpanRecord], timeline: &mut Timeline) {
@@ -342,6 +370,36 @@ struct RequestSpans {
 }
 
 impl RequestSpans {
+    fn open(
+        local: Option<&LocalParent>,
+        start: Instant,
+        inputs: &RequestInputs<'_>,
+    ) -> (TraceSpan, Arc<Mutex<Self>>) {
+        let category = inputs.category;
+        let (instrument, parent) = local.map_or_else(
+            || TraceSpan::request(category, inputs.http_parent.as_ref()),
+            |local| (local.span.child(category), Some(local.span.identity())),
+        );
+        let conversation = local
+            .map(|local| local.conversation_id.as_str())
+            .or(inputs.conversation);
+        let mut root = root_span(
+            category,
+            &instrument.identity(),
+            parent.as_ref(),
+            conversation,
+        );
+        root.start_unix_us = wall_us().saturating_sub(micros(start.elapsed()));
+        root.attributes.remote_parent_supplied = local.is_none() && inputs.http_parent.is_some();
+        let spans = Self {
+            root,
+            start,
+            children: Vec::new(),
+            overflow: 0,
+        };
+        (instrument, Arc::new(Mutex::new(spans)))
+    }
+
     fn finish(&mut self, status: SpanStatus, http_status: Option<u16>) {
         if self.root.status == SpanStatus::Incomplete {
             self.root.status = status;
@@ -525,6 +583,15 @@ pub struct LocalParent {
     generation: u64,
 }
 
+/// Trace inputs that one request carries.
+struct RequestInputs<'a> {
+    category: SpanCategory,
+    headers: &'a http::HeaderMap,
+    meta: Option<&'a Value>,
+    conversation: Option<&'a str>,
+    http_parent: Option<Context>,
+}
+
 pub struct RequestTrace {
     store: TraceStore,
     local: bool,
@@ -544,73 +611,52 @@ impl RequestTrace {
         let Some(store) = ctx.extensions.get::<TraceStore>().cloned() else {
             return;
         };
-        let headers = &ctx.request.headers;
-        let conversation = headers
-            .get("x-conversation-id")
-            .and_then(|value| value.to_str().ok())
-            .and_then(conversation_id)
-            .or_else(|| fallback.and_then(conversation_id));
-        let meta = mcp.and_then(|body| body.pointer("/params/_meta"));
-        let http_parent = praxis_core::trace_context::extract_remote_context(headers);
+        let request = ctx.request;
+        let headers = &request.headers;
+        let inputs = RequestInputs {
+            category,
+            headers,
+            meta: mcp.and_then(|body| body.pointer("/params/_meta")),
+            conversation: headers
+                .get("x-conversation-id")
+                .and_then(|value| value.to_str().ok())
+                .and_then(conversation_id)
+                .or_else(|| fallback.and_then(conversation_id)),
+            http_parent: praxis_core::trace_context::extract_remote_context(headers),
+        };
         if let Some(trace) = ctx.extensions.get_mut::<Self>() {
             if !trace.local && (mcp.is_some() || fallback.is_some()) {
-                trace.enrich(meta, headers, conversation, http_parent.as_ref());
+                trace.enrich(&inputs);
             }
             return;
         }
-        let local = ctx.extensions.remove::<LocalParent>();
+        let trace = Self::open(&mut ctx.extensions, store, ctx.request_start, &inputs);
+        ctx.extensions.insert(trace);
+    }
+
+    fn open(
+        extensions: &mut RequestExtensions,
+        store: TraceStore,
+        start: Instant,
+        inputs: &RequestInputs<'_>,
+    ) -> Self {
+        let local = extensions.remove::<LocalParent>();
         let generation = local.as_ref().map_or_else(
             || lock(&store.state).generation,
             |context| context.generation,
         );
-        let start = ctx.request_start;
-        let (instrument, parent) = local.as_ref().map_or_else(
-            || TraceSpan::request(category, http_parent.as_ref()),
-            |local| (local.span.child(category), Some(local.span.identity())),
-        );
-        let identity = instrument.identity();
-        let trace_id = identity.trace_id().to_string();
-        let conversation_id = local
-            .as_ref()
-            .map(|local| local.conversation_id.as_str())
-            .or(conversation)
-            .unwrap_or(&trace_id)
-            .to_owned();
-        let root = SpanRecord {
-            conversation_id,
-            trace_id,
-            request_id: new_request_id(),
-            span_id: identity.span_id().to_string(),
-            parent_span_id: parent.as_ref().map(|parent| parent.span_id().to_string()),
-            links: Vec::new(),
-            name: category.name().to_owned(),
-            category,
-            start_unix_us: wall_us().saturating_sub(micros(start.elapsed())),
-            inclusive_us: 0,
-            exclusive_us: 0,
-            status: SpanStatus::Incomplete,
-            attributes: SpanAttributes {
-                remote_parent_supplied: local.is_none() && http_parent.is_some(),
-                ..SpanAttributes::default()
-            },
-        };
-        let spans = Arc::new(Mutex::new(RequestSpans {
-            root,
-            start,
-            children: Vec::new(),
-            overflow: 0,
-        }));
+        let (instrument, spans) = RequestSpans::open(local.as_ref(), start, inputs);
         if store.capacity > 0 {
-            let original = ctx.extensions.remove::<ErrorResponseFormatterHandle>();
-            ctx.extensions
-                .insert(ErrorResponseFormatterHandle::new(TraceErrorFormatter {
-                    spans: Arc::clone(&spans),
-                    original,
-                }));
+            let original = extensions.remove::<ErrorResponseFormatterHandle>();
+            extensions.insert(ErrorResponseFormatterHandle::new(TraceErrorFormatter {
+                spans: Arc::clone(&spans),
+                original,
+            }));
         }
-        let baggage = local
-            .as_ref()
-            .map_or_else(|| baggage(meta, headers), |local| local.baggage.clone());
+        let baggage = local.as_ref().map_or_else(
+            || baggage(inputs.meta, inputs.headers),
+            |local| local.baggage.clone(),
+        );
         let mut trace = Self {
             store,
             local: local.is_some(),
@@ -619,52 +665,57 @@ impl RequestTrace {
             instrument,
             baggage,
         };
-        if !trace.local && meta.is_some() {
-            trace.enrich(meta, headers, conversation, http_parent.as_ref());
+        if !trace.local && inputs.meta.is_some() {
+            trace.enrich(inputs);
         }
-        ctx.extensions.insert(trace);
+        trace
     }
 
-    fn enrich(
+    fn enrich(&mut self, inputs: &RequestInputs<'_>) {
+        self.baggage = baggage(inputs.meta, inputs.headers);
+        let spans = Arc::clone(&self.spans);
+        let mut state = lock(&spans);
+        let root = &mut state.root;
+        if let Some(parent) = inputs.meta.and_then(mcp_context) {
+            self.adopt_mcp_parent(root, &parent, inputs.http_parent.as_ref());
+        }
+        root.conversation_id = inputs.conversation.unwrap_or(&root.trace_id).to_owned();
+    }
+
+    fn adopt_mcp_parent(
         &mut self,
-        meta: Option<&Value>,
-        headers: &http::HeaderMap,
-        conversation: Option<&str>,
+        root: &mut SpanRecord,
+        parent: &Context,
         http_parent: Option<&Context>,
     ) {
-        self.baggage = baggage(meta, headers);
-        let mut state = lock(&self.spans);
-        let root = &mut state.root;
-        if let Some(parent) = meta.and_then(mcp_context) {
-            let identity = parent.span().span_context().clone();
-            let same_parent = http_parent.is_some_and(|http| {
-                let span = http.span();
-                let http = span.span_context();
-                http.trace_id() == identity.trace_id() && http.span_id() == identity.span_id()
-            });
-            if !same_parent {
-                // The Praxis HTTP span is already active when the MCP body arrives.
-                let link = if self.instrument.local_sdk {
-                    http_parent.map(|http| http.span().span_context().clone())
-                } else {
-                    Some(self.instrument.identity())
-                };
-                let instrument = TraceSpan::start(root.category, None, &parent, link.as_ref());
-                if let Some(link) = link {
-                    root.links.push(SpanLink {
-                        trace_id: link.trace_id().to_string(),
-                        span_id: link.span_id().to_string(),
-                    });
-                }
-                let context = instrument.identity();
-                root.trace_id = context.trace_id().to_string();
-                root.span_id = context.span_id().to_string();
-                root.parent_span_id = Some(identity.span_id().to_string());
-                root.attributes.remote_parent_supplied = true;
-                self.instrument = instrument;
-            }
+        let identity = parent.span().span_context().clone();
+        let same_parent = http_parent.is_some_and(|http| {
+            let span = http.span();
+            let http = span.span_context();
+            http.trace_id() == identity.trace_id() && http.span_id() == identity.span_id()
+        });
+        if same_parent {
+            return;
         }
-        root.conversation_id = conversation.unwrap_or(&root.trace_id).to_owned();
+        // The Praxis HTTP span is already active when the MCP body arrives.
+        let link = if self.instrument.local_sdk {
+            http_parent.map(|http| http.span().span_context().clone())
+        } else {
+            Some(self.instrument.identity())
+        };
+        let instrument = TraceSpan::start(root.category, None, parent, link.as_ref());
+        if let Some(link) = link {
+            root.links.push(SpanLink {
+                trace_id: link.trace_id().to_string(),
+                span_id: link.span_id().to_string(),
+            });
+        }
+        let context = instrument.identity();
+        root.trace_id = context.trace_id().to_string();
+        root.span_id = context.span_id().to_string();
+        root.parent_span_id = Some(identity.span_id().to_string());
+        root.attributes.remote_parent_supplied = true;
+        self.instrument = instrument;
     }
 
     pub fn child(ctx: &HttpFilterContext<'_>, category: SpanCategory) -> Option<Span> {
@@ -742,6 +793,30 @@ impl Drop for RequestTrace {
         let mut batch = std::mem::take(&mut state.children);
         batch.push(state.root.clone());
         self.store.retain(self.generation, batch, state.overflow);
+    }
+}
+
+fn root_span(
+    category: SpanCategory,
+    identity: &SpanContext,
+    parent: Option<&SpanContext>,
+    conversation: Option<&str>,
+) -> SpanRecord {
+    let trace_id = identity.trace_id().to_string();
+    SpanRecord {
+        conversation_id: conversation.unwrap_or(&trace_id).to_owned(),
+        trace_id,
+        request_id: new_request_id(),
+        span_id: identity.span_id().to_string(),
+        parent_span_id: parent.map(|parent| parent.span_id().to_string()),
+        links: Vec::new(),
+        name: category.name().to_owned(),
+        category,
+        start_unix_us: 0,
+        inclusive_us: 0,
+        exclusive_us: 0,
+        status: SpanStatus::Incomplete,
+        attributes: SpanAttributes::default(),
     }
 }
 
@@ -986,27 +1061,20 @@ mod tests {
 
     #[test]
     fn overlapping_children_use_their_union_and_totals_precede_pagination() {
-        let timeline = summarize(
-            vec![
-                record("request", None, SpanCategory::McpRequest, 10, 100),
-                record("eval", Some("request"), SpanCategory::Evaluator, 20, 60),
-                record("llm", Some("eval"), SpanCategory::EvaluatorLlm, 25, 25),
-                record(
-                    "validate",
-                    Some("eval"),
-                    SpanCategory::SchemaValidation,
-                    45,
-                    25,
-                ),
-                record("wasm", Some("request"), SpanCategory::WasmAction, 70, 20),
-                record("next", None, SpanCategory::InferenceRequest, 130, 20),
-            ],
-            TracePage {
-                offset: 0,
-                limit: 2,
-            },
-            Retention::default(),
-        );
+        let validate = SpanCategory::SchemaValidation;
+        let spans = vec![
+            record("request", None, SpanCategory::McpRequest, 10, 100),
+            record("eval", Some("request"), SpanCategory::Evaluator, 20, 60),
+            record("llm", Some("eval"), SpanCategory::EvaluatorLlm, 25, 25),
+            record("validate", Some("eval"), validate, 45, 25),
+            record("wasm", Some("request"), SpanCategory::WasmAction, 70, 20),
+            record("next", None, SpanCategory::InferenceRequest, 130, 20),
+        ];
+        let first_two = TracePage {
+            offset: 0,
+            limit: 2,
+        };
+        let timeline = summarize(spans, first_two, Retention::default());
         assert_eq!(timeline.total, 6);
         assert_eq!(timeline.spans.len(), 2);
         assert_eq!(timeline.spans[0].exclusive_us, 30);
@@ -1028,19 +1096,15 @@ mod tests {
             span.trace_id = id.to_owned();
             store.retain(0, vec![span.clone()], 0);
         }
+        let second = TracePage {
+            offset: 1,
+            limit: 1,
+        };
         for query in [
             TimelineQuery::Trace("trace"),
             TimelineQuery::Conversation("conversation"),
         ] {
-            let timeline = store
-                .timeline(
-                    query,
-                    TracePage {
-                        offset: 1,
-                        limit: 1,
-                    },
-                )
-                .unwrap();
+            let timeline = store.timeline(query, second).unwrap();
             assert!(timeline.spans.is_empty());
             assert_eq!(timeline.possibly_partial_trace_ids, ["trace"]);
         }

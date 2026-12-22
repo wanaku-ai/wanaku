@@ -19,6 +19,27 @@ impl ConversationTraceFeature {
             .min(MAX_SPANS);
         Self(TraceStore::new(capacity))
     }
+
+    fn list(&self, query: &Query) -> Response<Vec<u8>> {
+        let filter = ConversationFilter {
+            prefix: query.conversation_prefix.as_deref(),
+            since_unix_us: query.since_unix_us,
+        };
+        json_ok(&serde_json::json!(self.0.conversations(query.page, filter)))
+    }
+
+    fn timeline(&self, timeline: TimelineQuery<'_>, query: &Query) -> Response<Vec<u8>> {
+        if query.conversation_prefix.is_some() || query.since_unix_us.is_some() {
+            return json_err(
+                StatusCode::BAD_REQUEST,
+                "Timeline queries support offset and limit",
+            );
+        }
+        self.0.timeline(timeline, query.page).map_or_else(
+            || json_err(StatusCode::NOT_FOUND, "No retained spans"),
+            |data| json_ok(&serde_json::json!(data)),
+        )
+    }
 }
 
 struct StoreExtension(TraceStore);
@@ -111,30 +132,13 @@ impl Feature for ConversationTraceFeature {
             Ok(query) => query,
             Err(message) => return Some(json_err(StatusCode::BAD_REQUEST, message)),
         };
-        if matches!(route, Route::List) {
-            return Some(json_ok(&serde_json::json!(self.0.conversations(
-                query.page,
-                ConversationFilter {
-                    prefix: query.conversation_prefix.as_deref(),
-                    since_unix_us: query.since_unix_us,
-                },
-            ))));
-        }
-        if query.conversation_prefix.is_some() || query.since_unix_us.is_some() {
-            return Some(json_err(
-                StatusCode::BAD_REQUEST,
-                "Timeline queries support offset and limit",
-            ));
-        }
         let timeline = match route {
+            Route::List => return Some(self.list(&query)),
             Route::Conversation(id) => TimelineQuery::Conversation(id),
             Route::Trace(id) => TimelineQuery::Trace(id),
-            Route::Clear | Route::List => return None,
+            Route::Clear => return None,
         };
-        Some(self.0.timeline(timeline, query.page).map_or_else(
-            || json_err(StatusCode::NOT_FOUND, "No retained spans"),
-            |data| json_ok(&serde_json::json!(data)),
-        ))
+        Some(self.timeline(timeline, &query))
     }
 
     fn load_yaml_config(&self, _root: &serde_yaml::Value) {}
