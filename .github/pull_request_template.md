@@ -1,0 +1,1 @@
+- [ ] If this changes operator, CLI or server behavior, I searched the [wanaku-tests test plans](https://github.com/wanaku-ai/wanaku-tests/tree/main/plans) and updated the plans that check it.
