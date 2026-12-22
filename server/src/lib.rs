@@ -264,10 +264,11 @@ pub fn build_full_registry() -> praxis_filter::FilterRegistry {
 
 fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
     register_protocol_filters(registry);
+    register_namespace_filters(registry);
     register_method_filters(registry);
 }
 
-/// Protocol parsing, identity, namespace, integrity, and initialization filters.
+/// Trace, protocol parsing, and request identity filters.
 fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
     praxis_filter::register_filters!(
         @register registry,
@@ -289,6 +290,10 @@ fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
         @register registry,
         http "wanaku_mcp_id" => wanaku_filters::McpIdFilter::from_config
     );
+}
+
+/// Namespace, integrity, and initialization filters.
+fn register_namespace_filters(registry: &mut praxis_filter::FilterRegistry) {
     praxis_filter::register_filters!(
         @register registry,
         http "wanaku_namespace" => wanaku_filters::NamespaceFilter::from_config
