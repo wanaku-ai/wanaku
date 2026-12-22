@@ -108,14 +108,15 @@ match_same_arms = "warn"
 missing_const_for_fn = "warn"
 redundant_closure_for_method_calls = "warn"
 redundant_else = "warn"
-too_many_lines = "warn"
+# Deny, so that long functions fail the clippy CI job and do not accumulate again.
+too_many_lines = "deny"
 trivially_copy_pass_by_ref = "warn"
 unreadable_literal = "warn"
 wildcard_imports = "warn"
 
 # Complexity
 cognitive_complexity = "warn"
-too_many_arguments = "warn"
+too_many_arguments = "deny"
 type_complexity = "warn"
 
 # Async
