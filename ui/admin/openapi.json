@@ -94,6 +94,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -267,6 +277,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -378,6 +398,16 @@
           },
           "409": {
             "description": "Agent already exists",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -529,6 +559,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -589,6 +629,16 @@
           },
           "409": {
             "description": "A `label.<key>` precondition failed. The agent is kept",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -1171,6 +1221,16 @@
               }
             }
           },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
           "503": {
             "description": "Binding mutation unavailable",
             "content": {
@@ -1394,6 +1454,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -1465,6 +1535,16 @@
           },
           "400": {
             "description": "Invalid download setting",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -1546,6 +1626,16 @@
           },
           "502": {
             "description": "Model installation failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -1726,6 +1816,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -1847,6 +1947,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -1917,6 +2027,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -1952,6 +2072,16 @@
           },
           "409": {
             "description": "Forward changed during discovery",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -2081,6 +2211,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2165,6 +2305,26 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       },
@@ -2193,6 +2353,16 @@
           },
           "409": {
             "description": "Namespace is referenced by a virtual namespace or contains A2A agents",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -2310,6 +2480,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2364,6 +2544,16 @@
           },
           "500": {
             "description": "Persistence failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -2879,6 +3069,26 @@
           },
           "404": {
             "description": "Prompt not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2922,6 +3132,26 @@
           },
           "404": {
             "description": "Prompt not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -2965,6 +3195,26 @@
           },
           "404": {
             "description": "Prompt not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3065,6 +3315,26 @@
           },
           "404": {
             "description": "Resource not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3108,6 +3378,26 @@
           },
           "404": {
             "description": "Resource not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3151,6 +3441,26 @@
           },
           "404": {
             "description": "Resource not found"
+          },
+          "409": {
+            "description": "Registry changed during the request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3226,6 +3536,16 @@
           },
           "500": {
             "description": "Handler activation task failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -3347,6 +3667,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3457,6 +3787,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3503,6 +3843,16 @@
           },
           "409": {
             "description": "WASM tools must use the tool-handler lifecycle API",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
             "content": {
               "application/json": {
                 "schema": {
@@ -3563,6 +3913,16 @@
                 }
               }
             }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       }
@@ -3580,6 +3940,16 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/WanakuResponse_bool"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Management writer or storage unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
                 }
               }
             }

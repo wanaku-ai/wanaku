@@ -92,7 +92,9 @@ const fn get_conversation_timeline() {}
 const fn get_trace_timeline() {}
 
 #[utoipa::path(delete, path = "/api/v1/traces", tag = "Conversation traces",
-    responses((status = 200, description = "Trace store cleared", body = WanakuResponse<bool>))
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Trace store cleared", body = WanakuResponse<bool>))
 )]
 const fn clear_traces() {}
 
@@ -112,7 +114,9 @@ const fn list_tool_handlers() {}
 #[utoipa::path(put, path = "/api/v1/tool-handlers", tag = "Tool handlers",
     request_body = Vec<HandlerDefinition>,
     description = "Validate and compile all components before atomically replacing the handler configuration. An empty array removes all handlers.",
-    responses((status = 200, description = "Handler configuration activated", body = WanakuResponse<serde_json::Value>),
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Handler configuration activated", body = WanakuResponse<serde_json::Value>),
         (status = 400, description = "Invalid configuration or component; active configuration retained", body = ManagementErrorResponse),
         (status = 500, description = "Handler activation task failed", body = ManagementErrorResponse))
 )]
@@ -128,7 +132,9 @@ const fn get_tool_handler() {}
 
 #[utoipa::path(delete, path = "/api/v1/tool-handlers/{namespace}/{name}", tag = "Tool handlers",
     params(("namespace" = String, Path), ("name" = String, Path)),
-    responses((status = 200, description = "Handler removed", body = WanakuResponse<serde_json::Value>),
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Handler removed", body = WanakuResponse<serde_json::Value>),
         (status = 409, description = "Handler removal failed", body = ManagementErrorResponse),
         (status = 404, description = "Handler not found", body = ManagementErrorResponse))
 )]
@@ -156,7 +162,9 @@ const fn get_agent() {}
 
 #[utoipa::path(post, path = "/api/v1/agents", tag = "Agents",
     request_body = AgentEntry,
-    responses((status = 200, description = "Agent operation completed", body = WanakuResponse<AgentView>),
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Agent operation completed", body = WanakuResponse<AgentView>),
         (status = 400, description = "Invalid agent", body = ManagementErrorResponse),
         (status = 404, description = "Agent not found", body = ManagementErrorResponse),
         (status = 409, description = "Agent already exists", body = ManagementErrorResponse))
@@ -166,7 +174,9 @@ const fn create_agent() {}
 #[utoipa::path(put, path = "/api/v1/agents/{namespace}/{name}", tag = "Agents",
     params(("namespace" = String, Path), ("name" = String, Path)),
     request_body = AgentEntry,
-    responses((status = 200, description = "Agent operation completed", body = WanakuResponse<AgentView>),
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Agent operation completed", body = WanakuResponse<AgentView>),
         (status = 400, description = "Invalid agent", body = ManagementErrorResponse),
         (status = 404, description = "Agent not found", body = ManagementErrorResponse),
         (status = 409, description = "Agent already exists", body = ManagementErrorResponse))
@@ -178,7 +188,9 @@ const fn update_agent() {}
         parameters to delete only when the agent has all the given labels. Without `label.*` \
         parameters, the delete is unconditional.",
     params(("namespace" = String, Path), ("name" = String, Path)),
-    responses((status = 200, description = "Agent operation completed", body = WanakuResponse<serde_json::Value>),
+    responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
+        (status = 200, description = "Agent operation completed", body = WanakuResponse<serde_json::Value>),
         (status = 400, description = "Invalid agent", body = ManagementErrorResponse),
         (status = 404, description = "Agent not found", body = ManagementErrorResponse),
         (status = 409, description = "A `label.<key>` precondition failed. The agent is kept", body = ManagementErrorResponse))
@@ -206,6 +218,7 @@ const fn get_tool() {}
     params(("name" = String, Path, description = "Tool name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the tool. Default: `default`")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Tool removed"),
         (status = 404, description = "Tool not found"),
         (status = 409, description = "WASM tools must use the tool-handler lifecycle API", body = ManagementErrorResponse),
@@ -217,6 +230,7 @@ const fn delete_tool() {}
     params(("name" = String, Path, description = "Tool name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the tool. Default: `default`")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Tool enabled. MCP clients can list and use it.", body = ToolEntry),
         (status = 404, description = "Tool not found"),
         (status = 409, description = "WASM tools must use the tool-handler lifecycle API", body = ManagementErrorResponse),
@@ -228,6 +242,7 @@ const fn enable_tool() {}
     params(("name" = String, Path, description = "Tool name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the tool. Default: `default`")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Tool disabled. MCP clients cannot list or use it.", body = ToolEntry),
         (status = 404, description = "Tool not found"),
         (status = 409, description = "WASM tools must use the tool-handler lifecycle API", body = ManagementErrorResponse),
@@ -256,6 +271,8 @@ const fn get_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource removed"),
         (status = 404, description = "Resource not found"),
     )
@@ -266,6 +283,8 @@ const fn delete_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource enabled. MCP clients can list and use it.", body = ResourceEntry),
         (status = 404, description = "Resource not found"),
     )
@@ -276,6 +295,8 @@ const fn enable_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource disabled. MCP clients cannot list or use it.", body = ResourceEntry),
         (status = 404, description = "Resource not found"),
     )
@@ -303,6 +324,8 @@ const fn get_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt removed"),
         (status = 404, description = "Prompt not found"),
     )
@@ -313,6 +336,8 @@ const fn delete_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt enabled. MCP clients can list and use it.", body = PromptEntry),
         (status = 404, description = "Prompt not found"),
     )
@@ -323,6 +348,8 @@ const fn enable_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt disabled. MCP clients cannot list or use it.", body = PromptEntry),
         (status = 404, description = "Prompt not found"),
     )
@@ -348,6 +375,7 @@ const fn get_namespace() {}
 #[utoipa::path(post, path = "/api/v1/namespaces", tag = "Namespaces",
     request_body = NamespaceEntry,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Namespace registered", body = NamespaceEntry),
         (status = 400, description = "Invalid namespace name or virtual membership"),
         (status = 409, description = "Namespace already exists. Use PUT to update it", body = ManagementErrorResponse),
@@ -360,6 +388,8 @@ const fn create_namespace() {}
     params(("name" = String, Path, description = "Namespace name")),
     request_body = NamespaceEntry,
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Namespace updated", body = WanakuResponse<NamespaceEntry>),
         (status = 400, description = "Invalid namespace name or virtual membership, malformed JSON, or missing body", body = ManagementErrorResponse),
     )
@@ -369,6 +399,7 @@ const fn update_namespace() {}
 #[utoipa::path(delete, path = "/api/v1/namespaces/{name}", tag = "Namespaces",
     params(("name" = String, Path, description = "Namespace name")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Namespace removed"),
         (status = 404, description = "Namespace not found"),
         (status = 409, description = "Namespace is referenced by a virtual namespace or contains A2A agents", body = ManagementErrorResponse),
@@ -424,6 +455,7 @@ const fn update_binding() {}
     description = "Deletes a binding definition. Forward references stay in place and fail closed when used.",
     params(("id" = String, Path, description = "Credential binding ID, percent-encoded as one path component")),
     responses(
+        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 200, description = "Credential binding removed", body = WanakuResponse<serde_json::Value>),
         (status = 404, description = "Binding not found", body = ManagementErrorResponse),
         (status = 503, description = "Binding mutation unavailable", body = ManagementErrorResponse),
@@ -451,6 +483,7 @@ const fn get_forward() {}
     params(("replace" = Option<bool>, Query, description = "Set to `true` to replace an existing forward with the same name. Without it, an existing name returns 409")),
     request_body = ForwardEntry,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Forward created and tools discovered", body = serde_json::Value),
         (status = 400, description = "Invalid forward JSON, namespace name or address", body = ManagementErrorResponse),
         (status = 409, description = "Forward already exists without replace=true, or the forward changed during discovery", body = ManagementErrorResponse),
@@ -467,6 +500,7 @@ const fn create_forward() {}
         the given labels. Without `label.*` parameters, the delete is unconditional.",
     params(("name" = String, Path, description = "Forward name")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Forward removed"),
         (status = 404, description = "Forward not found"),
         (status = 409, description = "A `label.<key>` precondition failed. The forward is kept", body = ManagementErrorResponse),
@@ -477,6 +511,7 @@ const fn delete_forward() {}
 #[utoipa::path(post, path = "/api/v1/forwards/{name}/refreshes", tag = "Forwards",
     params(("name" = String, Path, description = "Forward name")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Forward refreshed", body = serde_json::Value),
         (status = 404, description = "Forward not found"),
         (status = 409, description = "Forward changed during discovery", body = ManagementErrorResponse),
@@ -592,6 +627,7 @@ const fn get_evaluator_status() {}
 #[utoipa::path(put, path = "/api/v1/evaluators", tag = "Evaluators",
     request_body = UpdateEvaluatorsRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Evaluator revision created", body = WanakuResponse<EvaluatorRevisionResponse>),
         (status = 400, description = "Invalid evaluator configuration", body = ManagementErrorResponse),
         (status = 409, description = "Revision conflict", body = ManagementErrorResponse),
@@ -603,6 +639,7 @@ const fn update_evaluators() {}
 #[utoipa::path(post, path = "/api/v1/evaluators/patronus/models/{model}/install", tag = "Evaluators",
     params(("model" = PatronusModel, Path, description = "Pinned Patronus model to install")),
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Verified model directory on the router", body = WanakuResponse<PatronusInstallResponse>),
         (status = 403, description = "Router-side downloads are disabled", body = ManagementErrorResponse),
         (status = 404, description = "Unknown model", body = ManagementErrorResponse),
@@ -621,6 +658,7 @@ const fn get_patronus_downloads() {}
 #[utoipa::path(put, path = "/api/v1/evaluators/patronus/downloads", tag = "Evaluators",
     request_body = PatronusDownloads,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Applied download setting", body = WanakuResponse<PatronusDownloads>),
         (status = 400, description = "Invalid download setting", body = ManagementErrorResponse),
     )
@@ -651,6 +689,7 @@ const fn get_evaluator_revision() {}
 #[utoipa::path(post, path = "/api/v1/evaluators/revisions/{id}/activate", tag = "Evaluators",
     params(("id" = u64, Path)), request_body = ActivateEvaluatorRevisionRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Evaluator revision activated", body = WanakuResponse<EvaluatorRevisionResponse>),
         (status = 400, description = "Invalid activation request", body = ManagementErrorResponse),
         (status = 404, description = "Evaluator revision not found", body = ManagementErrorResponse),
@@ -670,6 +709,7 @@ const fn get_effective_action_policy() {}
 #[utoipa::path(put, path = "/api/v1/action-policies", tag = "Action Policies",
     request_body = UpdateActionPolicyRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Action policy revision created", body = WanakuResponse<ActionPolicyRevisionResponse>),
         (status = 400, description = "Invalid action policy", body = ManagementErrorResponse),
         (status = 409, description = "Revision conflict", body = ManagementErrorResponse),
@@ -697,6 +737,7 @@ const fn get_action_policy_revision() {}
 #[utoipa::path(post, path = "/api/v1/action-policies/revisions/{id}/activate", tag = "Action Policies",
     params(("id" = u64, Path)), request_body = ActivatePolicyRevisionRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Action policy revision activated", body = WanakuResponse<ActionPolicyRevisionResponse>),
         (status = 400, description = "Invalid activation request", body = ManagementErrorResponse),
         (status = 404, description = "Action policy revision not found", body = ManagementErrorResponse),
@@ -724,6 +765,7 @@ const fn list_plugin_catalog() {}
 #[utoipa::path(post, path = "/api/v1/plugins/install", tag = "Plugins",
     request_body = InstallPluginRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Plugin successfully installed", body = WanakuResponse<InstallPluginResponse>),
         (status = 400, description = "Invalid request or insecure archive", body = ManagementErrorResponse),
         (status = 502, description = "Download failed", body = ManagementErrorResponse),
@@ -736,6 +778,7 @@ const fn install_plugin() {}
     params(("id" = String, Path, description = "Plugin ID")),
     request_body = ConfigurePluginRequest,
     responses(
+        (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Configuration saved", body = WanakuResponse<serde_json::Value>),
         (status = 400, description = "Invalid configuration", body = ManagementErrorResponse),
         (status = 500, description = "Persistence failed", body = ManagementErrorResponse),
@@ -1403,6 +1446,9 @@ mod tests {
         for (path, method, status) in [
             ("/api/v1/namespaces", "post", "409"),
             ("/api/v1/forwards", "post", "400"),
+            ("/api/v1/forwards", "post", "503"),
+            ("/api/v1/action-policies", "put", "503"),
+            ("/api/v1/evaluators", "put", "503"),
             ("/api/v1/forwards", "post", "409"),
             ("/api/v1/audit/events", "get", "400"),
         ] {

@@ -717,7 +717,7 @@ fn restored_snapshot() -> Value {
 }
 
 /// Start with a `from-config` forward and the restored registry.
-fn build_with_registry_backend(backend: Arc<MemoryRegistry>) -> App {
+fn build_with_registry_backend(backend: Arc<dyn PersistenceBackend>) -> Result<App, String> {
     let config: serde_yaml::Value =
         serde_yaml::from_str("forwards: [{name: from-config, address: 'http://127.0.0.1:9/mcp'}]")
             .unwrap();
@@ -737,13 +737,38 @@ fn build_with_registry_backend(backend: Arc<MemoryRegistry>) -> App {
             broker: Arc::new(CredentialBroker::new(ResolverRegistry::new())),
         },
     )
-    .expect("application assembles")
+}
+
+#[test]
+fn startup_rejects_unreadable_or_invalid_registry_before_configuration_writes()
+-> Result<(), Box<dyn std::error::Error>> {
+    use wanaku_infra::persistence::FilePersistence;
+
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("registry.json");
+    for (source, reason) in [
+        ("{", "cannot read registry"),
+        (
+            r#"{"namespaces":[{"name":"a","members":["b"]},{"name":"b","members":["a"]}]}"#,
+            "invalid persisted namespace graph",
+        ),
+        (
+            r#"{"agents":[{"name":"worker","address":"invalid"}]}"#,
+            "invalid persisted agent",
+        ),
+    ] {
+        std::fs::write(&path, source)?;
+        let result = build_with_registry_backend(Arc::new(FilePersistence::new(&path)));
+        assert!(matches!(result, Err(error) if error.contains(reason)));
+        assert_eq!(std::fs::read_to_string(&path)?, source);
+    }
+    Ok(())
 }
 
 #[test]
 fn startup_rediscovers_forwards_and_does_not_persist_static_or_discovered_data() {
     let backend = Arc::new(MemoryRegistry(std::sync::Mutex::new(restored_snapshot())));
-    let app = build_with_registry_backend(backend.clone());
+    let app = build_with_registry_backend(backend.clone()).expect("application assembles");
 
     let from_config = app.registry.get_forward("from-config").unwrap();
     assert!(from_config.is_static);

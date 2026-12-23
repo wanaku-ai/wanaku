@@ -123,6 +123,7 @@ impl ActionPolicyState {
         params: ActivatePolicyParams,
     ) -> Result<ActionPolicyRevision, RevisionError> {
         let _guard = self.activation.lock().map_err(|_| lock_error())?;
+        let mut snapshot = self.snapshot.write().map_err(|_| lock_error())?;
         let revision = self.revisions.commit(&RecordRevisionParams {
             policy,
             origin: params.origin,
@@ -132,8 +133,7 @@ impl ActionPolicyState {
             failure_reason: None,
         })?;
         let active = ActivePolicy::new(&revision.metadata, compiled);
-        self.install(PolicySnapshot::Valid(Arc::new(active)))?;
-        self.revisions.persist();
+        *snapshot = PolicySnapshot::Valid(Arc::new(active));
         Ok(revision)
     }
 
@@ -152,7 +152,6 @@ impl ActionPolicyState {
             activate: false,
             failure_reason: Some(reason.clone()),
         })?;
-        self.revisions.persist();
         if self.revisions.active_revision().is_none() {
             self.install(PolicySnapshot::Invalid)?;
         }

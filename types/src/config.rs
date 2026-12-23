@@ -24,7 +24,7 @@ const WANAKU_INFERENCE_UPSTREAM: &str = "WANAKU_INFERENCE_UPSTREAM";
 const WANAKU_PERSIST_BACKEND: &str = "WANAKU_PERSIST_BACKEND";
 
 /// Directory where `registry.json` is stored (default `$HOME/.wanaku/server`).
-/// Only used when [`WANAKU_PERSIST_BACKEND`] is `"file"`.
+/// Used by both the JSON and redb backends.
 const WANAKU_PERSIST_PATH: &str = "WANAKU_PERSIST_PATH";
 
 /// Filesystem path to serve the admin UI from instead of the embedded assets.
@@ -65,7 +65,7 @@ pub enum PersistBackend {
     /// JSON files, one per state kind.
     #[default]
     File,
-    /// Embedded redb database file (`wanaku.redb`) for the registry and the audit trail.
+    /// Embedded redb database file (`wanaku.redb`) for registry, governance, plugins, and audit.
     Redb,
 }
 

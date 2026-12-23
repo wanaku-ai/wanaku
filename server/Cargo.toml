@@ -18,6 +18,11 @@ path = "src/main.rs"
 name = "wanaku-openapi"
 path = "src/openapi_export.rs"
 
+[[example]]
+name = "wanaku-import"
+path = "src/import.rs"
+test = true
+
 [features]
 default = ["ui", "patronus"]
 ui = ["dep:rust-embed"]
@@ -74,7 +79,12 @@ opentelemetry-proto = { version = "0.33.1", default-features = false, features =
 opentelemetry_sdk = { workspace = true }
 prost = "0.14"
 tracing-opentelemetry = { workspace = true }
+stats_alloc = "0.1.10"
 bytes = { workspace = true }
 tempfile = "3"
 tracing-subscriber = "0.3"
 wiremock = "0.6"
+
+[[example]]
+name = "persistence-benchmark"
+path = "src/persistence_benchmark.rs"
