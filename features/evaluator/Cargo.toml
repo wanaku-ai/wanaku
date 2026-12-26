@@ -32,7 +32,7 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
 serde_yaml = { workspace = true }
-sha2 = "0.10"
+sha2 = "0.11"
 tempfile = "3"
 tokio = { workspace = true, features = ["sync", "time"] }
 tracing = { workspace = true }
