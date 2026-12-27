@@ -44,6 +44,9 @@ jobs:
     env:
       QUAY_USERNAME: ${{ secrets.QUAY_USERNAME }}
       QUAY_PASSWORD: ${{ secrets.QUAY_PASSWORD }}
+      # Full debuginfo makes each test binary about 1.5 GB and fills the
+      # aarch64 runner's disk. Line tables keep backtraces readable.
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
