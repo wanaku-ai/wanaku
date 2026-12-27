@@ -600,7 +600,7 @@ This matches the Classic Wanaku behavior when `wanaku.http.auth=none`.
 
 ### wanaku admin commands
 
-The admin command moved to wanaku-keycloak-admin module, so once the module is built you can use it like:
+The `wanaku admin` command moved to the `wanaku-keycloak-admin` module of the [wanaku-barn](https://github.com/wanaku-ai/wanaku-barn) repository. Build the module in a `wanaku-barn` checkout. Then run these commands from the root of that checkout.
 
 List the users:
 
