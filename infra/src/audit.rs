@@ -107,6 +107,14 @@ impl StoreState {
         self.events.insert(event.sequence, event);
     }
 
+    // Native history outlives external records, at admission and at recovery.
+    fn evict_next(&mut self) {
+        let oldest = self.external.first().or_else(|| self.events.keys().next());
+        if let Some(sequence) = oldest.copied() {
+            self.evict(sequence);
+        }
+    }
+
     fn evict(&mut self, sequence: u64) {
         let Some(event) = self.events.remove(&sequence) else {
             return;
@@ -117,8 +125,11 @@ impl StoreState {
         self.by_id.remove(&event.event_id);
         if let Some(source) = &event.source {
             self.external.remove(&sequence);
-            self.by_source
-                .remove(&(source.instance_id.clone(), source.event_id.clone()));
+            // Recovery can hold an old row and its newer retry at the same time.
+            let key = (source.instance_id.clone(), source.event_id.clone());
+            if self.by_source.get(&key) == Some(&sequence) {
+                self.by_source.remove(&key);
+            }
         }
         if let Some(index) = self.by_operation.get_mut(&event.operation) {
             index.remove(&event.sequence);
@@ -586,21 +597,17 @@ impl InMemoryAuditStore {
         };
         let events = backend.load()?;
         let mut state = self.inner.lock().map_err(|error| error.to_string())?;
-        let skipped = events.len().saturating_sub(self.capacity);
-        let deletes = backend.append_store().map(|_| {
-            events
-                .iter()
-                .take(skipped)
-                .map(|event| (event.sequence, None))
-                .collect()
-        });
-        for (index, event) in events.into_iter().enumerate() {
+        for event in events {
             state.next_sequence = state.next_sequence.max(event.sequence.saturating_add(1));
-            if index >= skipped {
-                state.insert(event);
-            }
+            state.insert(event);
         }
-        state.pending = deletes;
+        // Loaded rows are already durable. Queue only the evictions that follow.
+        state.pending = backend.append_store().map(|_| PendingChanges::new());
+        // `with_external_capacity` applies the external limit later. It evicts
+        // only more external rows, so no row deleted here would have been kept.
+        while state.events.len() > self.capacity {
+            state.evict_next();
+        }
         Ok(())
     }
 
@@ -641,14 +648,8 @@ impl InMemoryAuditStore {
         state.next_sequence = state.next_sequence.saturating_add(1);
         event.dropped_events = state.dropped;
         event.coverage_complete = state.dropped == 0;
-        if state.events.len() >= self.capacity
-            && let Some(sequence) = state
-                .external
-                .first()
-                .or_else(|| state.events.keys().next())
-                .copied()
-        {
-            state.evict(sequence);
+        if state.events.len() >= self.capacity {
+            state.evict_next();
         }
         state.insert(event);
         state.next_sequence
@@ -1198,6 +1199,78 @@ mod tests {
                 .accept_semantic(semantic_event("external-1"))
                 .is_ok_and(|accepted| !accepted.duplicate)
         );
+    }
+
+    fn durable_sequences(backend: &dyn AuditPersistence) -> Result<Vec<u64>, String> {
+        Ok(backend.load()?.iter().map(|row| row.sequence).collect())
+    }
+
+    // Leaves native row 0 and external rows 1 to 3 on disk. Live retention
+    // evicted row 1, but its deletion did not commit.
+    fn interrupt_external_eviction(
+        backend: &crate::redb_persistence::RedbAuditPersistence,
+    ) -> Result<(), String> {
+        let mut state = StoreState {
+            pending: Some(BTreeMap::new()),
+            ..Default::default()
+        };
+        retain_semantic(&mut state, decision_event("native"));
+        retain_semantic(&mut state, semantic_event("external-1"));
+        retain_semantic(&mut state, semantic_event("external-2"));
+        let mut state = Mutex::new(state);
+        drain_changes(backend, &state)?;
+        // The oversized insert commits alone, so the deletion needs a second commit.
+        let mut large = semantic_event("external-3");
+        large.operation = "x".repeat(1024 * 1024);
+        let admitted = state.get_mut().map_err(|error| error.to_string())?;
+        assert!(reserve_external(admitted, 2, 3).is_ok());
+        retain_semantic(admitted, large);
+        let append = StopAfterFirst {
+            backend,
+            calls: AtomicU64::new(0),
+        };
+        assert!(drain_changes(&append, &state).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn restart_after_interrupted_external_eviction_keeps_native_history()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::redb_persistence::{RedbAuditPersistence, RedbStore};
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audit.redb");
+        {
+            let backend = RedbAuditPersistence::new(RedbStore::open(&path)?);
+            interrupt_external_eviction(&backend)?;
+            assert_eq!(durable_sequences(&backend)?, vec![0, 1, 2, 3]);
+        }
+        let backend = Arc::new(RedbAuditPersistence::new(RedbStore::open(&path)?));
+        let store =
+            InMemoryAuditStore::with_persistence(3, backend.clone()).with_external_capacity(2);
+        drop(store);
+        assert_eq!(durable_sequences(backend.as_ref())?, vec![0, 2, 3]);
+        Ok(())
+    }
+
+    #[test]
+    fn recovery_eviction_keeps_the_key_of_a_newer_retry() -> Result<(), String> {
+        let mut rows = vec![
+            decision_event("native"),
+            semantic_event("retried"),
+            semantic_event("other"),
+            semantic_event("retried"),
+        ];
+        for (sequence, row) in (0..).zip(&mut rows) {
+            row.sequence = sequence;
+        }
+        let store = InMemoryAuditStore::with_persistence(3, Arc::new(LoadedPersistence(rows)))
+            .with_external_capacity(2);
+        let accepted = store
+            .accept_semantic(semantic_event("retried"))
+            .map_err(|error| format!("{error:?}"))?;
+        assert!(accepted.duplicate);
+        assert_eq!(store.query(&AuditQuery::default()).total, 3);
+        Ok(())
     }
     #[test]
     fn native_admission_evicts_external_records_first() {

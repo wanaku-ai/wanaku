@@ -127,7 +127,7 @@ Each registry record kind has its own table. Each row holds one record. The row 
 - A successful registry mutation waits for the write. A background refresh can still have a pending snapshot at shutdown.
 - Audit events use a separate background writer and separate transactions. The worker wakes on notification. Each transaction has a limit of 128 changes and 1 MiB of encoded events. One larger event uses its own transaction. The worker combines changes for the same sequence. A later admission retries pending changes after a failure.
 - An audit commit inserts only new events. It does not write stored events again. A retried commit writes each event to the same row, so a retry does not duplicate events.
-- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
+- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Startup removes the oldest external records before it removes native events, as admission does. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
 - Audit queries use in-memory indexes for event ID, operation, and time. Wanaku rebuilds these indexes from retained rows at startup.
 
 ### Recovery and failures

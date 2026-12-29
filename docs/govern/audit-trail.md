@@ -35,7 +35,7 @@ audit:
     - custom_
 ```
 
-`max_records` sets the retention limit. The default is `10000`. Wanaku removes the oldest event when the store reaches the limit.
+`max_records` sets the retention limit. The default is `10000`. When the store reaches the limit, Wanaku removes the oldest external record. If the store has no external records, Wanaku removes the oldest event. Startup uses the same order.
 
 `capture_payloads` controls request payload capture. The default is `false`. Wanaku stores normalized metadata without a request or response body when capture is disabled.
 
