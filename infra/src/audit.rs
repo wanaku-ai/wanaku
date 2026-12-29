@@ -597,12 +597,22 @@ impl InMemoryAuditStore {
         };
         let events = backend.load()?;
         let mut state = self.inner.lock().map_err(|error| error.to_string())?;
+        // An interrupted commit can leave an evicted external row next to the
+        // newer retry of the same source event. Keep only the newer row.
+        let mut superseded = Vec::new();
         for event in events {
             state.next_sequence = state.next_sequence.max(event.sequence.saturating_add(1));
+            if let Some(source) = &event.source {
+                let key = (source.instance_id.clone(), source.event_id.clone());
+                superseded.extend(state.by_source.get(&key).copied());
+            }
             state.insert(event);
         }
         // Loaded rows are already durable. Queue only the evictions that follow.
         state.pending = backend.append_store().map(|_| PendingChanges::new());
+        for sequence in superseded {
+            state.evict(sequence);
+        }
         // `with_external_capacity` applies the external limit later. It evicts
         // only more external rows, so no row deleted here would have been kept.
         while state.events.len() > self.capacity {
@@ -1252,24 +1262,35 @@ mod tests {
         Ok(())
     }
 
+    // The live store evicted external row 1 when the same source event came
+    // back as row 3. Raised limits must not bring the old row back.
     #[test]
-    fn recovery_eviction_keeps_the_key_of_a_newer_retry() -> Result<(), String> {
-        let mut rows = vec![
-            decision_event("native"),
-            semantic_event("retried"),
-            semantic_event("other"),
-            semantic_event("retried"),
-        ];
+    fn recovery_keeps_only_the_newest_row_of_a_retried_event()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use crate::redb_persistence::{RedbAuditPersistence, RedbStore};
+        let mut rows = ["native", "retried", "other", "retried"].map(semantic_event);
+        rows[0] = decision_event("native");
         for (sequence, row) in (0..).zip(&mut rows) {
             row.sequence = sequence;
         }
-        let store = InMemoryAuditStore::with_persistence(3, Arc::new(LoadedPersistence(rows)))
-            .with_external_capacity(2);
-        let accepted = store
-            .accept_semantic(semantic_event("retried"))
-            .map_err(|error| format!("{error:?}"))?;
-        assert!(accepted.duplicate);
-        assert_eq!(store.query(&AuditQuery::default()).total, 3);
+        for (capacity, external) in [(3, 2), (4, 3)] {
+            let dir = tempfile::tempdir()?;
+            let store = RedbStore::open(dir.path().join("audit.redb"))?;
+            let backend = Arc::new(RedbAuditPersistence::new(store));
+            backend.save(&rows)?;
+            let store = InMemoryAuditStore::with_persistence(capacity, backend.clone())
+                .with_external_capacity(external);
+            let page = store.query(&AuditQuery {
+                source_event_id: Some("retried".to_owned()),
+                ..Default::default()
+            });
+            assert_eq!(page.total, 1);
+            assert_eq!(page.events[0].sequence, 3);
+            let accepted = store.accept_semantic(semantic_event("retried"));
+            assert!(accepted.is_ok_and(|accepted| accepted.duplicate));
+            drop(store);
+            assert_eq!(durable_sequences(backend.as_ref())?, vec![0, 2, 3]);
+        }
         Ok(())
     }
     #[test]
