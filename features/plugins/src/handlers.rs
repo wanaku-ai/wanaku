@@ -30,18 +30,9 @@ pub(crate) async fn handle_install_plugin(
         );
     };
 
-    let Some(raw_body) = body else {
-        return json_err(StatusCode::BAD_REQUEST, "request body required");
-    };
-
-    let req: InstallPluginRequest = match serde_json::from_str(raw_body) {
-        Ok(r) => r,
-        Err(e) => {
-            return json_err(
-                StatusCode::BAD_REQUEST,
-                &format!("invalid request JSON: {e}"),
-            );
-        }
+    let req: InstallPluginRequest = match parse_body(body) {
+        Ok(request) => request,
+        Err(message) => return json_err(StatusCode::BAD_REQUEST, &message),
     };
 
     match install_plugin_from_url(client, plugins_dir, &req.id, &req.version, &req.url).await {
@@ -84,7 +75,7 @@ fn save_config(
     persistence.save(&snapshot)
 }
 
-fn parse_config(body: Option<&str>) -> Result<ConfigurePluginRequest, String> {
+fn parse_body<T: serde::de::DeserializeOwned>(body: Option<&str>) -> Result<T, String> {
     let raw = body.ok_or("request body required")?;
     serde_json::from_str(raw).map_err(|error| format!("invalid request JSON: {error}"))
 }
@@ -95,7 +86,7 @@ pub(crate) fn handle_configure_plugin(
     persistence: Option<&Arc<dyn PluginConfigPersistence>>,
     body: Option<&str>,
 ) -> Response<Vec<u8>> {
-    let req = match parse_config(body) {
+    let req: ConfigurePluginRequest = match parse_body(body) {
         Ok(request) => request,
         Err(message) => return json_err(StatusCode::BAD_REQUEST, &message),
     };
