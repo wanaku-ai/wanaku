@@ -18,11 +18,6 @@ path = "src/main.rs"
 name = "wanaku-openapi"
 path = "src/openapi_export.rs"
 
-[[example]]
-name = "wanaku-import"
-path = "src/import.rs"
-test = true
-
 [features]
 default = ["ui", "patronus"]
 ui = ["dep:rust-embed"]
@@ -64,6 +59,7 @@ wanaku-feature-plugins = { workspace = true, features = ["openapi"] }
 wanaku-feature-simulation = { workspace = true, features = ["openapi"] }
 wanaku-feature-tool-handler = { workspace = true, features = ["openapi"] }
 serde_ignored = "0.1.14"
+tempfile = "3"
 
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.32.0", default-features = false, features = ["process", "signal", "user"] }
@@ -81,7 +77,6 @@ prost = "0.14"
 tracing-opentelemetry = { workspace = true }
 stats_alloc = "0.1.10"
 bytes = { workspace = true }
-tempfile = "3"
 tracing-subscriber = "0.3"
 wiremock = "0.6"
 

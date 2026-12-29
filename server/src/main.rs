@@ -5,9 +5,11 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod import;
+
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use praxis_core::PingoraServerRuntime;
 use praxis_core::config::ProtocolKind;
 use praxis_protocol::Protocol as _;
@@ -22,6 +24,9 @@ use wanaku_types::governance::GovernanceConfig;
 
 fn main() {
     let args = ServerArgs::parse();
+    if let Some(Command::Import(args)) = &args.command {
+        return import::run(args).unwrap_or_else(|error| fatal(&error));
+    }
     let env = &wanaku_types::config::ENV;
     let config = wanaku_server::load_config_with_env(args.pipeline_config.as_deref(), env)
         .unwrap_or_else(|e| fatal(&e));
@@ -201,6 +206,9 @@ fn resolve_plugins_path(
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct ServerArgs {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Pipeline configuration file. Uses the embedded configuration when omitted.
     #[arg(long, value_name = "PATH")]
     pipeline_config: Option<String>,
@@ -213,6 +221,12 @@ struct ServerArgs {
     /// Defaults to `<WANAKU_PERSIST_PATH>/plugins` when persistence is enabled.
     #[arg(long, value_name = "PATH")]
     plugins_path: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Import JSON files into a new wanaku.redb while Wanaku is stopped
+    Import(import::ImportArgs),
 }
 
 impl ServerArgs {
@@ -256,10 +270,24 @@ fn fatal(err: &dyn std::fmt::Display) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_governance_config, load_wanaku_yaml, resolve_plugins_path};
+    use super::{
+        Command, ServerArgs, load_governance_config, load_wanaku_yaml, resolve_plugins_path,
+    };
+    use clap::Parser as _;
     use std::path::PathBuf;
     use wanaku_types::config::{PersistBackend, PersistEnv};
     use wanaku_types::governance::{AuditLevel, EnforcementMode, FailureBehavior, NoMatchBehavior};
+
+    #[test]
+    fn import_is_an_optional_subcommand() {
+        let parse = |args: &[&str]| ServerArgs::try_parse_from(args).map(|args| args.command);
+        assert!(matches!(parse(&["wanaku-server"]), Ok(None)));
+        assert!(matches!(
+            parse(&["wanaku-server", "import", "/data/registry"]),
+            Ok(Some(Command::Import(_)))
+        ));
+        assert!(parse(&["wanaku-server", "import"]).is_err());
+    }
 
     #[test]
     fn plugins_path_prefers_explicit_value() {

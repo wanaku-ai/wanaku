@@ -117,7 +117,7 @@ impl RedbStore {
             has_sidecars |= directory.join(file).try_exists()?;
         }
         let import_required =
-            || db_error("import JSON governance files with wanaku-import before starting redb");
+            || db_error("import JSON governance files with `wanaku-server import` before starting redb");
         if has_sidecars && !path.try_exists()? {
             return Err(import_required());
         }

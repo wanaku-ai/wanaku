@@ -11,14 +11,26 @@ The importer does not change the source files. It does not merge records into an
 1. Stop all Wanaku processes that use the directory.
 2. Back up the directory.
 3. Set `WANAKU_PERSIST_PATH` to its absolute path.
-4. From the Wanaku source directory, run the importer with the server account.
+4. Run the importer with the server account. The importer is part of the server binary.
 
    ```bash
-   cargo run -p wanaku-server --no-default-features --example wanaku-import -- "$WANAKU_PERSIST_PATH"
+   wanaku-server import "$WANAKU_PERSIST_PATH"
    ```
 
 5. After a successful import, set `WANAKU_PERSIST_BACKEND=redb` for the server.
 6. Start Wanaku with the same startup configuration and persistence directory.
+
+## Import in a container
+
+The container image contains the importer. Use the image version that you plan to run. Mount the same volume as the server:
+
+```bash
+podman stop wanaku
+podman run --rm -v wanaku-data:/data/registry \
+  quay.io/wanaku/wanaku-server:<version> import /data/registry
+```
+
+On Kubernetes, scale the deployment to zero replicas. Then run a pod with the same image, volume, and security context, and with the arguments `import /data/registry`.
 
 ## Input and validation
 
@@ -67,7 +79,7 @@ Use this procedure if your previous redb installation kept revision history and 
 7. Supply the path to the offline database in the backup.
 
    ```bash
-   cargo run -p wanaku-server --no-default-features --example wanaku-import -- \
+   wanaku-server import \
      "$WANAKU_PERSIST_PATH" --base-database /path/to/backup/wanaku.redb
    ```
 

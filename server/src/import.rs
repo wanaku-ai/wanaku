@@ -5,7 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use clap::Parser;
+use clap::Args;
 use serde::de::DeserializeOwned;
 use wanaku_feature_action_policy::revision::ActionPolicyRevision;
 use wanaku_feature_action_policy::revision_persistence::RevisionPersistence as PolicyPersistence;
@@ -22,9 +22,8 @@ use wanaku_types::revision::{ActivationStatus, RevisionRecord, RevisionSnapshot}
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
-#[derive(Parser)]
-#[command(about = "Import JSON into a new wanaku.redb while Wanaku is stopped")]
-struct Args {
+#[derive(Debug, Args)]
+pub struct ImportArgs {
     /// Existing Wanaku persistence directory
     directory: PathBuf,
     /// Offline redb database with registry and audit records only
@@ -32,8 +31,7 @@ struct Args {
     base_database: Option<PathBuf>,
 }
 
-fn main() -> Result<()> {
-    let args = Args::parse();
+pub fn run(args: &ImportArgs) -> Result<()> {
     import(&args.directory, args.base_database.as_deref())
 }
 
