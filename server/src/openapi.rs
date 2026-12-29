@@ -271,7 +271,6 @@ const fn get_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource removed"),
         (status = 404, description = "Resource not found"),
@@ -283,7 +282,6 @@ const fn delete_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource enabled. MCP clients can list and use it.", body = ResourceEntry),
         (status = 404, description = "Resource not found"),
@@ -295,7 +293,6 @@ const fn enable_resource() {}
     params(("name" = String, Path, description = "Resource name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the resource. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Resource disabled. MCP clients cannot list or use it.", body = ResourceEntry),
         (status = 404, description = "Resource not found"),
@@ -324,7 +321,6 @@ const fn get_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt removed"),
         (status = 404, description = "Prompt not found"),
@@ -336,7 +332,6 @@ const fn delete_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt enabled. MCP clients can list and use it.", body = PromptEntry),
         (status = 404, description = "Prompt not found"),
@@ -348,7 +343,6 @@ const fn enable_prompt() {}
     params(("name" = String, Path, description = "Prompt name"),
         ("namespace" = Option<String>, Query, description = "Namespace of the prompt. Default: `default`")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Prompt disabled. MCP clients cannot list or use it.", body = PromptEntry),
         (status = 404, description = "Prompt not found"),
@@ -388,7 +382,6 @@ const fn create_namespace() {}
     params(("name" = String, Path, description = "Namespace name")),
     request_body = NamespaceEntry,
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 503, description = "Management writer or storage unavailable", body = ManagementErrorResponse),
         (status = 200, description = "Namespace updated", body = WanakuResponse<NamespaceEntry>),
         (status = 400, description = "Invalid namespace name or virtual membership, malformed JSON, or missing body", body = ManagementErrorResponse),
@@ -455,7 +448,6 @@ const fn update_binding() {}
     description = "Deletes a binding definition. Forward references stay in place and fail closed when used.",
     params(("id" = String, Path, description = "Credential binding ID, percent-encoded as one path component")),
     responses(
-        (status = 409, description = "Registry changed during the request", body = ManagementErrorResponse),
         (status = 200, description = "Credential binding removed", body = WanakuResponse<serde_json::Value>),
         (status = 404, description = "Binding not found", body = ManagementErrorResponse),
         (status = 503, description = "Binding mutation unavailable", body = ManagementErrorResponse),

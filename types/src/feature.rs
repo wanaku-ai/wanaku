@@ -50,6 +50,17 @@ pub trait Feature: Send + Sync {
 
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>>;
 
+    /// Whether [`Self::handle_route`] handles this non-GET request without a
+    /// management write.
+    ///
+    /// The server runs management writes on blocking tasks and limits how many
+    /// run at once. Return `true` for a route that does not block the thread
+    /// and does not change management state, so that it cannot use up the
+    /// write limit or fail because of it.
+    fn bypasses_write_limit(&self, _method: &str, _path: &str) -> bool {
+        false
+    }
+
     fn load_yaml_config(&self, root: &serde_yaml::Value);
 
     fn load_env_config(&self);

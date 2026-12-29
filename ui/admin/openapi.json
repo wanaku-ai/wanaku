@@ -1221,16 +1221,6 @@
               }
             }
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Binding mutation unavailable",
             "content": {
@@ -2306,16 +2296,6 @@
               }
             }
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Management writer or storage unavailable",
             "content": {
@@ -3070,16 +3050,6 @@
           "404": {
             "description": "Prompt not found"
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Management writer or storage unavailable",
             "content": {
@@ -3133,16 +3103,6 @@
           "404": {
             "description": "Prompt not found"
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Management writer or storage unavailable",
             "content": {
@@ -3195,16 +3155,6 @@
           },
           "404": {
             "description": "Prompt not found"
-          },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
           },
           "503": {
             "description": "Management writer or storage unavailable",
@@ -3316,16 +3266,6 @@
           "404": {
             "description": "Resource not found"
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Management writer or storage unavailable",
             "content": {
@@ -3379,16 +3319,6 @@
           "404": {
             "description": "Resource not found"
           },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
-          },
           "503": {
             "description": "Management writer or storage unavailable",
             "content": {
@@ -3441,16 +3371,6 @@
           },
           "404": {
             "description": "Resource not found"
-          },
-          "409": {
-            "description": "Registry changed during the request",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ManagementErrorResponse"
-                }
-              }
-            }
           },
           "503": {
             "description": "Management writer or storage unavailable",

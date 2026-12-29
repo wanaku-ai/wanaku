@@ -92,9 +92,9 @@ An earlier version can read a snapshot from this version, but it does not discov
 
 ## Commit and retry rules
 
-Use one process per local persistence directory. The server accepts up to 16 concurrent management writes. Additional requests get HTTP 503. Blocking tasks run these requests. A client disconnect does not cancel a task that has started.
+Use one process per local persistence directory. The server accepts up to 16 concurrent management writes. Additional writes get HTTP 503. Plugin proxy calls, semantic audit ingestion, and policy simulations do not count as management writes. Blocking tasks run these requests. A client disconnect does not cancel a task that has started.
 
-The server stages each core registry mutation in a private view. It checks the registry generation after discovery. If another writer changed the registry, the server returns HTTP 409. Read the current state before you retry. The server commits the durable records before it publishes the view. A storage failure returns HTTP 503. If a response is lost, read the state before you repeat a request.
+The server applies core registry mutations one at a time. It stages each mutation in a private view. It commits the durable records before it publishes the view. A change to one entry does not reject a concurrent change to a different entry. Forward discovery runs before the mutation and does not block other writes. If the forward or a referenced credential binding changes during discovery, the server discards the result and returns HTTP 409. A storage failure returns HTTP 503. If a response is lost, read the state before you repeat a request.
 
 Each policy or evaluator revision stream has its own transaction. It includes the active ID, next ID, and bounded history. A storage error prevents activation. A plugin update saves the service overrides before it replaces the runtime mappings. Persisted overrides take precedence over YAML defaults. No request can commit multiple independent feature streams as a unit. Keep credential values in resolvers. Store only binding references in registry data.
 
@@ -127,7 +127,7 @@ Each registry record kind has its own table. Each row holds one record. The row 
 - A successful registry mutation waits for the write. A background refresh can still have a pending snapshot at shutdown.
 - Audit events use a separate background writer and separate transactions. The worker wakes on notification. Each transaction has a limit of 128 changes and 1 MiB of encoded events. One larger event uses its own transaction. The worker combines changes for the same sequence. A later admission retries pending changes after a failure.
 - An audit commit inserts only new events. It does not write stored events again. A retried commit writes each event to the same row, so a retry does not duplicate events.
-- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Startup removes the oldest external records before it removes native events, as admission does. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
+- `WANAKU_AUDIT_MAX_RECORDS` sets the audit retention. Wanaku commits replacements before or with retention deletions. If a stop leaves extra rows between commits, startup applies retention again. Startup removes the oldest external records before it removes native events, as admission does. If two rows have the same source event identity, startup keeps only the newer row. Admission does not guarantee a durable write. Semantic retry keys expire when their events leave retention. Check audit health for failures and drops.
 - Audit queries use in-memory indexes for event ID, operation, and time. Wanaku rebuilds these indexes from retained rows at startup.
 
 ### Recovery and failures

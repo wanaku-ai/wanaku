@@ -1,7 +1,7 @@
 mod forward_publication;
 mod transaction;
 mod virtual_namespaces;
-pub use transaction::{CommitError, RegistryTransaction};
+pub use transaction::RegistryTransaction;
 
 use forward_publication::ForwardChanges;
 pub use forward_publication::{
@@ -118,7 +118,8 @@ pub struct RuntimeRegistry {
     persistence: Option<PersistenceCoordinator>,
     persistence_lock: Arc<Mutex<()>>,
     namespace_lock: Arc<Mutex<ForwardChanges>>,
-    generation: Arc<AtomicU64>,
+    /// Set by every write. A transaction without writes skips its commit.
+    changed: Arc<AtomicBool>,
     staged: bool,
     inject_request_id: Arc<AtomicBool>,
 }
@@ -149,7 +150,7 @@ impl RuntimeRegistry {
             persistence: None,
             persistence_lock: Arc::new(Mutex::new(())),
             namespace_lock: Arc::new(Mutex::new(ForwardChanges::default())),
-            generation: Arc::new(AtomicU64::new(0)),
+            changed: Arc::new(AtomicBool::new(false)),
             staged: false,
             inject_request_id: Arc::new(AtomicBool::new(false)),
         }
@@ -657,7 +658,7 @@ impl RuntimeRegistry {
     }
 
     fn persist_locked(&self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.changed.store(true, Ordering::Relaxed);
         if let Some(persistence) = &self.persistence {
             let snapshot = self.snapshot();
             if let Err(error) = persistence.enqueue(snapshot) {
@@ -1484,7 +1485,7 @@ impl RuntimeRegistry {
         binding.cache_generation = next_binding_generation()?;
         let _persistence_guard = self.lock_persistence();
         self.enqueue_binding_change(&binding.id, Some(&binding))?;
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.changed.store(true, Ordering::Relaxed);
         changes.bindings.remove(&binding.id);
         self.bindings.insert(binding.id.clone(), binding.clone());
         Ok(binding)
@@ -1498,7 +1499,7 @@ impl RuntimeRegistry {
         }
         let _persistence_guard = self.lock_persistence();
         self.enqueue_binding_change(id, None)?;
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.changed.store(true, Ordering::Relaxed);
         self.bindings.remove(id);
         changes.bindings.remove(id);
         Ok(true)
@@ -2759,22 +2760,19 @@ mod tests {
     }
 
     #[test]
-    fn failed_commit_keeps_the_old_inventory_and_admission() -> Result<(), CommitError> {
+    fn failed_commit_keeps_the_old_inventory_and_admission() -> Result<(), &'static str> {
         let registry = RuntimeRegistry::with_persistence(Arc::new(FailingBackend));
         registry.register_forward(sample_forward("owner", None));
         registry.register_tool(owned_tool("echo", "default", "owner"));
         let admission = registry
             .resolve_tool("default", "echo")
             .and_then(|(_, forward)| forward)
-            .ok_or(CommitError::Conflict)?
+            .ok_or("missing owner")?
             .admission;
         let transaction = registry.begin_transaction();
         assert!(transaction.registry().remove_forward("owner"));
         assert!(admission.admit().is_ok());
-        assert!(matches!(
-            transaction.commit(),
-            Err(CommitError::Unavailable)
-        ));
+        assert!(transaction.commit().is_err());
         assert!(registry.resolve_tool("default", "echo").is_some());
         assert!(admission.admit().is_ok());
         assert!(registry.persistence_status().last_error.is_some());
@@ -2793,31 +2791,73 @@ mod tests {
     }
 
     #[test]
-    fn transaction_rechecks_generation_and_publishes_after_save()
+    fn transaction_serializes_writers_and_publishes_after_save()
     -> Result<(), Box<dyn std::error::Error>> {
         let (backend, waiting, release) = blocking_backend();
-        let registry = RuntimeRegistry::with_persistence(backend.clone());
-        let first = registry.begin_transaction();
-        let stale = registry.begin_transaction();
-        first
-            .registry()
-            .register_forward(sample_forward("owner", None));
-        first
-            .registry()
-            .register_tool(owned_tool("echo", "default", "owner"));
-        stale.registry().register_tool(sample_tool());
-        let writer = std::thread::Builder::new().spawn(move || first.commit())?;
+        let registry = RuntimeRegistry::with_persistence(backend);
+        let live = registry.clone();
+        let first = std::thread::Builder::new().spawn(move || {
+            let transaction = live.begin_transaction();
+            let staged = transaction.registry();
+            staged.register_forward(sample_forward("owner", None));
+            staged.register_tool(owned_tool("echo", "default", "owner"));
+            transaction.commit()
+        })?;
         waiting.recv_timeout(Duration::from_secs(5))?;
         let before = registry.forward_inventory_snapshot();
         assert!(before.tools.is_empty() && before.forwards.is_empty());
+        // This write starts during the save. It must neither fail nor be lost.
+        let live = registry.clone();
+        let second = std::thread::Builder::new().spawn(move || {
+            let transaction = live.begin_transaction();
+            transaction.registry().register_tool(sample_tool());
+            transaction.commit()
+        })?;
         release.send(())?;
-        writer.join().map_err(|_| "writer failed")??;
-        assert!(matches!(stale.commit(), Err(CommitError::Conflict)));
-        let after = registry.forward_inventory_snapshot();
-        assert_eq!(after.forwards.len(), 1);
-        assert_eq!(after.tools.len(), 1);
-        assert_eq!(after.tools[0].name, "echo");
-        assert_eq!(backend.calls.load(Ordering::SeqCst), 1);
+        first.join().map_err(|_| "first writer failed")??;
+        second.join().map_err(|_| "second writer failed")??;
+        assert!(registry.get_tool("default", "echo").is_some());
+        assert!(registry.get_tool("default", &sample_tool().name).is_some());
+        assert!(registry.get_forward("owner").is_some());
+        Ok(())
+    }
+
+    fn failed_probe(
+        registry: &RuntimeRegistry,
+        request: ForwardDiscoveryRequest,
+    ) -> Result<PublishedForwardUpdate, ForwardPublicationError> {
+        registry.publish_forward_discovery(request, Err("unreachable".to_owned()))
+    }
+
+    #[test]
+    fn transaction_invalidates_only_the_probes_it_affects() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let registry = RuntimeRegistry::new();
+        for name in ["changed", "unrelated"] {
+            registry.register_forward(sample_forward(name, None));
+        }
+        let changed = registry.begin_forward_refresh("changed").ok_or("probe")?;
+        let unrelated = registry.begin_forward_refresh("unrelated").ok_or("probe")?;
+        let transaction = registry.begin_transaction();
+        transaction
+            .registry()
+            .try_register_namespace(NamespaceEntry {
+                members: None,
+                name: "new".to_owned(),
+                labels: HashMap::new(),
+                auth_required: None,
+                audience: None,
+            })?;
+        transaction
+            .registry()
+            .register_forward(sample_forward("changed", Some("new")));
+        transaction.commit()?;
+
+        assert!(failed_probe(&registry, unrelated).is_ok());
+        assert!(matches!(
+            failed_probe(&registry, changed),
+            Err(ForwardPublicationError::Stale(_))
+        ));
         Ok(())
     }
 

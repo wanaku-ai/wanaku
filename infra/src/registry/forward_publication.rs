@@ -221,7 +221,7 @@ impl RuntimeRegistry {
 
 /// Track tokens for live discovery requests.
 /// Remove a discovery token on mutation, including changes that restore identical values.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct ForwardChanges {
     pub(super) forwards: HashMap<String, Weak<()>>,
     pub(super) bindings: HashMap<String, Weak<()>>,

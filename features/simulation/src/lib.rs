@@ -259,6 +259,14 @@ impl Feature for SimulationFeature {
     fn pipeline_extensions(&self) -> Vec<Box<dyn PipelineExtension>> {
         Vec::new()
     }
+    // Simulations have their own job limit and do not change management state.
+    fn bypasses_write_limit(&self, method: &str, path: &str) -> bool {
+        !matches!(
+            routes::resolve(method, path),
+            routes::SimulationRoute::NotFound
+        )
+    }
+
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         use routes::SimulationRoute;
         let (operation, result) = match routes::resolve(ctx.method, ctx.path) {

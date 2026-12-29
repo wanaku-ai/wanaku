@@ -68,6 +68,10 @@ The `Feature` trait does not provide a shutdown hook. Implement `Drop` when the 
 
 The server loads feature configuration before it starts listeners. It calls `Feature::validate_startup` after YAML and environment configuration. The default implementation returns success. A feature can return an error to stop startup when its required configuration is invalid.
 
+## Management write limit
+
+The server limits concurrent management writes and runs them on blocking tasks. This limit applies to each `POST`, `PUT`, `PATCH`, and `DELETE` route by default. Return `true` from `Feature::bypasses_write_limit` for a route that does not block the thread and does not change management state, for example a proxy route.
+
 ## Disable a feature
 
 To disable a feature:

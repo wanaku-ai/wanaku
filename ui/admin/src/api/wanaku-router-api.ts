@@ -1236,11 +1236,6 @@ export type deleteBindingResponse404 = {
   status: 404;
 };
 
-export type deleteBindingResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type deleteBindingResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -1251,7 +1246,6 @@ export type deleteBindingResponseSuccess = deleteBindingResponse200 & {
 };
 export type deleteBindingResponseError = (
   | deleteBindingResponse404
-  | deleteBindingResponse409
   | deleteBindingResponse503
 ) & {
   headers: Headers;
@@ -2398,11 +2392,6 @@ export type updateNamespaceResponse400 = {
   status: 400;
 };
 
-export type updateNamespaceResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type updateNamespaceResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -2413,7 +2402,6 @@ export type updateNamespaceResponseSuccess = updateNamespaceResponse200 & {
 };
 export type updateNamespaceResponseError = (
   | updateNamespaceResponse400
-  | updateNamespaceResponse409
   | updateNamespaceResponse503
 ) & {
   headers: Headers;
@@ -3223,11 +3211,6 @@ export type deletePromptResponse404 = {
   status: 404;
 };
 
-export type deletePromptResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type deletePromptResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3238,7 +3221,6 @@ export type deletePromptResponseSuccess = deletePromptResponse200 & {
 };
 export type deletePromptResponseError = (
   | deletePromptResponse404
-  | deletePromptResponse409
   | deletePromptResponse503
 ) & {
   headers: Headers;
@@ -3288,11 +3270,6 @@ export type disablePromptResponse404 = {
   status: 404;
 };
 
-export type disablePromptResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type disablePromptResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3303,7 +3280,6 @@ export type disablePromptResponseSuccess = disablePromptResponse200 & {
 };
 export type disablePromptResponseError = (
   | disablePromptResponse404
-  | disablePromptResponse409
   | disablePromptResponse503
 ) & {
   headers: Headers;
@@ -3353,11 +3329,6 @@ export type enablePromptResponse404 = {
   status: 404;
 };
 
-export type enablePromptResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type enablePromptResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3368,7 +3339,6 @@ export type enablePromptResponseSuccess = enablePromptResponse200 & {
 };
 export type enablePromptResponseError = (
   | enablePromptResponse404
-  | enablePromptResponse409
   | enablePromptResponse503
 ) & {
   headers: Headers;
@@ -3489,11 +3459,6 @@ export type deleteResourceResponse404 = {
   status: 404;
 };
 
-export type deleteResourceResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type deleteResourceResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3504,7 +3469,6 @@ export type deleteResourceResponseSuccess = deleteResourceResponse200 & {
 };
 export type deleteResourceResponseError = (
   | deleteResourceResponse404
-  | deleteResourceResponse409
   | deleteResourceResponse503
 ) & {
   headers: Headers;
@@ -3557,11 +3521,6 @@ export type disableResourceResponse404 = {
   status: 404;
 };
 
-export type disableResourceResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type disableResourceResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3572,7 +3531,6 @@ export type disableResourceResponseSuccess = disableResourceResponse200 & {
 };
 export type disableResourceResponseError = (
   | disableResourceResponse404
-  | disableResourceResponse409
   | disableResourceResponse503
 ) & {
   headers: Headers;
@@ -3625,11 +3583,6 @@ export type enableResourceResponse404 = {
   status: 404;
 };
 
-export type enableResourceResponse409 = {
-  data: ManagementErrorResponse;
-  status: 409;
-};
-
 export type enableResourceResponse503 = {
   data: ManagementErrorResponse;
   status: 503;
@@ -3640,7 +3593,6 @@ export type enableResourceResponseSuccess = enableResourceResponse200 & {
 };
 export type enableResourceResponseError = (
   | enableResourceResponse404
-  | enableResourceResponse409
   | enableResourceResponse503
 ) & {
   headers: Headers;

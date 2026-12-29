@@ -589,7 +589,7 @@ The API uses these status codes:
 - `429 Too Many Requests`: All simulation permits are in use, or the external audit capacity is full.
 - `500 Internal Server Error`: The server could not complete the request.
 - `502 Bad Gateway`: A plugin catalog, a plugin archive download, or a plugin service request failed.
-- `503 Service Unavailable`: The audit store or the simulation store is not available.
+- `503 Service Unavailable`: The audit store, the simulation store, or the registry storage is not available, or 16 management writes are in progress.
 
 Plugin file and proxy routes can return other status codes from file handling or the upstream service.
 

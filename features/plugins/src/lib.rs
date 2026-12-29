@@ -228,6 +228,14 @@ impl Feature for PluginsFeature {
         vec![]
     }
 
+    // A proxied call lasts as long as its upstream service takes to answer.
+    fn bypasses_write_limit(&self, method: &str, path: &str) -> bool {
+        matches!(
+            resolve_plugin_route(method, path),
+            PluginRoute::ProxyService(..)
+        )
+    }
+
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = resolve_plugin_route(ctx.method, ctx.path);
         if route == PluginRoute::NotFound {
@@ -286,6 +294,15 @@ impl Feature for PluginsFeature {
 mod tests {
     use super::PluginsFeature;
     use wanaku_types::feature::Feature;
+
+    #[test]
+    fn only_proxy_routes_bypass_the_write_limit() {
+        let feature = PluginsFeature::new(None);
+        assert!(feature.bypasses_write_limit("POST", "/api/plugins/demo/service/items"));
+        assert!(!feature.bypasses_write_limit("POST", "/api/v1/plugins/install"));
+        assert!(!feature.bypasses_write_limit("PUT", "/api/v1/plugins/demo/config"));
+        assert!(!feature.bypasses_write_limit("POST", "/api/v1/forwards"));
+    }
 
     #[test]
     fn load_yaml_config_registers_plugin_services() {

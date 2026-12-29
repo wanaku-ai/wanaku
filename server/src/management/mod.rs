@@ -35,7 +35,7 @@ use self::handlers::{
     handle_prompt_get, handle_prompt_list, handle_prompt_set_enabled, handle_resource_delete,
     handle_resource_get, handle_resource_list, handle_resource_set_enabled, handle_statistics,
     handle_tool_delete, handle_tool_get, handle_tool_list, handle_tool_set_enabled,
-    namespace_param, replace_requested,
+    namespace_param, registry_unavailable, replace_requested,
 };
 #[cfg(feature = "ui")]
 use self::response::redirect_response;
@@ -88,7 +88,7 @@ impl WanakuManagementService {
     /// The Pingora service and the in-process server tests use this entry
     /// point. It does not serve the embedded admin UI.
     pub async fn dispatch(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
-        if !matches!(ctx.method, "POST" | "PUT" | "PATCH" | "DELETE") {
+        if !self.needs_write_permit(ctx) {
             return self.route(ctx, &self.registry).await;
         }
         let Ok(permit) = self.writers.clone().try_acquire_owned() else {
@@ -116,10 +116,17 @@ impl WanakuManagementService {
         })
     }
 
+    fn needs_write_permit(&self, ctx: &HttpContext<'_>) -> bool {
+        matches!(ctx.method, "POST" | "PUT" | "PATCH" | "DELETE")
+            && !self
+                .features
+                .iter()
+                .any(|feature| feature.bypasses_write_limit(ctx.method, ctx.path))
+    }
+
     fn write(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
-        use wanaku_infra::registry::CommitError;
         let runtime = tokio::runtime::Handle::current();
-        if !registry_route(ctx) {
+        if !registry_write(ctx) {
             return runtime.block_on(self.route(ctx, &self.registry));
         }
         let transaction = self.registry.begin_transaction();
@@ -129,13 +136,7 @@ impl WanakuManagementService {
         }
         match transaction.commit() {
             Ok(()) => response,
-            Err(CommitError::Conflict) => {
-                json_err(StatusCode::CONFLICT, "registry changed during request")
-            }
-            Err(CommitError::Unavailable) => json_err(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "registry persistence unavailable",
-            ),
+            Err(_) => registry_unavailable(),
         }
     }
 
@@ -151,7 +152,10 @@ impl WanakuManagementService {
     }
 }
 
-fn registry_route(ctx: &HttpContext<'_>) -> bool {
+/// Whether the handler only changes the registry, and never waits for external
+/// work. Such a handler runs inside one transaction. Forward create and refresh
+/// contact the upstream first, so they open their own transaction afterwards.
+fn registry_write(ctx: &HttpContext<'_>) -> bool {
     let (method, path) = (ctx.method, ctx.path);
     agents::owns(method, path)
         || !matches!(resolve_tool_route(method, path), ToolRoute::NotFound)
@@ -165,7 +169,7 @@ fn registry_route(ctx: &HttpContext<'_>) -> bool {
             NamespaceRoute::NotFound
         )
         || !matches!(resolve_binding_route(method, path), BindingRoute::NotFound)
-        || !matches!(resolve_forward_route(method, path), ForwardRoute::NotFound)
+        || matches!(resolve_forward_route(method, path), ForwardRoute::Delete(_))
 }
 
 #[async_trait]
@@ -494,6 +498,68 @@ mod dispatch_tests {
         assert!(registry.get_namespace("test-ns").is_some());
         assert!(std::fs::read_to_string(path)?.contains("test-ns"));
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_proxy_calls_do_not_need_a_write_permit() -> Result<(), String> {
+        let plugins = wanaku_feature_plugins::PluginsFeature::new(None);
+        let service = WanakuManagementService::new(
+            RuntimeRegistry::new(),
+            Arc::new(test_broker()),
+            None,
+            vec![Box::new(plugins)],
+        );
+        let headers = http::HeaderMap::new();
+        let _permits = service
+            .writers
+            .try_acquire_many(16)
+            .map_err(|error| error.to_string())?;
+        for (method, path, status) in [
+            // The proxy handler ran: this plugin has no such service.
+            ("POST", "/api/plugins/demo/service/items", 404),
+            ("PUT", "/api/v1/plugins/demo/config", 503),
+        ] {
+            let ctx = HttpContext::new(method, path, None, Some("{}"), &headers);
+            assert_eq!(service.dispatch(&ctx).await.status(), status, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_write_during_discovery_keeps_both_results() {
+        use wanaku_types::registry::{ForwardRegistry, NamespaceRegistry};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let probe = started.clone();
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |_: &Request| {
+                probe.notify_one();
+                ResponseTemplate::new(500).set_delay(std::time::Duration::from_millis(300))
+            })
+            .mount(&upstream)
+            .await;
+        let registry = RuntimeRegistry::new();
+        let service =
+            WanakuManagementService::new(registry.clone(), Arc::new(test_broker()), None, vec![]);
+        let headers = http::HeaderMap::new();
+        let forward = format!(r#"{{"name":"remote","address":"{}/mcp"}}"#, upstream.uri());
+        let create = HttpContext::new("POST", "/api/v1/forwards", None, Some(&forward), &headers);
+        let namespace = Some(r#"{"name":"test-ns"}"#);
+        let write = HttpContext::new("POST", "/api/v1/namespaces", None, namespace, &headers);
+
+        let (created, written) = tokio::join!(service.dispatch(&create), async {
+            started.notified().await;
+            let response = service.dispatch(&write).await;
+            assert!(registry.get_forward("remote").is_none(), "still probing");
+            response
+        });
+
+        assert_eq!(created.status(), 200);
+        assert_eq!(written.status(), 200);
+        assert!(registry.get_forward("remote").is_some());
+        assert!(registry.get_namespace("test-ns").is_some());
     }
 
     #[tokio::test]

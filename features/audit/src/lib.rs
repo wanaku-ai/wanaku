@@ -147,6 +147,11 @@ impl Feature for AuditFeature {
             }),
         ]
     }
+    // Ingestion admits to memory. The audit worker owns the storage writes.
+    fn bypasses_write_limit(&self, method: &str, path: &str) -> bool {
+        routes::resolve(method, path) == routes::AuditRoute::Ingest
+    }
+
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = routes::resolve(ctx.method, ctx.path);
         if route == routes::AuditRoute::NotFound {
@@ -247,6 +252,13 @@ mod tests {
         assert_eq!(response.status(), http::StatusCode::OK);
         let body: serde_json::Value = serde_json::from_slice(response.body()).expect("json body");
         body["data"].clone()
+    }
+
+    #[test]
+    fn only_ingestion_bypasses_the_write_limit() {
+        let feature = feature("audit: {}\n", None);
+        assert!(feature.bypasses_write_limit("POST", "/api/v1/audit/semantic"));
+        assert!(!feature.bypasses_write_limit("POST", "/api/v1/forwards"));
     }
 
     #[test]

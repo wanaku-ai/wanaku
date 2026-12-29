@@ -1,31 +1,32 @@
 //! Management requests can perform several related registry writes. Stage
-//! those writes on a private registry while discovery runs without live locks.
+//! those writes on a private registry, then commit and publish them together.
 
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::{Arc, MutexGuard, PoisonError, atomic::Ordering};
 
 use dashmap::DashMap;
+use wanaku_types::persistence::PersistenceError;
 
-use super::RuntimeRegistry;
+use super::{ForwardChanges, RuntimeRegistry};
 
-pub struct RegistryTransaction {
-    live: RuntimeRegistry,
+/// A staged group of registry writes.
+///
+/// The transaction holds the registry writer lock, so no other write can
+/// conflict with it. Keep it short: run discovery and other external work
+/// before [`RuntimeRegistry::begin_transaction`]. Until the transaction ends,
+/// write only to [`RegistryTransaction::registry`]. A write to the live
+/// registry from the same thread deadlocks.
+pub struct RegistryTransaction<'a> {
+    live: &'a RuntimeRegistry,
+    changes: MutexGuard<'a, ForwardChanges>,
     staged: RuntimeRegistry,
-    generation: u64,
-}
-
-#[derive(Debug, thiserror::Error)]
-pub enum CommitError {
-    #[error("registry changed during the request")]
-    Conflict,
-    #[error("registry persistence unavailable")]
-    Unavailable,
 }
 
 impl RuntimeRegistry {
-    /// Create a private view that includes transient inventory and admission
-    /// identities, which are deliberately absent from the persisted snapshot.
-    pub fn begin_transaction(&self) -> RegistryTransaction {
-        let _guard = self.lock_namespaces();
+    /// Lock out other writers and create a private view. The view includes
+    /// transient inventory, admission identities, and discovery tokens, which
+    /// are deliberately absent from the persisted snapshot.
+    pub fn begin_transaction(&self) -> RegistryTransaction<'_> {
+        let changes = self.lock_namespaces();
         let staged = Self {
             agents: Arc::new((*self.agents).clone()),
             tools: Arc::new((*self.tools).clone()),
@@ -41,53 +42,45 @@ impl RuntimeRegistry {
             self.inject_request_id.load(Ordering::Relaxed),
             Ordering::Relaxed,
         );
+        // Staged writes drop the tokens of the entries they change. Probes of
+        // unrelated forwards stay valid after the commit.
+        *staged.lock_namespaces() = changes.clone();
         RegistryTransaction {
-            live: self.clone(),
+            live: self,
+            changes,
             staged,
-            generation: self.generation.load(Ordering::Relaxed),
         }
     }
 }
 
-impl RegistryTransaction {
+impl RegistryTransaction<'_> {
     #[must_use]
     pub const fn registry(&self) -> &RuntimeRegistry {
         &self.staged
     }
 
-    /// Call on a blocking thread. Hold the writer lock through the commit so
-    /// no later snapshot can supersede this request before its result arrives.
-    /// Readers continue to see the previous view until the short publication.
-    pub fn commit(self) -> Result<(), CommitError> {
+    /// Call on a blocking thread. The writer lock is held through the commit,
+    /// so no later snapshot can supersede this request before its result
+    /// arrives. Readers see the previous view until the short publication.
+    pub fn commit(self) -> Result<(), PersistenceError> {
         let Self {
             live,
+            mut changes,
             staged,
-            generation,
         } = self;
         // A handler can clone its registry. Freeze the staged maps through
         // publication so a retained clone cannot alter the committed result.
         let staged_lock = Arc::clone(&staged.namespace_lock);
-        let _frozen = staged_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if staged.generation.load(Ordering::Relaxed) == 0 {
+        let mut frozen = staged_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !staged.changed.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let mut changes = live.lock_namespaces();
-        if live.generation.load(Ordering::Relaxed) != generation {
-            return Err(CommitError::Conflict);
-        }
         if let Some(persistence) = &live.persistence {
-            persistence
-                .commit(staged.snapshot())
-                .map_err(|_| CommitError::Unavailable)?;
+            persistence.commit(staged.snapshot())?;
         }
 
-        publish(&live, staged);
-        // A discovery that raced a management commit must take fresh inputs.
-        changes.forwards.clear();
-        changes.bindings.clear();
-        live.generation.fetch_add(1, Ordering::Relaxed);
+        publish(live, staged);
+        *changes = std::mem::take(&mut *frozen);
         Ok(())
     }
 }
