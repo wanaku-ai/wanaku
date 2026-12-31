@@ -71,7 +71,8 @@ wasm:  ## Build WASM action modules (safety-review, assembly-filter, opa-allow)
 
 # Minimal wanaku config for development (no forwards, no evaluators needing external services).
 minimal-config:  ## Create minimal wanaku config in temp dir
-	@tmp=$$(mktemp "$(MINIMAL_CONFIG).XXXXXX"); \
+	@set -e; \
+	tmp=$$(mktemp "$(MINIMAL_CONFIG).XXXXXX"); \
 	trap 'rm -f "$$tmp"' EXIT; \
 	printf 'governance:\n  default:\n    mode: enforce\n    no_match: deny\n    on_failure: deny\n    audit_level: basic\n' > "$$tmp"; \
 	mv -f "$$tmp" "$(MINIMAL_CONFIG)"; \
