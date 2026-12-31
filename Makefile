@@ -53,7 +53,7 @@ wasm:  ## Build WASM action modules (safety-review, assembly-filter, opa-allow)
 	fi; \
 	for dir in actions/safety-review actions/assembly-filter actions/opa-allow; do \
 		echo "Building $$dir..."; \
-		(cd $$dir && cargo component build --release); \
+		(cd $$dir && cargo component build --release --locked); \
 	done; \
 	stage=$$(mktemp -d "actions/.dist-stage.XXXXXX"); \
 	trap 'rm -rf "$$stage"' EXIT; \
