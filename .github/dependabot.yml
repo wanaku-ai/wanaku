@@ -24,3 +24,23 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  # Dependabot uses the npm ecosystem for Yarn. Group minor and patch updates
+  # per project so React and React DOM can update together.
+  - package-ecosystem: npm
+    directory: /ui/admin
+    schedule:
+      interval: weekly
+    labels: [dependencies, UI]
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
+
+  - package-ecosystem: npm
+    directory: /tests/e2e/ui
+    schedule:
+      interval: weekly
+    labels: [dependencies, UI, integration-tests]
+    groups:
+      minor-and-patch:
+        update-types: [minor, patch]
