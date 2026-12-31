@@ -63,7 +63,7 @@ wasm:  ## Build WASM action modules (safety-review, assembly-filter, opa-allow)
 	done; \
 	mkdir -p actions/dist; \
 	for file in "$$stage"/*.wasm; do \
-		mv -f "$$file" actions/dist/; \
+		cmp -s "$$file" "actions/dist/$${file##*/}" || mv -f "$$file" actions/dist/; \
 	done; \
 	trap - EXIT; \
 	rm -rf "$$stage"; \
