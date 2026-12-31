@@ -19,3 +19,7 @@ pub(super) fn dispatch(
         AgentRoute::NotFound => return None,
     })
 }
+
+pub(super) fn owns(method: &str, path: &str) -> bool {
+    !matches!(routes::resolve(method, path), routes::AgentRoute::NotFound)
+}

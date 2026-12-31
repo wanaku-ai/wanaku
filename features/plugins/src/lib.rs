@@ -19,7 +19,7 @@ use wanaku_types::feature::{Feature, HttpContext};
 use wanaku_types::http_response::json_err;
 
 use crate::manifest::PluginManifest;
-use crate::persistence::{FilePluginConfigPersistence, PluginConfigPersistence};
+use crate::persistence::PluginConfigPersistence;
 use crate::routes::{PluginRoute, resolve_plugin_route};
 
 /// One entry of the `plugins` section of `wanaku.yaml`.
@@ -70,27 +70,11 @@ impl PluginsFeature {
             None => Vec::new(),
         };
 
-        let persistence = FilePluginConfigPersistence::from_config();
-        let service_map = RwLock::new(HashMap::new());
-
-        // Load persisted service configs
-        if let Some(persist) = &persistence {
-            if let Ok(snapshot) = persist.load() {
-                if let Ok(mut guard) = service_map.write() {
-                    for (plugin_id, services) in snapshot {
-                        for (svc_id, target) in services {
-                            guard.insert((plugin_id.clone(), svc_id), target.target);
-                        }
-                    }
-                }
-            }
-        }
-
         Self {
             plugins_path,
             manifests: RwLock::new(manifests),
-            service_map,
-            persistence,
+            service_map: RwLock::new(HashMap::new()),
+            persistence: None,
             client: reqwest::Client::new(),
             catalog_source: catalog::CatalogSource::from_config(),
         }
@@ -207,11 +191,10 @@ impl PluginsFeature {
         service_id: &str,
         proxy_path: &str,
     ) -> Response<Vec<u8>> {
-        let target = self
-            .service_map
-            .read()
-            .ok()
-            .and_then(|g| g.get(&(plugin_id.to_owned(), service_id.to_owned())).cloned());
+        let target = self.service_map.read().ok().and_then(|g| {
+            g.get(&(plugin_id.to_owned(), service_id.to_owned()))
+                .cloned()
+        });
         match target {
             Some(target_url) => {
                 handlers::handle_proxy_service(
@@ -243,6 +226,14 @@ impl Feature for PluginsFeature {
 
     fn pipeline_extensions(&self) -> Vec<Box<dyn PipelineExtension>> {
         vec![]
+    }
+
+    // A proxied call lasts as long as its upstream service takes to answer.
+    fn bypasses_write_limit(&self, method: &str, path: &str) -> bool {
+        matches!(
+            resolve_plugin_route(method, path),
+            PluginRoute::ProxyService(..)
+        )
     }
 
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
@@ -303,6 +294,15 @@ impl Feature for PluginsFeature {
 mod tests {
     use super::PluginsFeature;
     use wanaku_types::feature::Feature;
+
+    #[test]
+    fn only_proxy_routes_bypass_the_write_limit() {
+        let feature = PluginsFeature::new(None);
+        assert!(feature.bypasses_write_limit("POST", "/api/plugins/demo/service/items"));
+        assert!(!feature.bypasses_write_limit("POST", "/api/v1/plugins/install"));
+        assert!(!feature.bypasses_write_limit("PUT", "/api/v1/plugins/demo/config"));
+        assert!(!feature.bypasses_write_limit("POST", "/api/v1/forwards"));
+    }
 
     #[test]
     fn load_yaml_config_registers_plugin_services() {

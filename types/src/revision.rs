@@ -85,6 +85,7 @@ pub struct RevisionHistory<R> {
     inner: Arc<RwLock<RevisionHistoryInner<R>>>,
 }
 
+#[derive(Clone)]
 struct RevisionHistoryInner<R> {
     revisions: Vec<R>,
     active_id: Option<RevisionId>,
@@ -135,8 +136,21 @@ impl<R: RevisionRecord> RevisionHistory<R> {
         activate: bool,
         build: impl FnOnce(RevisionId) -> Result<R, E>,
     ) -> Result<R, RevisionHistoryError<E>> {
-        let mut guard = self.inner.write().map_err(|_| RevisionHistoryError::Lock)?;
-        check_concurrency(&guard, expected)?;
+        self.commit_with(expected, activate, build, |_| Ok(()))
+    }
+
+    /// Hold the history lock until the candidate is durable. A failed save
+    /// leaves the active pointer, history and next ID unchanged.
+    pub fn commit_with<E>(
+        &self,
+        expected: Option<RevisionId>,
+        activate: bool,
+        build: impl FnOnce(RevisionId) -> Result<R, E>,
+        save: impl FnOnce(&RevisionSnapshot<R>) -> Result<(), E>,
+    ) -> Result<R, RevisionHistoryError<E>> {
+        let mut current = self.inner.write().map_err(|_| RevisionHistoryError::Lock)?;
+        check_concurrency(&current, expected)?;
+        let mut guard = current.clone();
         let id = guard.next_id;
         let mut revision = build(id).map_err(RevisionHistoryError::Build)?;
         revision.metadata_mut().id = id;
@@ -152,6 +166,14 @@ impl<R: RevisionRecord> RevisionHistory<R> {
         }
         guard.revisions.push(revision.clone());
         trim_history(&mut guard);
+        let candidate = RevisionSnapshot {
+            revisions: guard.revisions,
+            active_id: guard.active_id,
+            next_id: guard.next_id,
+        };
+        save(&candidate).map_err(RevisionHistoryError::Build)?;
+        guard.revisions = candidate.revisions;
+        *current = guard;
         Ok(revision)
     }
 
@@ -291,6 +313,25 @@ mod tests {
             },
             value: value.to_owned(),
         }
+    }
+
+    #[test]
+    fn failed_commit_preserves_active_record_and_next_id() {
+        let history = RevisionHistory::new(1);
+        let build_active = |id| Ok::<_, &str>(build(id, "active", true));
+        assert!(history.commit(None, true, build_active).is_ok());
+        let result = history.commit_with(Some(1), true, build_active, |candidate| {
+            assert_eq!(candidate.active_id, Some(2));
+            Err("disk full")
+        });
+        assert!(matches!(
+            result,
+            Err(RevisionHistoryError::Build("disk full"))
+        ));
+        assert_eq!(history.active_revision_id(), Some(1));
+        assert_eq!(history.list_metadata()[0].status, ActivationStatus::Active);
+        assert!(history.commit(Some(1), true, build_active).is_ok());
+        assert_eq!(history.active_revision_id(), Some(2));
     }
 
     #[test]

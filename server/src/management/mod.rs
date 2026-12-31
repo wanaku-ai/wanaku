@@ -35,7 +35,7 @@ use self::handlers::{
     handle_prompt_get, handle_prompt_list, handle_prompt_set_enabled, handle_resource_delete,
     handle_resource_get, handle_resource_list, handle_resource_set_enabled, handle_statistics,
     handle_tool_delete, handle_tool_get, handle_tool_list, handle_tool_set_enabled,
-    namespace_param, replace_requested,
+    namespace_param, registry_unavailable, replace_requested,
 };
 #[cfg(feature = "ui")]
 use self::response::redirect_response;
@@ -47,11 +47,13 @@ use self::routes::{
 };
 use crate::http_response::{json_err, json_ok};
 
+#[derive(Clone)]
 pub struct WanakuManagementService {
+    writers: Arc<tokio::sync::Semaphore>,
     registry: RuntimeRegistry,
     broker: Arc<CredentialBroker>,
     audit_sink: Option<Arc<dyn CredentialAuditSink>>,
-    features: Vec<Box<dyn Feature>>,
+    features: Arc<Vec<Box<dyn Feature>>>,
     #[cfg(feature = "ui")]
     ui_path: Option<std::path::PathBuf>,
 }
@@ -74,7 +76,8 @@ impl WanakuManagementService {
             registry,
             broker,
             audit_sink,
-            features,
+            features: Arc::new(features),
+            writers: Arc::new(tokio::sync::Semaphore::new(16)),
             #[cfg(feature = "ui")]
             ui_path,
         }
@@ -85,15 +88,88 @@ impl WanakuManagementService {
     /// The Pingora service and the in-process server tests use this entry
     /// point. It does not serve the embedded admin UI.
     pub async fn dispatch(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
+        if !self.needs_write_permit(ctx) {
+            return self.route(ctx, &self.registry).await;
+        }
+        let Ok(permit) = self.writers.clone().try_acquire_owned() else {
+            return json_err(StatusCode::SERVICE_UNAVAILABLE, "management writers busy");
+        };
+        let service = self.clone();
+        let method = ctx.method.to_owned();
+        let path = ctx.path.to_owned();
+        let query = ctx.query.map(str::to_owned);
+        let body = ctx.body.map(str::to_owned);
+        let headers = ctx.headers.clone();
+        // Feature handlers can use synchronous stores. Keep all mutation
+        // handling off runtime workers, including the registry commit wait.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers);
+            service.write(&ctx)
+        })
+        .await
+        .unwrap_or_else(|_| {
+            json_err(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "management writer unavailable",
+            )
+        })
+    }
+
+    fn needs_write_permit(&self, ctx: &HttpContext<'_>) -> bool {
+        matches!(ctx.method, "POST" | "PUT" | "PATCH" | "DELETE")
+            && !self
+                .features
+                .iter()
+                .any(|feature| feature.bypasses_write_limit(ctx.method, ctx.path))
+    }
+
+    fn write(&self, ctx: &HttpContext<'_>) -> Response<Vec<u8>> {
+        let runtime = tokio::runtime::Handle::current();
+        if !registry_write(ctx) {
+            return runtime.block_on(self.route(ctx, &self.registry));
+        }
+        let transaction = self.registry.begin_transaction();
+        let response = runtime.block_on(self.route(ctx, transaction.registry()));
+        if !response.status().is_success() {
+            return response;
+        }
+        match transaction.commit() {
+            Ok(()) => response,
+            Err(_) => registry_unavailable(),
+        }
+    }
+
+    async fn route(&self, ctx: &HttpContext<'_>, registry: &RuntimeRegistry) -> Response<Vec<u8>> {
         dispatch(
             ctx,
-            &self.registry,
+            registry,
             &self.broker,
             self.audit_sink.as_deref(),
             &self.features,
         )
         .await
     }
+}
+
+/// Whether the handler only changes the registry, and never waits for external
+/// work. Such a handler runs inside one transaction. Forward create and refresh
+/// contact the upstream first, so they open their own transaction afterwards.
+fn registry_write(ctx: &HttpContext<'_>) -> bool {
+    let (method, path) = (ctx.method, ctx.path);
+    agents::owns(method, path)
+        || !matches!(resolve_tool_route(method, path), ToolRoute::NotFound)
+        || !matches!(
+            resolve_resource_route(method, path),
+            ResourceRoute::NotFound
+        )
+        || !matches!(resolve_prompt_route(method, path), PromptRoute::NotFound)
+        || !matches!(
+            resolve_namespace_route(method, path),
+            NamespaceRoute::NotFound
+        )
+        || !matches!(resolve_binding_route(method, path), BindingRoute::NotFound)
+        || matches!(resolve_forward_route(method, path), ForwardRoute::Delete(_))
 }
 
 #[async_trait]
@@ -372,6 +448,118 @@ mod dispatch_tests {
         let resp = dispatch(&ctx, &registry, &test_broker(), None, features).await;
 
         assert_eq!(resp.status(), 404);
+    }
+
+    async fn check_writer_limit(
+        service: &WanakuManagementService,
+        ctx: &HttpContext<'_>,
+    ) -> std::io::Result<()> {
+        let permits = service
+            .writers
+            .try_acquire_many(16)
+            .map_err(std::io::Error::other)?;
+        assert_eq!(
+            service.dispatch(ctx).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(service.registry.persistence_status().last_error.is_none());
+        drop(permits);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn management_rejects_full_queue_and_failed_commit_before_publication()
+    -> std::io::Result<()> {
+        use wanaku_infra::persistence::FilePersistence;
+        use wanaku_types::registry::NamespaceRegistry;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("registry.json");
+        std::fs::create_dir(&path)?;
+        let registry = RuntimeRegistry::with_persistence(Arc::new(FilePersistence::new(&path)));
+        let service =
+            WanakuManagementService::new(registry.clone(), Arc::new(test_broker()), None, vec![]);
+        let headers = http::HeaderMap::new();
+        let ctx = HttpContext::new(
+            "POST",
+            "/api/v1/namespaces",
+            None,
+            Some(r#"{"name":"test-ns"}"#),
+            &headers,
+        );
+        check_writer_limit(&service, &ctx).await?;
+        assert_eq!(
+            service.dispatch(&ctx).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(registry.persistence_status().last_error.is_some());
+        assert!(registry.get_namespace("test-ns").is_none());
+        std::fs::remove_dir(&path)?;
+        assert_eq!(service.dispatch(&ctx).await.status(), StatusCode::OK);
+        assert!(registry.get_namespace("test-ns").is_some());
+        assert!(std::fs::read_to_string(path)?.contains("test-ns"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plugin_proxy_calls_do_not_need_a_write_permit() -> Result<(), String> {
+        let plugins = wanaku_feature_plugins::PluginsFeature::new(None);
+        let service = WanakuManagementService::new(
+            RuntimeRegistry::new(),
+            Arc::new(test_broker()),
+            None,
+            vec![Box::new(plugins)],
+        );
+        let headers = http::HeaderMap::new();
+        let _permits = service
+            .writers
+            .try_acquire_many(16)
+            .map_err(|error| error.to_string())?;
+        for (method, path, status) in [
+            // The proxy handler ran: this plugin has no such service.
+            ("POST", "/api/plugins/demo/service/items", 404),
+            ("PUT", "/api/v1/plugins/demo/config", 503),
+        ] {
+            let ctx = HttpContext::new(method, path, None, Some("{}"), &headers);
+            assert_eq!(service.dispatch(&ctx).await.status(), status, "{path}");
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn unrelated_write_during_discovery_keeps_both_results() {
+        use wanaku_types::registry::{ForwardRegistry, NamespaceRegistry};
+        use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::any};
+
+        let started = Arc::new(tokio::sync::Notify::new());
+        let probe = started.clone();
+        let upstream = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(move |_: &Request| {
+                probe.notify_one();
+                ResponseTemplate::new(500).set_delay(std::time::Duration::from_millis(300))
+            })
+            .mount(&upstream)
+            .await;
+        let registry = RuntimeRegistry::new();
+        let service =
+            WanakuManagementService::new(registry.clone(), Arc::new(test_broker()), None, vec![]);
+        let headers = http::HeaderMap::new();
+        let forward = format!(r#"{{"name":"remote","address":"{}/mcp"}}"#, upstream.uri());
+        let create = HttpContext::new("POST", "/api/v1/forwards", None, Some(&forward), &headers);
+        let namespace = Some(r#"{"name":"test-ns"}"#);
+        let write = HttpContext::new("POST", "/api/v1/namespaces", None, namespace, &headers);
+
+        let (created, written) = tokio::join!(service.dispatch(&create), async {
+            started.notified().await;
+            let response = service.dispatch(&write).await;
+            assert!(registry.get_forward("remote").is_none(), "still probing");
+            response
+        });
+
+        assert_eq!(created.status(), 200);
+        assert_eq!(written.status(), 200);
+        assert!(registry.get_forward("remote").is_some());
+        assert!(registry.get_namespace("test-ns").is_some());
     }
 
     #[tokio::test]

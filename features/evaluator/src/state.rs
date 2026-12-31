@@ -537,7 +537,7 @@ impl EvaluatorState {
         self.validate_engines(defs)
     }
 
-    /// Hold the snapshot lock during the revision commit; persist after installation.
+    /// Hold the snapshot lock during the revision commit; publish only after persistence succeeds.
     fn commit_snapshot(
         &self,
         mut snapshot: ActiveSnapshot,
@@ -552,7 +552,6 @@ impl EvaluatorState {
         self.update_metrics(&snapshot);
         *active = Arc::new(snapshot);
         drop(active);
-        self.revisions.persist();
         Ok(revision)
     }
 

@@ -35,6 +35,18 @@ Wanaku treats unrecognized values as undeclared. Startup diagnostics include a r
 
 The proxy declaration records the operator's intent. It does not verify proxy reachability, authenticate a request, or grant trust to caller-supplied identity headers. Configure the authentication proxy and network controls separately. See [Authentication](../operate/authentication.md).
 
+## Local persistence
+
+Set `WANAKU_PERSIST_PATH` to a writable local directory. The default is `$HOME/.wanaku/server`.
+
+| `WANAKU_PERSIST_BACKEND` | Storage |
+|---|---|
+| `file` (default) | JSON files for compatibility with existing installations |
+| `redb` | Embedded `wanaku.redb` database with immediate commits |
+| `none` | Volatile memory. All runtime changes are lost at restart. |
+
+Set `WANAKU_AUDIT_MAX_RECORDS` to bound the retained audit window. See [Persistence](../operate/persistence.md) for scope and recovery. [Import existing JSON data](../operate/import-redb.md) before you start a new database.
+
 ## Development (Local Machine)
 
 ```bash

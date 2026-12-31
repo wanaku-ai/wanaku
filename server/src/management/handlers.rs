@@ -453,10 +453,10 @@ pub(super) async fn handle_forward_create(
         Err(error) => return forward_publication_error(&error),
     };
     let prepared = prepare_forward_update(broker, audit_sink, request).await;
-    let PublishedForwardUpdate { forward, counts } = match apply_forward_update(registry, prepared)
+    let PublishedForwardUpdate { forward, counts } = match commit_forward_update(registry, prepared)
     {
         Ok(published) => published,
-        Err(error) => return forward_publication_error(&error),
+        Err(response) => return response,
     };
     info!(forward = %forward.name, "registered forward via management API");
 
@@ -562,14 +562,36 @@ pub(super) async fn handle_forward_refresh(
     // discovery keeps the previous capability set and marks the forward
     // unavailable.
     let prepared = prepare_forward_update(broker, audit_sink, request).await;
-    let counts = match apply_forward_update(registry, prepared) {
+    let counts = match commit_forward_update(registry, prepared) {
         Ok(published) => published.counts,
-        Err(error) => return forward_publication_error(&error),
+        Err(response) => return response,
     };
 
     info!(forward = %name, tools_discovered = counts.tools, resources_discovered = counts.resources, prompts_discovered = counts.prompts, "refreshed forward");
     json_ok(
         &serde_json::json!({"refreshed": name, "tools_discovered": counts.tools, "resources_discovered": counts.resources, "prompts_discovered": counts.prompts}),
+    )
+}
+
+/// Publish a finished discovery and wait until the registry stored it.
+///
+/// Call on a blocking thread. The transaction starts after the discovery, so
+/// writes to other entries during the discovery do not affect the result.
+fn commit_forward_update(
+    registry: &RuntimeRegistry,
+    prepared: PreparedForwardUpdate,
+) -> Result<PublishedForwardUpdate, Response<Vec<u8>>> {
+    let transaction = registry.begin_transaction();
+    let published = apply_forward_update(transaction.registry(), prepared)
+        .map_err(|error| forward_publication_error(&error))?;
+    transaction.commit().map_err(|_| registry_unavailable())?;
+    Ok(published)
+}
+
+pub(super) fn registry_unavailable() -> Response<Vec<u8>> {
+    json_err(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "registry persistence unavailable",
     )
 }
 

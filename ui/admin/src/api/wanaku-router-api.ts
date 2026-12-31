@@ -178,6 +178,11 @@ export type updateActionPolicyResponse422 = {
   status: 422;
 };
 
+export type updateActionPolicyResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updateActionPolicyResponseSuccess =
   updateActionPolicyResponse200 & {
     headers: Headers;
@@ -186,6 +191,7 @@ export type updateActionPolicyResponseError = (
   | updateActionPolicyResponse400
   | updateActionPolicyResponse409
   | updateActionPolicyResponse422
+  | updateActionPolicyResponse503
 ) & {
   headers: Headers;
 };
@@ -366,6 +372,11 @@ export type activateActionPolicyRevisionResponse422 = {
   status: 422;
 };
 
+export type activateActionPolicyRevisionResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type activateActionPolicyRevisionResponseSuccess =
   activateActionPolicyRevisionResponse200 & {
     headers: Headers;
@@ -375,6 +386,7 @@ export type activateActionPolicyRevisionResponseError = (
   | activateActionPolicyRevisionResponse404
   | activateActionPolicyRevisionResponse409
   | activateActionPolicyRevisionResponse422
+  | activateActionPolicyRevisionResponse503
 ) & {
   headers: Headers;
 };
@@ -508,6 +520,11 @@ export type createAgentResponse409 = {
   status: 409;
 };
 
+export type createAgentResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type createAgentResponseSuccess = createAgentResponse200 & {
   headers: Headers;
 };
@@ -515,6 +532,7 @@ export type createAgentResponseError = (
   | createAgentResponse400
   | createAgentResponse404
   | createAgentResponse409
+  | createAgentResponse503
 ) & {
   headers: Headers;
 };
@@ -631,6 +649,11 @@ export type updateAgentResponse409 = {
   status: 409;
 };
 
+export type updateAgentResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updateAgentResponseSuccess = updateAgentResponse200 & {
   headers: Headers;
 };
@@ -638,6 +661,7 @@ export type updateAgentResponseError = (
   | updateAgentResponse400
   | updateAgentResponse404
   | updateAgentResponse409
+  | updateAgentResponse503
 ) & {
   headers: Headers;
 };
@@ -708,6 +732,11 @@ export type deleteAgentResponse409 = {
   status: 409;
 };
 
+export type deleteAgentResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteAgentResponseSuccess = deleteAgentResponse200 & {
   headers: Headers;
 };
@@ -715,6 +744,7 @@ export type deleteAgentResponseError = (
   | deleteAgentResponse400
   | deleteAgentResponse404
   | deleteAgentResponse409
+  | deleteAgentResponse503
 ) & {
   headers: Headers;
 };
@@ -1398,6 +1428,11 @@ export type updateEvaluatorsResponse422 = {
   status: 422;
 };
 
+export type updateEvaluatorsResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updateEvaluatorsResponseSuccess = updateEvaluatorsResponse200 & {
   headers: Headers;
 };
@@ -1405,6 +1440,7 @@ export type updateEvaluatorsResponseError = (
   | updateEvaluatorsResponse400
   | updateEvaluatorsResponse409
   | updateEvaluatorsResponse422
+  | updateEvaluatorsResponse503
 ) & {
   headers: Headers;
 };
@@ -1518,14 +1554,21 @@ export type updatePatronusDownloadsResponse400 = {
   status: 400;
 };
 
+export type updatePatronusDownloadsResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updatePatronusDownloadsResponseSuccess =
   updatePatronusDownloadsResponse200 & {
     headers: Headers;
   };
-export type updatePatronusDownloadsResponseError =
-  updatePatronusDownloadsResponse400 & {
-    headers: Headers;
-  };
+export type updatePatronusDownloadsResponseError = (
+  | updatePatronusDownloadsResponse400
+  | updatePatronusDownloadsResponse503
+) & {
+  headers: Headers;
+};
 
 export type updatePatronusDownloadsResponse =
   | updatePatronusDownloadsResponseSuccess
@@ -1604,6 +1647,11 @@ export type installPatronusModelResponse502 = {
   status: 502;
 };
 
+export type installPatronusModelResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type installPatronusModelResponseSuccess =
   installPatronusModelResponse200 & {
     headers: Headers;
@@ -1614,6 +1662,7 @@ export type installPatronusModelResponseError = (
   | installPatronusModelResponse409
   | installPatronusModelResponse500
   | installPatronusModelResponse502
+  | installPatronusModelResponse503
 ) & {
   headers: Headers;
 };
@@ -1771,6 +1820,11 @@ export type activateEvaluatorRevisionResponse422 = {
   status: 422;
 };
 
+export type activateEvaluatorRevisionResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type activateEvaluatorRevisionResponseSuccess =
   activateEvaluatorRevisionResponse200 & {
     headers: Headers;
@@ -1780,6 +1834,7 @@ export type activateEvaluatorRevisionResponseError = (
   | activateEvaluatorRevisionResponse404
   | activateEvaluatorRevisionResponse409
   | activateEvaluatorRevisionResponse422
+  | activateEvaluatorRevisionResponse503
 ) & {
   headers: Headers;
 };
@@ -1915,6 +1970,11 @@ export type createForwardResponse502 = {
   status: 502;
 };
 
+export type createForwardResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type createForwardResponseSuccess = createForwardResponse200 & {
   headers: Headers;
 };
@@ -1922,6 +1982,7 @@ export type createForwardResponseError = (
   | createForwardResponse400
   | createForwardResponse409
   | createForwardResponse502
+  | createForwardResponse503
 ) & {
   headers: Headers;
 };
@@ -2033,12 +2094,18 @@ export type deleteForwardResponse409 = {
   status: 409;
 };
 
+export type deleteForwardResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteForwardResponseSuccess = deleteForwardResponse200 & {
   headers: Headers;
 };
 export type deleteForwardResponseError = (
   | deleteForwardResponse404
   | deleteForwardResponse409
+  | deleteForwardResponse503
 ) & {
   headers: Headers;
 };
@@ -2079,12 +2146,18 @@ export type refreshForwardResponse409 = {
   status: 409;
 };
 
+export type refreshForwardResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type refreshForwardResponseSuccess = refreshForwardResponse200 & {
   headers: Headers;
 };
 export type refreshForwardResponseError = (
   | refreshForwardResponse404
   | refreshForwardResponse409
+  | refreshForwardResponse503
 ) & {
   headers: Headers;
 };
@@ -2214,12 +2287,18 @@ export type createNamespaceResponse409 = {
   status: 409;
 };
 
+export type createNamespaceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type createNamespaceResponseSuccess = createNamespaceResponse200 & {
   headers: Headers;
 };
 export type createNamespaceResponseError = (
   | createNamespaceResponse400
   | createNamespaceResponse409
+  | createNamespaceResponse503
 ) & {
   headers: Headers;
 };
@@ -2313,10 +2392,18 @@ export type updateNamespaceResponse400 = {
   status: 400;
 };
 
+export type updateNamespaceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type updateNamespaceResponseSuccess = updateNamespaceResponse200 & {
   headers: Headers;
 };
-export type updateNamespaceResponseError = updateNamespaceResponse400 & {
+export type updateNamespaceResponseError = (
+  | updateNamespaceResponse400
+  | updateNamespaceResponse503
+) & {
   headers: Headers;
 };
 
@@ -2383,12 +2470,18 @@ export type deleteNamespaceResponse409 = {
   status: 409;
 };
 
+export type deleteNamespaceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteNamespaceResponseSuccess = deleteNamespaceResponse200 & {
   headers: Headers;
 };
 export type deleteNamespaceResponseError = (
   | deleteNamespaceResponse404
   | deleteNamespaceResponse409
+  | deleteNamespaceResponse503
 ) & {
   headers: Headers;
 };
@@ -2488,6 +2581,11 @@ export type installPluginResponse502 = {
   status: 502;
 };
 
+export type installPluginResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type installPluginResponseSuccess = installPluginResponse200 & {
   headers: Headers;
 };
@@ -2495,6 +2593,7 @@ export type installPluginResponseError = (
   | installPluginResponse400
   | installPluginResponse422
   | installPluginResponse502
+  | installPluginResponse503
 ) & {
   headers: Headers;
 };
@@ -2558,12 +2657,18 @@ export type configurePluginResponse500 = {
   status: 500;
 };
 
+export type configurePluginResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type configurePluginResponseSuccess = configurePluginResponse200 & {
   headers: Headers;
 };
 export type configurePluginResponseError = (
   | configurePluginResponse400
   | configurePluginResponse500
+  | configurePluginResponse503
 ) & {
   headers: Headers;
 };
@@ -3106,10 +3211,18 @@ export type deletePromptResponse404 = {
   status: 404;
 };
 
+export type deletePromptResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deletePromptResponseSuccess = deletePromptResponse200 & {
   headers: Headers;
 };
-export type deletePromptResponseError = deletePromptResponse404 & {
+export type deletePromptResponseError = (
+  | deletePromptResponse404
+  | deletePromptResponse503
+) & {
   headers: Headers;
 };
 
@@ -3157,10 +3270,18 @@ export type disablePromptResponse404 = {
   status: 404;
 };
 
+export type disablePromptResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type disablePromptResponseSuccess = disablePromptResponse200 & {
   headers: Headers;
 };
-export type disablePromptResponseError = disablePromptResponse404 & {
+export type disablePromptResponseError = (
+  | disablePromptResponse404
+  | disablePromptResponse503
+) & {
   headers: Headers;
 };
 
@@ -3208,10 +3329,18 @@ export type enablePromptResponse404 = {
   status: 404;
 };
 
+export type enablePromptResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type enablePromptResponseSuccess = enablePromptResponse200 & {
   headers: Headers;
 };
-export type enablePromptResponseError = enablePromptResponse404 & {
+export type enablePromptResponseError = (
+  | enablePromptResponse404
+  | enablePromptResponse503
+) & {
   headers: Headers;
 };
 
@@ -3330,10 +3459,18 @@ export type deleteResourceResponse404 = {
   status: 404;
 };
 
+export type deleteResourceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteResourceResponseSuccess = deleteResourceResponse200 & {
   headers: Headers;
 };
-export type deleteResourceResponseError = deleteResourceResponse404 & {
+export type deleteResourceResponseError = (
+  | deleteResourceResponse404
+  | deleteResourceResponse503
+) & {
   headers: Headers;
 };
 
@@ -3384,10 +3521,18 @@ export type disableResourceResponse404 = {
   status: 404;
 };
 
+export type disableResourceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type disableResourceResponseSuccess = disableResourceResponse200 & {
   headers: Headers;
 };
-export type disableResourceResponseError = disableResourceResponse404 & {
+export type disableResourceResponseError = (
+  | disableResourceResponse404
+  | disableResourceResponse503
+) & {
   headers: Headers;
 };
 
@@ -3438,10 +3583,18 @@ export type enableResourceResponse404 = {
   status: 404;
 };
 
+export type enableResourceResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type enableResourceResponseSuccess = enableResourceResponse200 & {
   headers: Headers;
 };
-export type enableResourceResponseError = enableResourceResponse404 & {
+export type enableResourceResponseError = (
+  | enableResourceResponse404
+  | enableResourceResponse503
+) & {
   headers: Headers;
 };
 
@@ -3531,6 +3684,11 @@ export type replaceToolHandlersResponse500 = {
   status: 500;
 };
 
+export type replaceToolHandlersResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type replaceToolHandlersResponseSuccess =
   replaceToolHandlersResponse200 & {
     headers: Headers;
@@ -3538,6 +3696,7 @@ export type replaceToolHandlersResponseSuccess =
 export type replaceToolHandlersResponseError = (
   | replaceToolHandlersResponse400
   | replaceToolHandlersResponse500
+  | replaceToolHandlersResponse503
 ) & {
   headers: Headers;
 };
@@ -3651,12 +3810,18 @@ export type deleteToolHandlerResponse409 = {
   status: 409;
 };
 
+export type deleteToolHandlerResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteToolHandlerResponseSuccess = deleteToolHandlerResponse200 & {
   headers: Headers;
 };
 export type deleteToolHandlerResponseError = (
   | deleteToolHandlerResponse404
   | deleteToolHandlerResponse409
+  | deleteToolHandlerResponse503
 ) & {
   headers: Headers;
 };
@@ -3767,12 +3932,18 @@ export type deleteToolResponse409 = {
   status: 409;
 };
 
+export type deleteToolResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type deleteToolResponseSuccess = deleteToolResponse200 & {
   headers: Headers;
 };
 export type deleteToolResponseError = (
   | deleteToolResponse404
   | deleteToolResponse409
+  | deleteToolResponse503
 ) & {
   headers: Headers;
 };
@@ -3823,12 +3994,18 @@ export type disableToolResponse409 = {
   status: 409;
 };
 
+export type disableToolResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type disableToolResponseSuccess = disableToolResponse200 & {
   headers: Headers;
 };
 export type disableToolResponseError = (
   | disableToolResponse404
   | disableToolResponse409
+  | disableToolResponse503
 ) & {
   headers: Headers;
 };
@@ -3879,12 +4056,18 @@ export type enableToolResponse409 = {
   status: 409;
 };
 
+export type enableToolResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type enableToolResponseSuccess = enableToolResponse200 & {
   headers: Headers;
 };
 export type enableToolResponseError = (
   | enableToolResponse404
   | enableToolResponse409
+  | enableToolResponse503
 ) & {
   headers: Headers;
 };
@@ -3925,10 +4108,21 @@ export type clearTracesResponse200 = {
   status: 200;
 };
 
+export type clearTracesResponse503 = {
+  data: ManagementErrorResponse;
+  status: 503;
+};
+
 export type clearTracesResponseSuccess = clearTracesResponse200 & {
   headers: Headers;
 };
-export type clearTracesResponse = clearTracesResponseSuccess;
+export type clearTracesResponseError = clearTracesResponse503 & {
+  headers: Headers;
+};
+
+export type clearTracesResponse =
+  | clearTracesResponseSuccess
+  | clearTracesResponseError;
 
 export const getClearTracesUrl = () => {
   return `/api/v1/traces`;

@@ -186,7 +186,17 @@ pub struct AuditHealth {
     pub last_error: Option<String>,
 }
 
+/// Append stores accept idempotent batches keyed by sequence. A missing event
+/// deletes that sequence. Values are JSON-encoded audit events. Each batch commits as one unit.
+pub trait AuditAppend: Send + Sync {
+    fn apply(&self, changes: &[(u64, Option<Vec<u8>>)]) -> Result<(), String>;
+}
+
 pub trait AuditPersistence: Send + Sync {
+    fn append_store(&self) -> Option<&dyn AuditAppend> {
+        None
+    }
+
     fn load(&self) -> Result<Vec<AuditEvent>, String>;
     fn save(&self, events: &[AuditEvent]) -> Result<(), String>;
 }

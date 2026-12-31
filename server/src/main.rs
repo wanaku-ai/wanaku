@@ -5,9 +5,11 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
+mod import;
+
 use std::sync::Arc;
 
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use praxis_core::PingoraServerRuntime;
 use praxis_core::config::ProtocolKind;
 use praxis_protocol::Protocol as _;
@@ -15,17 +17,16 @@ use praxis_protocol::http::PingoraHttp;
 use tracing::info;
 
 use wanaku_infra::credentials::{CredentialAuditSink, CredentialBroker};
-use wanaku_infra::persistence::FilePersistence;
-use wanaku_infra::redb_persistence::{RedbAuditPersistence, RedbRegistryPersistence, RedbStore};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
-use wanaku_types::audit::AuditPersistence;
 use wanaku_types::credentials::{EnvResolver, ResolverRegistry};
 use wanaku_types::governance::GovernanceConfig;
-use wanaku_types::persistence::PersistenceBackend;
 
 fn main() {
     let args = ServerArgs::parse();
+    if let Some(Command::Import(args)) = &args.command {
+        return import::run(args).unwrap_or_else(|error| fatal(&error));
+    }
     let env = &wanaku_types::config::ENV;
     let config = wanaku_server::load_config_with_env(args.pipeline_config.as_deref(), env)
         .unwrap_or_else(|e| fatal(&e));
@@ -86,20 +87,8 @@ fn app_resources() -> AppResources {
     // The credential broker holds a shared, single-flight resolution cache. It
     // is built once and shared across startup discovery, every request pipeline,
     // and the management and reconnect services.
-    // The registry and the audit trail share one redb file and its lock.
-    let redb = RedbStore::from_config()
-        .map_err(|error| format!("failed to open the redb persistence database: {error}"))
-        .unwrap_or_else(|e| fatal(&e));
     AppResources {
-        persistence: AppPersistence {
-            tool_handlers: wanaku_types::config::ENV.persist.as_ref().map(|persist| persist.dir.join("tool-handlers.json")),
-            registry: registry_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
-            audit: audit_persistence(redb.as_ref()).unwrap_or_else(|e| fatal(&e)),
-            action_policy:
-                wanaku_feature_action_policy::revision_persistence::FileRevisionPersistence::from_config(),
-            evaluator:
-                wanaku_feature_evaluator::revision_persistence::FileRevisionPersistence::from_config(),
-        },
+        persistence: AppPersistence::from_config().unwrap_or_else(|error| fatal(&error)),
         broker: Arc::new(build_credential_broker()),
     }
 }
@@ -160,40 +149,6 @@ fn setup_management_service(
     register_registry_persistence_service(app.registry, server);
 }
 
-/// Select the registry backend from `WANAKU_PERSIST_BACKEND`. A redb file
-/// that cannot be opened or loaded stops startup, so the server never runs on an empty
-/// registry while durable records exist.
-fn registry_persistence(
-    redb: Option<&RedbStore>,
-) -> Result<Option<Arc<dyn PersistenceBackend>>, String> {
-    if let Some(store) = redb {
-        info!(path = %store.path().display(), "redb registry persistence enabled");
-        let backend = RedbRegistryPersistence::new(store.clone());
-        // Check the stored registry before startup, so an invalid record stops
-        // the server instead of starting it with a registry that cannot save.
-        backend
-            .load()
-            .map_err(|error| format!("failed to load the redb registry: {error}"))?;
-        return Ok(Some(Arc::new(backend)));
-    }
-    Ok(FilePersistence::from_config())
-}
-
-/// Store audit events in the redb file when it is open, else in JSON. Stored
-/// events that cannot be loaded stop startup, as for the registry.
-fn audit_persistence(
-    redb: Option<&RedbStore>,
-) -> Result<Option<Arc<dyn AuditPersistence>>, String> {
-    let Some(store) = redb else {
-        return Ok(wanaku_feature_audit::persistence::FileAuditPersistence::from_config());
-    };
-    let backend = RedbAuditPersistence::new(store.clone());
-    backend
-        .load()
-        .map_err(|error| format!("failed to load the redb audit events: {error}"))?;
-    Ok(Some(Arc::new(backend)))
-}
-
 fn register_registry_persistence_service(
     registry: RuntimeRegistry,
     server: &mut PingoraServerRuntime,
@@ -251,6 +206,9 @@ fn resolve_plugins_path(
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct ServerArgs {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Pipeline configuration file. Uses the embedded configuration when omitted.
     #[arg(long, value_name = "PATH")]
     pipeline_config: Option<String>,
@@ -263,6 +221,12 @@ struct ServerArgs {
     /// Defaults to `<WANAKU_PERSIST_PATH>/plugins` when persistence is enabled.
     #[arg(long, value_name = "PATH")]
     plugins_path: Option<String>,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Import JSON files into a new wanaku.redb while Wanaku is stopped
+    Import(import::ImportArgs),
 }
 
 impl ServerArgs {
@@ -306,10 +270,24 @@ fn fatal(err: &dyn std::fmt::Display) -> ! {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_governance_config, load_wanaku_yaml, resolve_plugins_path};
+    use super::{
+        Command, ServerArgs, load_governance_config, load_wanaku_yaml, resolve_plugins_path,
+    };
+    use clap::Parser as _;
     use std::path::PathBuf;
     use wanaku_types::config::{PersistBackend, PersistEnv};
     use wanaku_types::governance::{AuditLevel, EnforcementMode, FailureBehavior, NoMatchBehavior};
+
+    #[test]
+    fn import_is_an_optional_subcommand() {
+        let parse = |args: &[&str]| ServerArgs::try_parse_from(args).map(|args| args.command);
+        assert!(matches!(parse(&["wanaku-server"]), Ok(None)));
+        assert!(matches!(
+            parse(&["wanaku-server", "import", "/data/registry"]),
+            Ok(Some(Command::Import(_)))
+        ));
+        assert!(parse(&["wanaku-server", "import"]).is_err());
+    }
 
     #[test]
     fn plugins_path_prefers_explicit_value() {
