@@ -41,7 +41,7 @@ wasm:  ## Build WASM action modules (safety-review, assembly-filter, opa-allow)
 	export PATH="$(HOME)/.cargo/bin:$$PATH"; \
 	if ! command -v cargo-component >/dev/null 2>&1; then \
 		echo "ERROR: cargo-component is not installed."; \
-		echo "  Install it with: cargo install cargo-component --locked"; \
+		echo "  Install it with: cargo install cargo-component --version 0.21.1 --locked"; \
 		echo "  See Prerequisites in CONTRIBUTING.md."; \
 		exit 1; \
 	fi; \
