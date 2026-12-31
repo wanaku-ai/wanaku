@@ -73,10 +73,11 @@ jobs:
     concurrency:
       group: integration-tests-pr-${{ github.event.issue.number || needs.resolve-pr.outputs.number }}
       cancel-in-progress: true
-    # Automatic runs (any PR author, including forks) wait for a maintainer to approve the
-    # "integration-tests" environment. Comment-triggered runs are gated by the permission check and use
-    # "integration-dispatch", which holds the same App secrets and allows only the default branch.
-    environment: ${{ github.event_name == 'workflow_run' && 'integration-tests' || 'integration-dispatch' }}
+    # Automatic runs (any PR author, including forks) need no approval. This job never checks out or runs
+    # pull request code, and the wanaku-tests run that builds it gets no secrets and does not write caches
+    # for forks. Comment-triggered runs are gated by the permission check. "integration-dispatch" allows
+    # only the default branch, where workflow_run and issue_comment runs start.
+    environment: integration-dispatch
     steps:
       - name: Check commenter permission
         if: github.event_name == 'issue_comment'

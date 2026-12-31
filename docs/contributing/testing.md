@@ -107,8 +107,9 @@ The [wanaku-tests](https://github.com/wanaku-ai/wanaku-tests) repository has the
 
 The integration tests run in GitHub CI. How you start a run depends on your access to wanaku-ai/wanaku:
 
-- Committers: when a pull request opens, a committer must approve the `integration-tests` environment before the tests run. A committer can also start a run with a `/wanaku-integration-tests` comment on the pull request. Only users with write access can use this command. The results come back as a comment on the pull request.
-- External contributors: fork wanaku-tests and run the `full-integration-test` workflow on your fork, with your Wanaku fork and branch as inputs. The results are on the workflow run page. Read [Run from your own branches](https://github.com/wanaku-ai/wanaku-tests/blob/main/docs/integration-tests/run-in-github-ci.md#run-from-your-own-branches).
+- All pull requests: when a pull request that is not a draft opens or gets new commits, the tests start automatically. No approval is necessary. This also applies to pull requests from forks. The results come back as a comment on the pull request.
+- Committers: start a new run with a `/wanaku-integration-tests` comment on the pull request. Only users with write access can use this command.
+- External contributors: to test before you open a pull request, fork wanaku-tests and run the `full-integration-test` workflow on your fork, with your Wanaku fork and branch as inputs. The results are on the workflow run page. Read [Run from your own branches](https://github.com/wanaku-ai/wanaku-tests/blob/main/docs/integration-tests/run-in-github-ci.md#run-from-your-own-branches).
 
 Read the [wanaku-tests documentation](https://github.com/wanaku-ai/wanaku-tests/blob/main/docs/index.md) to run the tests on your fork or locally, and to write new tests.
 
