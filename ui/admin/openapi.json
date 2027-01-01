@@ -2501,6 +2501,16 @@
                 }
               }
             }
+          },
+          "500": {
+            "description": "Plugin configuration unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
           }
         }
       },

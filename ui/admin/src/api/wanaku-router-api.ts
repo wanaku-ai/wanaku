@@ -2370,10 +2370,21 @@ export type getPluginConfigResponse200 = {
   status: 200;
 };
 
+export type getPluginConfigResponse500 = {
+  data: ManagementErrorResponse;
+  status: 500;
+};
+
 export type getPluginConfigResponseSuccess = getPluginConfigResponse200 & {
   headers: Headers;
 };
-export type getPluginConfigResponse = getPluginConfigResponseSuccess;
+export type getPluginConfigResponseError = getPluginConfigResponse500 & {
+  headers: Headers;
+};
+
+export type getPluginConfigResponse =
+  | getPluginConfigResponseSuccess
+  | getPluginConfigResponseError;
 
 export const getGetPluginConfigUrl = (id: string) => {
   return `/api/v1/plugins/${id}/config`;

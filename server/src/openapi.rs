@@ -770,6 +770,7 @@ const fn install_plugin() {}
     params(("id" = String, Path, description = "Plugin ID")),
     responses(
         (status = 200, description = "Effective plugin service configuration", body = WanakuResponse<PluginConfigResponse>),
+        (status = 500, description = "Plugin configuration unavailable", body = ManagementErrorResponse),
     )
 )]
 const fn get_plugin_config() {}

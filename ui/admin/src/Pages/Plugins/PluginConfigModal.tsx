@@ -50,6 +50,9 @@ export const PluginConfigModal: React.FC<PluginConfigModalProps> = ({
     void getPluginConfig(plugin.id)
       .then((response) => {
         if (cancelled) return;
+        if (response.status !== 200) {
+          throw new Error('Failed to load plugin configuration');
+        }
         // Use a null prototype so service IDs like "__proto__" stay own properties.
         const targets = Object.create(null) as Record<string, string>;
         for (const [svcId, svc] of Object.entries(response.data?.services ?? {})) {
