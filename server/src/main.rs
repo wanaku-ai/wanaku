@@ -138,7 +138,7 @@ fn setup_management_service(
     );
     mgmt_service.add_tcp(mgmt_addr);
     server.server_mut().add_service(mgmt_service);
-    info!(address = %mgmt_addr, "management API enabled");
+    info!("Wanaku admin UI available at http://{}", mgmt_addr);
 
     register_forward_reconnect_service(
         app.registry.clone(),

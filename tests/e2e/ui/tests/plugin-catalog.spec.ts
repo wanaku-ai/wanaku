@@ -68,6 +68,11 @@ test.describe("Plugin Catalog", () => {
       });
     });
     await page.route(`**/api/v1/plugins/${plugin.id}/config`, async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({ json: { data: { services: {} }, error: null } });
+        return;
+      }
+      expect(route.request().method()).toBe("PUT");
       expect(route.request().postDataJSON()).toEqual({
         services: { backend: { target: "http://localhost:9000" } },
       });
@@ -98,6 +103,10 @@ test.describe("Plugin Catalog", () => {
       }),
     );
     await page.route(`**/api/v1/plugins/${plugin.id}/config`, async (route) => {
+      if (route.request().method() === "GET") {
+        await route.fulfill({ json: { data: { services: {} }, error: null } });
+        return;
+      }
       configSaved = true;
       await route.fulfill({ json: { data: {}, error: null } });
     });

@@ -35,6 +35,7 @@ import type {
   GetEvaluatorStatusParams,
   GetInfo200,
   GetPatronusDownloads200,
+  GetPluginConfig200,
   GetPolicyReplay200,
   GetPromptParams,
   GetResourceParams,
@@ -2361,6 +2362,30 @@ export const installPlugin = async (
       options?.headers,
     ),
     body: JSON.stringify(installPluginRequest),
+  });
+};
+
+export type getPluginConfigResponse200 = {
+  data: GetPluginConfig200;
+  status: 200;
+};
+
+export type getPluginConfigResponseSuccess = getPluginConfigResponse200 & {
+  headers: Headers;
+};
+export type getPluginConfigResponse = getPluginConfigResponseSuccess;
+
+export const getGetPluginConfigUrl = (id: string) => {
+  return `/api/v1/plugins/${id}/config`;
+};
+
+export const getPluginConfig = async (
+  id: string,
+  options?: Parameters<typeof customFetch>[1],
+): Promise<getPluginConfigResponse> => {
+  return customFetch<getPluginConfigResponse>(getGetPluginConfigUrl(id), {
+    ...options,
+    method: "GET",
   });
 };
 

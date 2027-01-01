@@ -247,6 +247,9 @@ impl Feature for PluginsFeature {
             }
             PluginRoute::ListPlugins => handlers::handle_list_plugins(&self.manifests),
             PluginRoute::InstallPlugin => self.install(ctx.body).await,
+            PluginRoute::GetPluginConfig(plugin_id) => {
+                handlers::handle_get_plugin_config(&plugin_id, &self.service_map)
+            }
             PluginRoute::ConfigurePlugin(plugin_id) => handlers::handle_configure_plugin(
                 &plugin_id,
                 &self.service_map,
@@ -302,6 +305,56 @@ mod tests {
         assert!(!feature.bypasses_write_limit("POST", "/api/v1/plugins/install"));
         assert!(!feature.bypasses_write_limit("PUT", "/api/v1/plugins/demo/config"));
         assert!(!feature.bypasses_write_limit("POST", "/api/v1/forwards"));
+    }
+
+    #[test]
+    fn effective_plugin_services_merge_yaml_and_persisted_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use crate::api::PluginServiceTarget;
+        use crate::persistence::{FilePluginConfigPersistence, PluginConfigPersistence};
+
+        let dir = tempfile::tempdir()?;
+        let persistence = Arc::new(FilePluginConfigPersistence::new(
+            dir.path().join("plugins-config.json"),
+        ));
+        let snapshot = HashMap::from([(
+            "demo".to_owned(),
+            HashMap::from([(
+                "chat".to_owned(),
+                PluginServiceTarget {
+                    target: "http://persisted:8080".to_owned(),
+                },
+            )]),
+        )]);
+        persistence.save(&snapshot)?;
+        let feature = PluginsFeature::new(None).with_persistence(persistence);
+        let root: serde_yaml::Value = serde_yaml::from_str(
+            r#"
+plugins:
+  - id: demo
+    services:
+      chat:
+        target: "http://yaml:8080"
+      extra:
+        target: "http://extra:8080"
+"#,
+        )?;
+        feature.load_yaml_config(&root);
+
+        let response = crate::handlers::handle_get_plugin_config("demo", &feature.service_map);
+        let body: serde_json::Value = serde_json::from_slice(&response.into_body())?;
+        assert_eq!(
+            body["data"]["services"]["chat"]["target"],
+            "http://persisted:8080"
+        );
+        assert_eq!(
+            body["data"]["services"]["extra"]["target"],
+            "http://extra:8080"
+        );
+        Ok(())
     }
 
     #[test]

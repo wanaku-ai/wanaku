@@ -258,7 +258,7 @@ The backend reads this on startup and registers the mappings.
 
 ### Option 2: Admin UI or Management API
 
-Open **Installed Plugins** in the admin UI and select **Configure** for the plugin. The **Configure Services** dialog sets the target URL of each service. The dialog calls `PUT /api/v1/plugins/{pluginId}/config`:
+Open **Installed Plugins** in the admin UI and select **Configure** for the plugin. The **Configure Services** dialog shows the current target URL of each service. The current targets include mappings from `wanaku.yaml` and saved mappings. The dialog also shows configured services that the plugin manifest does not declare. The dialog reads the current configuration with `GET /api/v1/plugins/{pluginId}/config` and saves it with `PUT /api/v1/plugins/{pluginId}/config`:
 
 ```bash
 curl -X PUT http://localhost:8080/api/v1/plugins/my-plugin/config \

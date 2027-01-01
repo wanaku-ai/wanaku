@@ -1,6 +1,7 @@
 import { useCallback } from 'react';
 import {
   configurePlugin,
+  getPluginConfig,
   installPlugin,
   listPlugins as apiListPlugins,
 } from '../../api/wanaku-router-api';
@@ -22,5 +23,14 @@ export const usePlugins = () => {
     [],
   );
 
-  return { listPlugins, installPlugin: install, configurePlugin: configure };
+  const getConfig = useCallback((id: string, options?: RequestInit) => {
+    return getPluginConfig(id, options);
+  }, []);
+
+  return {
+    listPlugins,
+    installPlugin: install,
+    configurePlugin: configure,
+    getPluginConfig: getConfig,
+  };
 };
