@@ -1447,7 +1447,7 @@ static BINDING_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_binding_generation() -> Result<u64, BindingWriteError> {
     BINDING_GENERATION
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
             current.checked_add(1)
         })
         .map_err(|_| BindingWriteError::GenerationExhausted)

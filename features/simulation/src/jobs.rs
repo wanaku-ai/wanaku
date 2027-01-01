@@ -29,7 +29,7 @@ pub(crate) struct JobStore {
 impl JobStore {
     pub(crate) fn admit(&self, max: usize) -> Result<RunningPermit, &'static str> {
         self.running
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
                 if n < max { Some(n + 1) } else { None }
             })
             .map_err(|_| "replay_concurrency_limit")?;
