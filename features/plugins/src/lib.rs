@@ -17,6 +17,7 @@ use http::{Response, StatusCode};
 use praxis_filter::{FilterRegistry, PipelineExtension};
 use wanaku_types::feature::{Feature, HttpContext};
 use wanaku_types::http_response::json_err;
+use wanaku_types::persistence::PersistenceError;
 
 use crate::manifest::PluginManifest;
 use crate::persistence::PluginConfigPersistence;
@@ -214,6 +215,50 @@ impl PluginsFeature {
             ),
         }
     }
+
+    /// Reload persisted service configuration into the in-memory map.
+    ///
+    /// A failed persistence load is an error: callers must not serve or
+    /// mutate plugin configuration based on an incomplete effective map.
+    fn refresh_effective_config(&self) -> Result<(), PersistenceError> {
+        let Some(persistence) = &self.persistence else {
+            return Ok(());
+        };
+        let snapshot = persistence.load()?;
+        if let Ok(mut guard) = self.service_map.write() {
+            for (plugin_id, services) in snapshot {
+                for (svc_id, target) in services {
+                    guard.insert((plugin_id.clone(), svc_id), target.target);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Ensure persisted service configuration is loaded before serving or
+    /// mutating plugin configuration.
+    fn ensure_effective_config(&self, route: &PluginRoute) -> Option<Response<Vec<u8>>> {
+        if matches!(
+            route,
+            PluginRoute::GetPluginConfig(_) | PluginRoute::ConfigurePlugin(_)
+        ) {
+            if let Err(error) = self.refresh_effective_config() {
+                tracing::warn!(error = %error, "failed to reload plugin configuration");
+                return Some(json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("failed to load plugin configuration: {error}"),
+                ));
+            }
+        }
+        None
+    }
+
+    fn serve_file_route(&self, plugin_id: &str, file_path: &str) -> Response<Vec<u8>> {
+        match &self.plugins_path {
+            Some(p) => handlers::handle_serve_file(p, plugin_id, file_path),
+            None => json_err(StatusCode::NOT_FOUND, "plugins directory not configured"),
+        }
+    }
 }
 
 #[async_trait::async_trait]
@@ -238,8 +283,8 @@ impl Feature for PluginsFeature {
 
     async fn handle_route(&self, ctx: &HttpContext<'_>) -> Option<Response<Vec<u8>>> {
         let route = resolve_plugin_route(ctx.method, ctx.path);
-        if route == PluginRoute::NotFound {
-            return None;
+        if let Some(response) = self.ensure_effective_config(&route) {
+            return Some(response);
         }
         Some(match route {
             PluginRoute::Catalog => {
@@ -256,10 +301,9 @@ impl Feature for PluginsFeature {
                 self.persistence.as_ref(),
                 ctx.body,
             ),
-            PluginRoute::ServeFile(plugin_id, file_path) => match &self.plugins_path {
-                Some(p) => handlers::handle_serve_file(p, &plugin_id, &file_path),
-                None => json_err(StatusCode::NOT_FOUND, "plugins directory not configured"),
-            },
+            PluginRoute::ServeFile(plugin_id, file_path) => {
+                self.serve_file_route(&plugin_id, &file_path)
+            }
             PluginRoute::ProxyService(plugin_id, service_id, proxy_path) => {
                 self.proxy_to_service(ctx, &plugin_id, &service_id, &proxy_path)
                     .await
@@ -307,9 +351,8 @@ mod tests {
         assert!(!feature.bypasses_write_limit("POST", "/api/v1/forwards"));
     }
 
-    #[test]
-    fn effective_plugin_services_merge_yaml_and_persisted_overrides()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn persisted_feature() -> Result<(PluginsFeature, tempfile::TempDir), Box<dyn std::error::Error>>
+    {
         use std::collections::HashMap;
         use std::sync::Arc;
 
@@ -331,7 +374,11 @@ mod tests {
         )]);
         persistence.save(&snapshot)?;
         let feature = PluginsFeature::new(None).with_persistence(persistence);
-        let root: serde_yaml::Value = serde_yaml::from_str(
+        Ok((feature, dir))
+    }
+
+    fn persisted_yaml_root() -> Result<serde_yaml::Value, serde_yaml::Error> {
+        serde_yaml::from_str(
             r#"
 plugins:
   - id: demo
@@ -341,7 +388,14 @@ plugins:
       extra:
         target: "http://extra:8080"
 "#,
-        )?;
+        )
+    }
+
+    #[test]
+    fn effective_plugin_services_merge_yaml_and_persisted_overrides()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (feature, _dir) = persisted_feature()?;
+        let root = persisted_yaml_root()?;
         feature.load_yaml_config(&root);
 
         let response = crate::handlers::handle_get_plugin_config("demo", &feature.service_map);

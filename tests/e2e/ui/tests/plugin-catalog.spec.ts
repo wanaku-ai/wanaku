@@ -1,19 +1,8 @@
 import { test, expect } from "@playwright/test";
 import { PluginCatalogPage } from "../pages/plugin-catalog.page";
+import { catalogPluginData as plugin } from "../helpers/test-data";
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? "http://localhost:8080";
-const plugin = {
-  id: "catalog-test",
-  name: "Catalog Test",
-  version: "1.2.3",
-  description: "A catalog test plugin",
-  publisher: "Wanaku",
-  license: "Apache-2.0",
-  dependencies: [{ id: "base-plugin", version: "1.0" }],
-  requires: { hostApi: "1", services: [{ id: "backend", version: "2.0" }] },
-  url: "https://example.com/catalog-test.zip",
-  metadata: { category: "Test tools" },
-};
 
 test.describe("Plugin Catalog", () => {
   let catalog: PluginCatalogPage;

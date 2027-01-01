@@ -1,17 +1,8 @@
 import { expect, test } from "@playwright/test";
 import { PluginsPage } from "../pages/plugins.page";
+import { pluginData as plugin } from "../helpers/test-data";
 
 const routerUrl = process.env.WANAKU_ROUTER_URL ?? "http://localhost:8080";
-const plugin = {
-  id: "installed-test",
-  name: "Installed Test",
-  version: "1.0.0",
-  entrypoint: "index.js",
-  requires: {
-    hostApi: "1",
-    services: [{ id: "wanaku-backend", version: "1.0" }],
-  },
-};
 
 test.describe("Installed Plugins", () => {
   let plugins: PluginsPage;

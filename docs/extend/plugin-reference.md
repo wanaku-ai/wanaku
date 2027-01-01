@@ -266,7 +266,7 @@ curl -X PUT http://localhost:8080/api/v1/plugins/my-plugin/config \
   -d '{"services": {"customer-api": {"target": "http://customer-service:8080"}}}'
 ```
 
-The new mappings apply immediately. A save replaces all mappings for that plugin. When persistence is on, the server saves the mappings in `<WANAKU_PERSIST_PATH>/plugins-config.json`. At startup, the saved mappings override the `wanaku.yaml` mappings for the same plugin and service.
+The new mappings apply immediately. A save replaces all mappings for that plugin. If another administrator saves a configuration while this dialog is open, the changes of the other administrator are overwritten. When persistence is on, the server saves the mappings in `<WANAKU_PERSIST_PATH>/plugins-config.json`. At startup, the saved mappings override the `wanaku.yaml` mappings for the same plugin and service.
 
 **Key point:** The plugin does not know the backend URL. The platform resolves it. The same plugin can run in development, staging, and production without a code change.
 

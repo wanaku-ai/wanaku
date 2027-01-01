@@ -50,7 +50,8 @@ export const PluginConfigModal: React.FC<PluginConfigModalProps> = ({
     void getPluginConfig(plugin.id)
       .then((response) => {
         if (cancelled) return;
-        const targets: Record<string, string> = {};
+        // Use a null prototype so service IDs like "__proto__" stay own properties.
+        const targets = Object.create(null) as Record<string, string>;
         for (const [svcId, svc] of Object.entries(response.data?.services ?? {})) {
           targets[svcId] = svc.target;
         }
@@ -84,10 +85,12 @@ export const PluginConfigModal: React.FC<PluginConfigModalProps> = ({
   ];
 
   const handleTargetChange = (serviceId: string, value: string) => {
-    setServiceTargets((prev) => ({
-      ...prev,
-      [serviceId]: value,
-    }));
+    setServiceTargets((prev) => {
+      const next = Object.create(null) as Record<string, string>;
+      Object.assign(next, prev);
+      next[serviceId] = value;
+      return next;
+    });
   };
 
   const hasInvalidTarget = Object.values(serviceTargets).some(isTargetInvalid);
