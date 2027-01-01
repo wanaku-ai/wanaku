@@ -497,6 +497,7 @@ mod patronus_download_tests {
     use wanaku_types::feature::{Feature, HttpContext};
 
     const SETTINGS: &str = "/api/v1/evaluators/patronus/downloads";
+    const PROGRESS: &str = "/api/v1/evaluators/patronus/install";
     const INSTALL: &str = "/api/v1/evaluators/patronus/models/wolf-defender/install";
 
     async fn request(
@@ -546,6 +547,18 @@ mod patronus_download_tests {
         assert_setting(&request(&feature, "GET", SETTINGS, None).await, true);
         assert!(feature.state().active_config().revision_id.is_none());
     }
+
+    #[tokio::test]
+    async fn management_reports_idle_install_progress() {
+        let response = request(&EvaluatorFeature::new(), "GET", PROGRESS, None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()[http::header::CACHE_CONTROL], "no-store");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(
+            body["data"],
+            serde_json::json!({"stage": "idle", "downloaded_bytes": 0, "total_bytes": 0})
+        );
+    }
 }
 
 #[cfg(all(test, not(feature = "patronus")))]
@@ -559,6 +572,7 @@ mod patronus_unavailable_tests {
         let headers = HeaderMap::new();
         for (method, path, body) in [
             ("GET", "/api/v1/evaluators/patronus/downloads", None),
+            ("GET", "/api/v1/evaluators/patronus/install", None),
             (
                 "PUT",
                 "/api/v1/evaluators/patronus/downloads",

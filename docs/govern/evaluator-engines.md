@@ -342,10 +342,12 @@ A build without Patronus rejects evaluators that use the `patronus` engine:
 ### Install the model
 
 1. Open the evaluator form in the admin UI. Select **Patronus Protect** and choose the model.
-2. Select **Install model on router**. After installation, the form fills in the model directory.
+2. Select **Install model on router**. The form shows the current stage and the downloaded bytes. After installation, the form fills in the model directory.
 3. Set the processor path and save the evaluator.
 
 The router downloads the pinned files from Hugging Face over HTTPS. It checks the size and SHA-256 digest of each file. It publishes the pair in one directory after both checks pass. A repeat install checks the existing pair and returns its directory. The router handles one install at a time. The download timeout is ten minutes per file.
+
+If you close the form or reload the page, the installation continues. To see its progress again, open the form and select the same model. To read the progress without the admin UI, use the [management API](../reference/management-api.md#evaluators).
 
 To change the live download setting, use **Allow router model downloads** in the Patronus evaluator form. The setting applies to the router process and takes effect immediately. When downloads are disabled, the router rejects new install requests with HTTP `403`. Already admitted downloads can finish. Evaluators can still use provisioned files.
 

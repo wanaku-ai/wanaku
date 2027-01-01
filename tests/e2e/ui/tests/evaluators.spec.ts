@@ -549,4 +549,182 @@ test.describe('Evaluators', () => {
     await expect(submit).toBeEnabled();
   });
 
+  test.describe('Patronus installation progress', () => {
+    const total = 597_503_789;
+    const modelDir = '/models/wolf';
+    let progress: Record<string, unknown> | undefined;
+    let finishInstall: (reply: { status?: number; json: unknown }) => void;
+
+    test.beforeEach(async ({ page }) => {
+      progress = { stage: 'idle', downloaded_bytes: 0, total_bytes: 0 };
+      await mockEvaluators(page, { revisions: [] });
+      await page.route('**/api/v1/evaluators/patronus/downloads', (route) =>
+        route.fulfill({ json: { data: { enabled: true } } }),
+      );
+      await page.route('**/api/v1/evaluators/patronus/install', (route) =>
+        progress
+          ? route.fulfill({ json: { data: progress } })
+          : route.fulfill({ status: 503, json: { error: 'progress unavailable' } }),
+      );
+      const reply = new Promise<{ status?: number; json: unknown }>((resolve) => {
+        finishInstall = resolve;
+      });
+      await page.route('**/api/v1/evaluators/patronus/models/wolf-defender/install', async (route) =>
+        route.fulfill(await reply),
+      );
+    });
+
+    const report = (stage: string, downloaded = 0, model = 'wolf-defender') => {
+      progress = { model, stage, downloaded_bytes: downloaded, total_bytes: total };
+    };
+    const openForm = async () => {
+      await evaluators.goto();
+      await evaluators.clickAddEvaluator();
+      await evaluators.selectEngine('patronus');
+      const modal = evaluators.modal();
+      return {
+        modal,
+        bar: modal.getByRole('progressbar'),
+        directory: modal.getByLabel('Model Directory'),
+        install: modal.getByRole('button', { name: 'Install model on router' }),
+      };
+    };
+
+    test('shows router progress until the installation succeeds', async () => {
+      // A previous result must not end the new installation.
+      report('failed');
+      const { modal, bar, directory, install } = await openForm();
+      await install.click();
+      await expect(modal.getByText('Starting the installation')).toBeVisible();
+
+      report('downloading_model', 241_172_480);
+      await expect(modal.getByText('Downloading the model')).toBeVisible();
+      await expect(modal.getByText('241 MB of 598 MB')).toBeVisible();
+      await expect(bar).toHaveAttribute('aria-valuenow', '241172480');
+      report('downloading_tokenizer', 580_000_000);
+      await expect(modal.getByText('Downloading the tokenizer')).toBeVisible();
+      await expect(modal.getByText('580 MB of 598 MB')).toBeVisible();
+
+      const failedPoll = evaluators.page.waitForResponse((response) => response.status() === 503);
+      progress = undefined;
+      await failedPoll;
+      await expect(modal.getByText('580 MB of 598 MB')).toBeVisible();
+      report('verifying', total);
+      await expect(modal.getByText('Verifying the files')).toBeVisible();
+
+      finishInstall({ json: { data: { model_dir: modelDir } } });
+      await expect(modal.getByText('Model installed')).toBeVisible();
+      await expect(bar).toHaveCount(0);
+      await expect(directory).toHaveValue(modelDir);
+    });
+
+    test('shows only the stage when the router verifies installed files, then the failure', async () => {
+      const { modal, bar, directory, install } = await openForm();
+      await install.click();
+      report('verifying');
+      await expect(modal.getByText('Verifying the files')).toBeVisible();
+      await expect(bar).not.toHaveAttribute('aria-valuenow');
+      await expect(modal.getByText(/MB of/)).toHaveCount(0);
+
+      report('failed');
+      finishInstall({ status: 502, json: { error: 'Patronus installation failed' } });
+      await expect(modal.getByText('Model installation failed')).toBeVisible();
+      await expect(bar).toHaveCount(0);
+      await expect(directory).toHaveValue('');
+      await expect(install).toBeEnabled();
+    });
+
+    test('follows a running installation after the form opens again', async () => {
+      report('downloading_model', 100_000_000);
+      const { modal, bar, directory } = await openForm();
+      await expect(modal.getByText('100 MB of 598 MB')).toBeVisible();
+      await expect(modal.getByRole('button', { name: 'Installing model…' })).toBeDisabled();
+
+      const model = modal.getByLabel('Model', { exact: true });
+      await model.selectOption('tiger-guard');
+      await expect(bar).toHaveCount(0);
+      await model.selectOption('wolf-defender');
+      await expect(modal.getByText('100 MB of 598 MB')).toBeVisible();
+
+      report('succeeded', total);
+      progress = { ...progress, model_dir: modelDir };
+      await expect(modal.getByText('Model installed')).toBeVisible();
+      await expect(directory).toHaveValue(modelDir);
+    });
+
+    test('keeps following the installation when the install request is lost', async () => {
+      const { modal, directory, install } = await openForm();
+      await install.click();
+      report('downloading_model', 100_000_000);
+      await expect(modal.getByText('100 MB of 598 MB')).toBeVisible();
+
+      finishInstall({ status: 504, json: { error: 'gateway timeout' } });
+      report('downloading_model', 200_000_000);
+      await expect(modal.getByText('200 MB of 598 MB')).toBeVisible();
+      await expect(modal.getByText('Model installation failed')).toHaveCount(0);
+
+      await directory.fill('/models/manual');
+      report('failed', 200_000_000);
+      await expect(modal.getByText('Model installation failed')).toBeVisible();
+      await expect(modal.getByText('Check the router logs.')).toBeVisible();
+      await expect(directory).toHaveValue('/models/manual');
+    });
+
+    for (const { outcome, status, body, title } of [
+      { outcome: 'success', status: 200, body: { data: { model_dir: modelDir } }, title: 'Model installed' },
+      { outcome: 'failure', status: 502, body: { error: 'download failed' }, title: 'Model installation failed' },
+    ]) {
+      test(`keeps the install ${outcome} when a progress response arrives right after it`, async ({ page }) => {
+        // Network replies cannot control the order inside one browser task, so replace fetch.
+        await page.addInitScript(
+          ({ status, body, late }) => {
+            const original = window.fetch;
+            const reply = (status: number, text: Promise<string>) => {
+              const response = new Response(null, {
+                status,
+                headers: { 'content-type': 'application/json' },
+              });
+              response.text = () => text;
+              return response;
+            };
+            const install = Promise.withResolvers<string>();
+            const poll = Promise.withResolvers<string>();
+            let installing = false;
+            window.fetch = async (input, init) => {
+              const url = input instanceof Request ? input.url : String(input);
+              if (url.endsWith('/models/wolf-defender/install')) {
+                installing = true;
+                return reply(status, install.promise);
+              }
+              if (!installing || !url.endsWith('/patronus/install')) return original(input, init);
+              window.addEventListener('settle-install', async () => {
+                install.resolve(JSON.stringify(body));
+                // Microtasks run before React renders the install result.
+                for (let tick = 0; tick < 100; tick += 1) await undefined;
+                poll.resolve(JSON.stringify({ data: late }));
+              });
+              // Hold only the poll that is in flight when the install request settles.
+              installing = false;
+              document.documentElement.dataset.pollPending = 'true';
+              return reply(200, poll.promise);
+            };
+          },
+          {
+            status,
+            body,
+            late: { model: 'wolf-defender', stage: 'verifying', downloaded_bytes: total, total_bytes: total },
+          },
+        );
+        const { modal, bar, install } = await openForm();
+        await install.click();
+        await expect(page.locator('html')).toHaveAttribute('data-poll-pending', 'true');
+
+        await page.evaluate(() => window.dispatchEvent(new Event('settle-install')));
+        await expect(modal.getByText(title)).toBeVisible();
+        await expect(bar).toHaveCount(0);
+        await expect(install).toBeEnabled();
+        await expect(modal.getByLabel('Model Directory')).toBeEnabled();
+      });
+    }
+  });
 });

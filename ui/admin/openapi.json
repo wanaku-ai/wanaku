@@ -1546,6 +1546,26 @@
         }
       }
     },
+    "/api/v1/evaluators/patronus/install": {
+      "get": {
+        "tags": [
+          "Evaluators"
+        ],
+        "operationId": "get_patronus_install_progress",
+        "responses": {
+          "200": {
+            "description": "Progress of the current or most recent installation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PatronusInstallProgress"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/evaluators/patronus/models/{model}/install": {
       "post": {
         "tags": [
@@ -5753,6 +5773,50 @@
         },
         "additionalProperties": false
       },
+      "PatronusInstallProgress": {
+        "type": "object",
+        "description": "Progress of the current or most recent Patronus installation on this router.",
+        "required": [
+          "stage",
+          "downloaded_bytes",
+          "total_bytes"
+        ],
+        "properties": {
+          "downloaded_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Bytes downloaded for the model and the tokenizer together. Stays 0 when\nthe router only verifies installed files.",
+            "minimum": 0
+          },
+          "model": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/PatronusModel",
+                "description": "Model of the installation. Absent when the stage is `idle`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "model_dir": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Verified model directory. Present only when the stage is `succeeded`."
+          },
+          "stage": {
+            "$ref": "#/components/schemas/PatronusInstallStage"
+          },
+          "total_bytes": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Size of the model and the tokenizer together.",
+            "minimum": 0
+          }
+        }
+      },
       "PatronusInstallResponse": {
         "type": "object",
         "description": "Router directory containing the verified Patronus artifact pair.",
@@ -5764,6 +5828,18 @@
             "type": "string"
           }
         }
+      },
+      "PatronusInstallStage": {
+        "type": "string",
+        "description": "Step of a Patronus installation. The router verifies each file after its download.",
+        "enum": [
+          "idle",
+          "downloading_model",
+          "downloading_tokenizer",
+          "verifying",
+          "succeeded",
+          "failed"
+        ]
       },
       "PatronusModel": {
         "type": "string",
@@ -8241,6 +8317,61 @@
               }
             },
             "additionalProperties": false
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PatronusInstallProgress": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "description": "Progress of the current or most recent Patronus installation on this router.",
+            "required": [
+              "stage",
+              "downloaded_bytes",
+              "total_bytes"
+            ],
+            "properties": {
+              "downloaded_bytes": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Bytes downloaded for the model and the tokenizer together. Stays 0 when\nthe router only verifies installed files.",
+                "minimum": 0
+              },
+              "model": {
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/PatronusModel",
+                    "description": "Model of the installation. Absent when the stage is `idle`."
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "model_dir": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Verified model directory. Present only when the stage is `succeeded`."
+              },
+              "stage": {
+                "$ref": "#/components/schemas/PatronusInstallStage"
+              },
+              "total_bytes": {
+                "type": "integer",
+                "format": "int64",
+                "description": "Size of the model and the tokenizer together.",
+                "minimum": 0
+              }
+            }
           },
           "error": {
             "type": [

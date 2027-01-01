@@ -11,7 +11,7 @@ import {
   Toggle,
 } from '@carbon/react';
 import { ApiError } from '../../custom-fetch';
-import { installModel, type EvaluatorDef } from '../../hooks/api/use-evaluators';
+import type { EvaluatorDef } from '../../hooks/api/use-evaluators';
 import { stringify } from 'lossless-json';
 import React, { useMemo, useState } from 'react';
 import type {
@@ -23,7 +23,9 @@ import type {
   SystemOneDef,
   SystemOneState,
 } from '../../models';
+import { PatronusInstallStatus } from './PatronusInstallStatus';
 import { usePatronusDownloads } from './use-patronus-downloads';
+import { usePatronusInstall } from './use-patronus-install';
 import { parseResultSchema } from './result-schema';
 
 type EngineType = EvaluationEngine['type'];
@@ -51,10 +53,6 @@ interface EngineDraft {
 
 const stringField = (value: unknown) => (typeof value === 'string' ? value : '');
 
-type InstallStatus = 'installing' | 'installed' | { error: string };
-
-const errorMessage = (error: unknown, fallback: string) =>
-  error instanceof Error ? error.message : fallback;
 const getLlmConfiguration = (evaluator?: EvaluatorDef): LlmDef | undefined =>
   evaluator?.engine?.type === 'llm' ? evaluator.engine : undefined;
 
@@ -272,8 +270,6 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const patronusModelDir = engineDraft?.patronusModelDir ?? patronusConfiguration?.model_dir ?? '';
   const patronusThreshold =
     engineDraft?.patronusThreshold ?? patronusConfiguration?.threshold?.toString() ?? '';
-  const [installStatus, setInstallStatus] = useState<InstallStatus>();
-  const installing = installStatus === 'installing';
   const downloads = usePatronusDownloads(engineType === 'patronus');
   const wasRemoved = Boolean(evaluator && !latestEvaluator);
 
@@ -286,6 +282,14 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
       ...patch,
     }));
   };
+  const install = usePatronusInstall(
+    engineType === 'patronus',
+    patronusModel,
+    (modelDir, requested) => {
+      // Keep a directory that the operator entered when another request installed the model.
+      if (requested || !patronusModelDir.trim()) editEngine({ patronusModelDir: modelDir });
+    },
+  );
 
   const trimmedName = evaluator?.name ?? name.trim();
   const isDuplicate = !evaluator && existingNames.includes(trimmedName);
@@ -297,15 +301,12 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
   const isThresholdValid = threshold === undefined || (threshold >= 0 && threshold <= 1);
 
   const handleInstallModel = async () => {
-    setInstallStatus('installing');
     try {
-      editEngine({ patronusModelDir: await installModel(patronusModel) });
-      setInstallStatus('installed');
+      await install.start();
     } catch (error) {
       if (error instanceof ApiError && error.status === 403) {
         downloads.disable();
       }
-      setInstallStatus({ error: errorMessage(error, 'Installation failed') });
     }
   };
   const llmOperation = engineDraft?.operation ?? llmConfiguration?.operation ?? 'classify';
@@ -393,7 +394,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
 
   const isValid =
     !busy &&
-    !installing &&
+    !install.requested &&
     !wasRemoved &&
     !engineConflict &&
     failure?.kind !== 'conflict' &&
@@ -434,7 +435,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
             inline
             actionButtonLabel="Load latest revision"
             onActionButtonClick={() => {
-              if (!installing) onReloadLatest();
+              if (!install.requested) onReloadLatest();
             }}
           />
         )}
@@ -461,10 +462,10 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 kind="tertiary"
                 size="sm"
                 type="button"
-                disabled={installing}
+                disabled={install.requested}
                 onClick={() => {
                   setEngineDraft(undefined);
-                  setInstallStatus(undefined);
+                  install.reset();
                 }}
               >
                 Use latest engine
@@ -473,7 +474,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
                 kind="tertiary"
                 size="sm"
                 type="button"
-                disabled={installing}
+                disabled={install.requested}
                 onClick={() => editEngine({ baseType: currentEngineType })}
               >
                 Keep my engine edits
@@ -535,7 +536,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
           id="evaluator-engine"
           labelText="Evaluation Engine"
           value={engineType}
-          disabled={installing || downloads.changing}
+          disabled={install.requested || downloads.changing}
           onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
             editEngine({ type: e.target.value as EngineType });
             downloads.reset();
@@ -660,13 +661,13 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               id="patronus-model"
               labelText="Model"
               value={patronusModel}
-              disabled={installing}
+              disabled={install.requested}
               onChange={(e: React.ChangeEvent<HTMLSelectElement>) => {
                 editEngine({
                   patronusModel: e.target.value as PatronusModel,
                   patronusModelDir: '',
                 });
-                setInstallStatus(undefined);
+                install.reset();
               }}
             >
               <SelectItem value="wolf-defender" text="Wolf Defender Small" />
@@ -678,7 +679,7 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               toggled={downloads.enabled === true}
               disabled={downloads.enabled === undefined || downloads.changing}
               onToggle={(enabled) => {
-                if (!installing) setInstallStatus(undefined);
+                install.reset();
                 void downloads.update(enabled);
               }}
             />
@@ -699,26 +700,16 @@ export const EvaluatorModal: React.FC<EvaluatorModalProps> = ({
               kind="tertiary"
               size="sm"
               onClick={handleInstallModel}
-              disabled={busy || !downloads.enabled || downloads.changing || installing}
+              disabled={busy || !downloads.enabled || downloads.changing || install.installing}
             >
-              {installing ? 'Installing model…' : 'Install model on router'}
+              {install.installing ? 'Installing model…' : 'Install model on router'}
             </Button>
-            {installStatus === 'installed' && (
-              <InlineNotification kind="success" title="Model installed" hideCloseButton />
-            )}
-            {typeof installStatus === 'object' && (
-              <InlineNotification
-                kind="error"
-                title="Model installation failed"
-                subtitle={installStatus.error}
-                hideCloseButton
-              />
-            )}
+            <PatronusInstallStatus state={install.state} />
             <TextInput
               id="patronus-model-dir"
               labelText="Model Directory"
               value={patronusModelDir}
-              disabled={installing}
+              disabled={install.requested}
               onChange={(e: React.ChangeEvent<HTMLInputElement>) =>
                 editEngine({ patronusModelDir: e.target.value })
               }

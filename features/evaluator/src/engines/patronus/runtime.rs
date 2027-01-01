@@ -13,6 +13,7 @@ use super::{PatronusDef, PatronusModel};
 use crate::evaluation::EvaluationError;
 
 pub(crate) mod install;
+mod progress;
 
 const MAX_BYTES: usize = 32 * 1024;
 const MAX_TOKENS: usize = 2048;

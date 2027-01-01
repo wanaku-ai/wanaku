@@ -3,6 +3,7 @@ import {
   getGetActiveEvaluatorRevisionUrl,
   getGetEvaluatorRevisionUrl,
   getPatronusDownloads,
+  getPatronusInstallProgress,
   installPatronusModel,
   updatePatronusDownloads,
   listEvaluatorLlmConnections,
@@ -14,6 +15,7 @@ import { ApiError, customFetch } from '../../custom-fetch';
 import type {
   ActivateRevisionRequest,
   EvaluatorRevisionResponse,
+  PatronusInstallProgress,
   PatronusModel,
   RevisionMetadata,
   UpdateEvaluatorsRequest,
@@ -115,6 +117,12 @@ export const installModel = async (model: PatronusModel): Promise<string> => {
   const response = await installPatronusModel(model);
   if (response.status !== 200) throw new Error('Model installation failed');
   return response.data.model_dir;
+};
+
+/** Reads the current or most recent installation that the router reports. */
+export const getInstallProgress = async (signal: AbortSignal): Promise<PatronusInstallProgress> => {
+  const { data } = await getPatronusInstallProgress({ signal, cache: 'no-store' });
+  return data as PatronusInstallProgress;
 };
 
 const modelDownloadsEnabled = async (

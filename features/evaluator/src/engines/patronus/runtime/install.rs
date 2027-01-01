@@ -10,11 +10,13 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{Semaphore, SemaphorePermit};
 use wanaku_types::http_response::{json_err, json_ok};
 
+use super::progress::ProgressRecord;
 use super::{Artifact, ModelSpec, PatronusModel, TOKENIZER};
-use crate::api::{PatronusDownloads, PatronusInstallResponse};
+use crate::api::{PatronusDownloads, PatronusInstallResponse, PatronusInstallStage};
 use crate::routes::PatronusRoute;
 
 static INSTALL_SLOT: Semaphore = Semaphore::const_new(1);
+static PROGRESS: ProgressRecord = ProgressRecord::new();
 
 pub(crate) async fn dispatch(
     route: PatronusRoute,
@@ -25,11 +27,12 @@ pub(crate) async fn dispatch(
         PatronusRoute::GetDownloads => settings(downloads),
         PatronusRoute::UpdateDownloads => update(downloads, body),
         PatronusRoute::InstallModel(model) => handle(model, downloads).await,
+        PatronusRoute::InstallProgress => no_store(&PROGRESS.snapshot()),
     }
 }
 
 pub(crate) fn settings(downloads: &AtomicBool) -> Response<Vec<u8>> {
-    settings_response(PatronusDownloads {
+    no_store(&PatronusDownloads {
         enabled: downloads.load(Ordering::Relaxed),
     })
 }
@@ -42,11 +45,11 @@ pub(crate) fn update(downloads: &AtomicBool, body: &str) -> Response<Vec<u8>> {
         );
     };
     downloads.store(policy.enabled, Ordering::SeqCst);
-    settings_response(policy)
+    no_store(&policy)
 }
 
-fn settings_response(policy: PatronusDownloads) -> Response<Vec<u8>> {
-    let mut response = json_ok(&serde_json::json!(policy));
+fn no_store(data: &impl serde::Serialize) -> Response<Vec<u8>> {
+    let mut response = json_ok(&serde_json::json!(data));
     response.headers_mut().insert(
         http::header::CACHE_CONTROL,
         http::HeaderValue::from_static("no-store"),
@@ -86,7 +89,7 @@ async fn run_install(
     match tokio::task::spawn_blocking(move || {
         // An HTTP disconnect must not admit a second worker.
         let _permit = permit;
-        install(model)
+        PROGRESS.track(model, || install(model, &PROGRESS))
     })
     .await
     {
@@ -108,7 +111,7 @@ async fn run_install(
     }
 }
 
-fn install(model: PatronusModel) -> Result<String, String> {
+fn install(model: PatronusModel, progress: &ProgressRecord) -> Result<String, String> {
     let root = std::env::var_os("WANAKU_PATRONUS_MODEL_DIR")
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
@@ -130,7 +133,11 @@ fn install(model: PatronusModel) -> Result<String, String> {
         &root,
         &spec,
         [&spec.graph, &TOKENIZER],
-        |artifact, destination| download(&client, &spec, artifact, destination),
+        progress,
+        |artifact, destination| {
+            let body = download(&client, &spec, artifact)?;
+            save(progress.count(body), artifact, destination)
+        },
     )?;
     path.into_os_string()
         .into_string()
@@ -141,6 +148,7 @@ fn install_pair(
     root: &Path,
     spec: &ModelSpec,
     artifacts: [&Artifact; 2],
+    progress: &ProgressRecord,
     mut fetch: impl FnMut(&Artifact, &Path) -> Result<(), String>,
 ) -> Result<PathBuf, String> {
     fs::create_dir_all(root).map_err(|error| error.to_string())?;
@@ -160,8 +168,14 @@ fn install_pair(
         .prefix(".patronus-")
         .tempdir_in(&root)
         .map_err(|error| error.to_string())?;
-    for artifact in artifacts {
+    let stages = [
+        PatronusInstallStage::DownloadingModel,
+        PatronusInstallStage::DownloadingTokenizer,
+    ];
+    for (artifact, stage) in artifacts.into_iter().zip(stages) {
+        progress.set_stage(stage);
         fetch(artifact, staging.path())?;
+        progress.set_stage(PatronusInstallStage::Verifying);
         verify(staging.path(), artifact)?;
     }
     fs::rename(staging.path(), &destination).map_err(|error| error.to_string())?;
@@ -172,19 +186,21 @@ fn download(
     client: &Client,
     spec: &ModelSpec,
     artifact: &Artifact,
-    directory: &Path,
-) -> Result<(), String> {
+) -> Result<reqwest::blocking::Response, String> {
     let url = format!(
         "https://huggingface.co/patronus-studio/{}/resolve/{}/{}",
         spec.repository, spec.revision, artifact.remote_path
     );
-    let response = client
+    client
         .get(url)
         .send()
         .and_then(reqwest::blocking::Response::error_for_status)
-        .map_err(|error| format!("download {}: {}", artifact.name, error.without_url()))?;
+        .map_err(|error| format!("download {}: {}", artifact.name, error.without_url()))
+}
+
+fn save(body: impl Read, artifact: &Artifact, directory: &Path) -> Result<(), String> {
     let mut file = File::create(directory.join(artifact.name)).map_err(|e| e.to_string())?;
-    io::copy(&mut response.take(artifact.size as u64 + 1), &mut file)
+    io::copy(&mut body.take(artifact.size as u64 + 1), &mut file)
         .map_err(|error| error.to_string())?;
     file.sync_all().map_err(|error| error.to_string())
 }
@@ -250,28 +266,33 @@ mod tests {
         assert_eq!(SLOT.available_permits(), 1);
     }
 
+    fn install_test_pair(
+        root: &Path,
+        progress: &ProgressRecord,
+        fetch: impl FnMut(&Artifact, &Path) -> Result<(), String>,
+    ) -> Result<PathBuf, String> {
+        let spec = PatronusModel::WolfDefender.spec();
+        install_pair(root, &spec, [&GRAPH, &TEST_TOKENIZER], progress, fetch)
+    }
+
     #[test]
     fn publishes_both_verified_files_and_reuses_installation() {
         let root = tempfile::tempdir().unwrap();
-        let spec = PatronusModel::WolfDefender.spec();
-        let pair = [&GRAPH, &TEST_TOKENIZER];
-        let destination = install_pair(root.path(), &spec, pair, |artifact, directory| {
+        let progress = ProgressRecord::new();
+        let no_download = |_: &Artifact, _: &Path| Err("unexpected download".into());
+        let destination = install_test_pair(root.path(), &progress, |artifact, directory| {
             fs::write(directory.join(artifact.name), b"abc").map_err(|error| error.to_string())
         })
         .unwrap();
         assert_eq!(fs::read_dir(&destination).unwrap().count(), 2);
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
-        let reused = install_pair(root.path(), &spec, pair, |_, _| {
-            Err("unexpected download".into())
-        });
+        let reused = install_test_pair(root.path(), &progress, no_download);
         assert_eq!(reused, Ok(destination.clone()));
         fs::write(destination.join(TEST_TOKENIZER.name), b"abd").unwrap();
         assert!(
-            install_pair(root.path(), &spec, pair, |_, _| Err(
-                "unexpected download".into()
-            ))
-            .unwrap_err()
-            .contains("artifact identity mismatch")
+            install_test_pair(root.path(), &progress, no_download)
+                .unwrap_err()
+                .contains("artifact identity mismatch")
         );
         assert_eq!(
             fs::read(destination.join(TEST_TOKENIZER.name)).unwrap(),
@@ -282,22 +303,40 @@ mod tests {
     #[test]
     fn failed_second_artifact_leaves_no_installation() {
         let root = tempfile::tempdir().unwrap();
-        let spec = PatronusModel::WolfDefender.spec();
-        let error = install_pair(
-            root.path(),
-            &spec,
-            [&GRAPH, &TEST_TOKENIZER],
-            |artifact, directory| {
-                let bytes = if artifact.name == GRAPH.name {
-                    b"abc"
-                } else {
-                    b"abd"
-                };
-                fs::write(directory.join(artifact.name), bytes).map_err(|error| error.to_string())
-            },
-        )
+        let progress = ProgressRecord::new();
+        let error = install_test_pair(root.path(), &progress, |artifact, directory| {
+            let bytes = if artifact.name == GRAPH.name {
+                b"abc"
+            } else {
+                b"abd"
+            };
+            fs::write(directory.join(artifact.name), bytes).map_err(|error| error.to_string())
+        })
         .unwrap_err();
         assert!(error.contains("artifact identity mismatch"));
         assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn reports_each_stage_and_accumulates_bytes_across_files() {
+        let root = tempfile::tempdir().unwrap();
+        let progress = ProgressRecord::new();
+        let mut fetched = Vec::new();
+        install_test_pair(root.path(), &progress, |artifact, directory| {
+            let before = progress.snapshot();
+            save(progress.count(&b"abc"[..]), artifact, directory)?;
+            let downloaded = progress.snapshot().downloaded_bytes;
+            fetched.push((before.stage, before.downloaded_bytes, downloaded));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            fetched,
+            [
+                (PatronusInstallStage::DownloadingModel, 0, 3),
+                (PatronusInstallStage::DownloadingTokenizer, 3, 6),
+            ]
+        );
+        assert_eq!(progress.snapshot().stage, PatronusInstallStage::Verifying);
     }
 }
