@@ -224,12 +224,13 @@ impl PluginsFeature {
         let Some(persistence) = &self.persistence else {
             return Ok(());
         };
-        let snapshot = persistence.load()?;
-        if let Ok(mut guard) = self.service_map.write() {
-            for (plugin_id, services) in snapshot {
-                for (svc_id, target) in services {
-                    guard.insert((plugin_id.clone(), svc_id), target.target);
-                }
+        // Lock before loading so a concurrent save cannot be overwritten with an older snapshot.
+        let Ok(mut guard) = self.service_map.write() else {
+            return Ok(());
+        };
+        for (plugin_id, services) in persistence.load()? {
+            for (svc_id, target) in services {
+                guard.insert((plugin_id.clone(), svc_id), target.target);
             }
         }
         Ok(())
@@ -340,7 +341,7 @@ impl Feature for PluginsFeature {
 #[cfg(test)]
 mod tests {
     use super::PluginsFeature;
-    use wanaku_types::feature::Feature;
+    use wanaku_types::feature::{Feature, HttpContext};
 
     #[test]
     fn only_proxy_routes_bypass_the_write_limit() {
@@ -407,6 +408,28 @@ plugins:
         assert_eq!(
             body["data"]["services"]["extra"]["target"],
             "http://extra:8080"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn config_get_returns_500_when_persisted_config_is_unreadable()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let (feature, dir) = persisted_feature()?;
+        std::fs::write(dir.path().join("plugins-config.json"), "{")?;
+        let headers = http::HeaderMap::new();
+        let response = feature
+            .handle_route(&HttpContext::new(
+                "GET",
+                "/api/v1/plugins/demo/config",
+                None,
+                None,
+                &headers,
+            ))
+            .await;
+        assert_eq!(
+            response.map(|response| response.status()),
+            Some(http::StatusCode::INTERNAL_SERVER_ERROR)
         );
         Ok(())
     }

@@ -115,6 +115,19 @@ fn load_governance_config(root: Option<&serde_yaml::Value>) -> Result<Governance
     Ok(config)
 }
 
+#[cfg(feature = "ui")]
+fn admin_ui_url(mgmt_addr: &str) -> String {
+    let host = match (
+        mgmt_addr.strip_prefix("0.0.0.0"),
+        mgmt_addr.strip_prefix("[::]"),
+    ) {
+        (Some(rest), _) => format!("127.0.0.1{rest}"),
+        (_, Some(rest)) => format!("[::1]{rest}"),
+        _ => mgmt_addr.to_owned(),
+    };
+    format!("http://{host}/admin/")
+}
+
 fn setup_management_service(
     config: &praxis_core::config::Config,
     mgmt_addr: &str,
@@ -139,7 +152,12 @@ fn setup_management_service(
     server.server_mut().add_service(mgmt_service);
     info!(address = %mgmt_addr, "management API enabled");
     #[cfg(feature = "ui")]
-    info!("Wanaku admin UI available at http://{}", mgmt_addr);
+    info!(
+        address = %mgmt_addr,
+        path = "/admin/",
+        "Wanaku admin UI available at {}",
+        admin_ui_url(mgmt_addr)
+    );
 
     register_forward_reconnect_service(
         app.registry.clone(),
@@ -278,6 +296,19 @@ mod tests {
     use std::path::PathBuf;
     use wanaku_types::config::{PersistBackend, PersistEnv};
     use wanaku_types::governance::{AuditLevel, EnforcementMode, FailureBehavior, NoMatchBehavior};
+
+    #[cfg(feature = "ui")]
+    #[test]
+    fn admin_ui_url_normalizes_wildcard_bind_addresses() {
+        use super::admin_ui_url;
+
+        assert_eq!(admin_ui_url("0.0.0.0:8080"), "http://127.0.0.1:8080/admin/");
+        assert_eq!(admin_ui_url("[::]:8080"), "http://[::1]:8080/admin/");
+        assert_eq!(
+            admin_ui_url("127.0.0.1:9000"),
+            "http://127.0.0.1:9000/admin/"
+        );
+    }
 
     #[test]
     fn import_is_an_optional_subcommand() {

@@ -1,3 +1,7 @@
+//! Build target used by the `wanaku-ai/wanaku-tests` workflow
+//! (`full-integration-test.yml`) and its `RedbImportITCase`.
+//! It exposes the same importer as `wanaku-server import`.
+
 use clap::Parser;
 use wanaku_server::import::{ImportArgs, run};
 
