@@ -19,8 +19,7 @@ export type {
 
 /** The active-policy state. `absent` means that no policy revision is active. */
 export type ActivePolicy =
-  | { state: 'active'; revision: ActionPolicyRevisionResponse }
-  | { state: 'absent' };
+  { state: 'active'; revision: ActionPolicyRevisionResponse } | { state: 'absent' };
 
 export type ActionPolicyErrorKind = RevisionErrorKind;
 

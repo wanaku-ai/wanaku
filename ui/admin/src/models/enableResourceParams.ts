@@ -7,8 +7,6 @@
  */
 
 export type EnableResourceParams = {
-  /**
-   * Namespace of the resource. Default: `default`
-   */
+  /** Namespace of the resource. Default: `default` */
   namespace?: string;
 };

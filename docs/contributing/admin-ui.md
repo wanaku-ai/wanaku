@@ -13,7 +13,7 @@ The UI is not a separate deployment. The management API server provides the comp
 
 ## Tech Stack
 
-- **Framework:** React 19.2, TypeScript 5.7
+- **Framework:** React 19.3, TypeScript 6.0
 - **Build tool:** Vite 6
 - **Component library:** IBM Carbon Design System (`@carbon/react`)
 - **Icons:** `@carbon/icons-react`
@@ -141,7 +141,7 @@ Then open `http://localhost:8080/admin/`. The UI and the API have the same origi
 
 ### Source Formatting
 
-Prettier 3.5.3 formats the handwritten JavaScript and TypeScript files in `ui/admin/src/`.
+Prettier 3.10.3 formats the handwritten JavaScript and TypeScript files in `ui/admin/src/`.
 The settings are in `ui/admin/.prettierrc.json`.
 The generated files in `src/api/` and `src/models/` are excluded by `.prettierignore`.
 Orval formats these generated files with the pinned Prettier version and its default settings.

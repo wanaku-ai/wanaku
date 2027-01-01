@@ -7,5 +7,4 @@
  */
 
 export type WanakuResponseVecRevisionMetadataDataItemFailureReason =
-  | string
-  | null;
+  string | null;

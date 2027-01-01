@@ -7,17 +7,11 @@
  */
 
 export type ListConversationsParams = {
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   offset?: number;
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   limit?: number;
   conversation_prefix?: string;
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   since_unix_us?: number;
 };

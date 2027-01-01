@@ -7,12 +7,8 @@
  */
 
 export type GetConversationTimelineParams = {
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   offset?: number;
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   limit?: number;
 };

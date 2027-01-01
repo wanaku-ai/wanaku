@@ -7,8 +7,6 @@
  */
 
 export type DeletePromptParams = {
-  /**
-   * Namespace of the prompt. Default: `default`
-   */
+  /** Namespace of the prompt. Default: `default` */
   namespace?: string;
 };

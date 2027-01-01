@@ -7,8 +7,6 @@
  */
 
 export type CreateForwardParams = {
-  /**
-   * Set to `true` to replace an existing forward with the same name. Without it, an existing name returns 409
-   */
+  /** Set to `true` to replace an existing forward with the same name. Without it, an existing name returns 409 */
   replace?: boolean;
 };

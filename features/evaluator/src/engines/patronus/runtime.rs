@@ -181,7 +181,7 @@ fn read_artifact(path: &Path, size: usize, digest: &str) -> Result<Vec<u8>, Stri
     let mut bytes = vec![0; size];
     file.read_exact(&mut bytes).map_err(read_error)?;
     if file.read(&mut [0]).map_err(read_error)? != 0
-        || format!("{:x}", Sha256::digest(&bytes)) != digest
+        || hex::encode(Sha256::digest(&bytes)) != digest
     {
         return Err(mismatch());
     }

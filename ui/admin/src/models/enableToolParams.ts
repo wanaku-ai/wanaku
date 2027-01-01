@@ -7,8 +7,6 @@
  */
 
 export type EnableToolParams = {
-  /**
-   * Namespace of the tool. Default: `default`
-   */
+  /** Namespace of the tool. Default: `default` */
   namespace?: string;
 };

@@ -198,13 +198,25 @@ fn verify(directory: &Path, artifact: &Artifact) -> Result<(), String> {
         return Err(mismatch());
     }
     let file = File::open(path).map_err(|error| error.to_string())?;
-    let mut digest = Sha256::new();
-    let copied =
-        io::copy(&mut file.take(size + 1), &mut digest).map_err(|error| error.to_string())?;
-    if copied != size || format!("{:x}", digest.finalize()) != artifact.digest {
+    let (copied, digest) = sha256(file.take(size + 1)).map_err(|error| error.to_string())?;
+    if copied != size || digest != artifact.digest {
         return Err(mismatch());
     }
     Ok(())
+}
+
+fn sha256(mut reader: impl Read) -> io::Result<(u64, String)> {
+    let mut digest = Sha256::new();
+    let mut buffer = [0; 8192];
+    let mut copied = 0;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            return Ok((copied, hex::encode(digest.finalize())));
+        }
+        digest.update(&buffer[..read]);
+        copied += read as u64;
+    }
 }
 
 #[cfg(test)]

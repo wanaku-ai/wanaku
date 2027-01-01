@@ -7,8 +7,6 @@
  */
 
 export type GetEvaluatorStatusParams = {
-  /**
-   * Namespace name; defaults to default
-   */
+  /** Namespace name; defaults to default */
   namespace?: string;
 };
