@@ -24,6 +24,10 @@ export type ListAuditEventsParams = {
   reason_code?: string;
   /** Request correlation ID for a retained timeline. Results are ordered by sequence, newest first. */
   correlation_id?: string;
+  /** Evaluator name */
+  evaluator?: string;
+  /** Value of the evaluator `failure` attribute. `true` selects evaluator failures, also when failure handling allowed the request. */
+  failure?: boolean;
   /** @minimum 0 */
   offset?: number;
   /** @minimum 0 */

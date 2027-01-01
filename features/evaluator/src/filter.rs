@@ -196,7 +196,13 @@ fn prepare_execution(
         return Err(Outcome::Skipped(Skip::ExternalEvaluationDisabled));
     }
     execution_inputs(ctx, selected).map_err(|failure| {
-        selected.config.record_failure(&selected.evaluator.name);
+        let name = &selected.evaluator.name;
+        selected.config.record_failure(name);
+        if failure == EvaluatorFailure::ProcessorUnavailable
+            && let Some(metrics) = ctx.extensions.get::<MetricsStore>()
+        {
+            metrics.record_wasm_not_found(name);
+        }
         Outcome::Failure(failure)
     })
 }
@@ -367,7 +373,7 @@ impl ProcessorRun<'_> {
             .run_traced(compiled, execution, eval_ctx, evaluation)
             .await;
         if let Some(metrics) = metrics {
-            metrics.record_wasm_execution(&evaluator.name, wasm_start.elapsed());
+            record_processor_run(metrics, &evaluator.name, wasm_start.elapsed(), &result);
         }
         match result {
             Ok(result) => {
@@ -409,6 +415,19 @@ impl ProcessorRun<'_> {
             allow_side_effects: audit.posture.mode == EnforcementMode::Enforce,
         };
         (self.inputs.compiled, execution)
+    }
+}
+
+fn record_processor_run(
+    metrics: &MetricsStore,
+    evaluator: &str,
+    duration: std::time::Duration,
+    result: &Result<crate::engine::EvaluationResult, EvaluatorFailure>,
+) {
+    metrics.record_wasm_execution(evaluator, duration);
+    // An overloaded runner rejects the run before the module starts.
+    if matches!(result, Err(EvaluatorFailure::Processor(_))) {
+        metrics.record_wasm_failure(evaluator);
     }
 }
 
@@ -1759,6 +1778,39 @@ mod tests {
                 event.attributes["effective_action"],
                 if allowed { "pass" } else { "block" }
             );
+        }
+    }
+
+    async fn wasm_metrics(state: &EvaluatorState) -> wanaku_infra::metrics::WasmSnapshot {
+        let request = request();
+        let mut ctx = make_filter_context(&request);
+        ctx.set_metadata(wanaku_filters::MCP_METHOD_KEY, wanaku_types::TOOLS_CALL);
+        ctx.extensions.insert(state.clone());
+        ctx.extensions.insert(RuntimeRegistry::new());
+        ctx.extensions.insert(InMemoryInteractionStore::new(10));
+        let metrics = MetricsStore::new();
+        ctx.extensions.insert(metrics.clone());
+        Box::pin(test_filter().handle_body(&mut ctx, &mut None))
+            .await
+            .unwrap();
+        metrics.snapshot().evaluators.remove("loop").unwrap().wasm
+    }
+
+    #[tokio::test]
+    async fn wasm_metrics_separate_failed_missing_and_overloaded_processors() {
+        let overloaded = fixture_evaluator("pass").with_processor_runner(
+            crate::runner::ProcessorRunner::new(0, crate::engine::ProcessorLimits::default()),
+        );
+        for (name, state, executions, failures, not_found) in [
+            ("pass", fixture_evaluator("pass"), 1, 0, 0),
+            ("failed", looping_evaluator(), 1, 1, 0),
+            ("missing", fixture_evaluator("does-not-exist"), 0, 0, 1),
+            ("overloaded", overloaded, 1, 0, 0),
+        ] {
+            let wasm = Box::pin(wasm_metrics(&state)).await;
+            assert_eq!(wasm.executions, executions, "{name}");
+            assert_eq!(wasm.failures, failures, "{name}");
+            assert_eq!(wasm.not_found, not_found, "{name}");
         }
     }
 

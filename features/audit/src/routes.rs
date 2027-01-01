@@ -128,6 +128,8 @@ fn parse_query(raw: Option<&str>) -> Result<AuditQuery, String> {
             "target" => query.target = Some(value.into_owned()),
             "reason_code" => query.reason_code = Some(value.into_owned()),
             "correlation_id" => query.correlation_id = Some(value.into_owned()),
+            "evaluator" => query.evaluator = Some(value.into_owned()),
+            "failure" => query.failure = Some(value.parse().map_err(|_| invalid())?),
             "offset" => query.offset = value.parse().map_err(|_| invalid())?,
             "limit" => query.limit = value.parse().map_err(|_| invalid())?,
             "decision" => query.decision = Some(parse_decision(&value).ok_or_else(invalid)?),
@@ -377,7 +379,13 @@ mod tests {
     #[test]
     fn list_rejects_invalid_filter_values() {
         let store = InMemoryAuditStore::new(10);
-        for query in ["decision=bogus", "category=bogus", "limit=ten", "offset=-1"] {
+        for query in [
+            "decision=bogus",
+            "category=bogus",
+            "failure=maybe",
+            "limit=ten",
+            "offset=-1",
+        ] {
             let response = handle(&store, AuditRoute::List, Some(query));
             assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
         }
@@ -388,13 +396,15 @@ mod tests {
     #[test]
     fn query_parser_decodes_browser_encoded_values() {
         let query = parse_query(Some(
-            "operation=tools%2Fcall&namespace=finance+team&from=2026-09-14T12%3A00%3A00Z",
+            "operation=tools%2Fcall&namespace=finance+team&from=2026-09-14T12%3A00%3A00Z&evaluator=safety%2Fgate+1&failure=true",
         ))
         .unwrap_or_default();
 
         assert_eq!(query.operation.as_deref(), Some(TOOLS_CALL));
         assert_eq!(query.namespace.as_deref(), Some("finance team"));
         assert_eq!(query.from.as_deref(), Some("2026-09-14T12:00:00Z"));
+        assert_eq!(query.evaluator.as_deref(), Some("safety/gate 1"));
+        assert_eq!(query.failure, Some(true));
     }
 
     #[test]

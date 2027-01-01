@@ -143,6 +143,8 @@ The server does not reject unknown environment variable names. A misspelled name
 
 ## Evaluators
 
+To see the metrics and the recent failures of one evaluator, open its [detail page in the Admin UI](../govern/evaluators.md#inspect-one-evaluator-in-the-admin-ui).
+
 ### "WASM component failed to compile"
 
 **Cause:** The `.wasm` file is invalid or does not match the WIT interface.

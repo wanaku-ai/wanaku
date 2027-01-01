@@ -65,6 +65,10 @@ export function buildRouter(pluginPages: PluginPage[]) {
           lazy: async () => import('./Pages/Evaluators'),
         },
         {
+          path: Links.EvaluatorDetail,
+          lazy: async () => import('./Pages/Evaluators/EvaluatorDetailPage'),
+        },
+        {
           path: Links.ActionPolicies,
           lazy: async () => import('./Pages/ActionPolicies'),
         },

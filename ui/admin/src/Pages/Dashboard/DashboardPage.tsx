@@ -3,6 +3,7 @@ import {
   Button,
   Column,
   Grid,
+  Link,
   Tile,
   ClickableTile,
   SkeletonText,
@@ -26,10 +27,10 @@ import {
   Settings,
   Flow,
 } from '@carbon/icons-react';
-import { useNavigate } from 'react-router-dom';
+import { Link as RouterLink, useNavigate } from 'react-router-dom';
 import { useStatistics } from '../../hooks/api/use-statistics';
 import { useMetrics } from '../../hooks/api/use-metrics';
-import { Links } from '../../router/links.models';
+import { evaluatorDetailPath, Links } from '../../router/links.models';
 import type { MetricsSnapshot, FilterSnapshot, EvaluatorSnapshot } from '../../models';
 interface SystemStatistics {
   toolsCount?: number;
@@ -328,7 +329,15 @@ export const DashboardPage: React.FC = () => {
                         {rows.map((row) => (
                           <TableRow {...getRowProps({ row })}>
                             {row.cells.map((cell) => (
-                              <TableCell key={cell.id}>{cell.value}</TableCell>
+                              <TableCell key={cell.id}>
+                                {cell.info.header === 'name' ? (
+                                  <Link as={RouterLink} to={evaluatorDetailPath(row.id)}>
+                                    {cell.value}
+                                  </Link>
+                                ) : (
+                                  cell.value
+                                )}
+                              </TableCell>
                             ))}
                           </TableRow>
                         ))}

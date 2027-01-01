@@ -163,6 +163,9 @@ pub struct AuditQuery {
     pub decision: Option<AuditDecision>,
     pub reason_code: Option<String>,
     pub correlation_id: Option<String>,
+    pub evaluator: Option<String>,
+    /// Matches the boolean `failure` attribute of evaluator events.
+    pub failure: Option<bool>,
     pub offset: usize,
     pub limit: usize,
 }

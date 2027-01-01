@@ -974,6 +974,7 @@ fn redact_required_string(
 
 fn matches_query(event: &AuditEvent, query: &AuditQuery) -> bool {
     matches_source(event, query)
+        && matches_evaluator(event, query)
         && timestamp_matches(&event.timestamp, query.from.as_deref(), query.to.as_deref())
         && query
             .namespace
@@ -1000,6 +1001,20 @@ fn matches_query(event: &AuditEvent, query: &AuditQuery) -> bool {
             .correlation_id
             .as_ref()
             .is_none_or(|v| &event.correlation_id == v)
+}
+
+fn matches_evaluator(event: &AuditEvent, query: &AuditQuery) -> bool {
+    query
+        .evaluator
+        .as_ref()
+        .is_none_or(|v| event.evaluator.as_ref() == Some(v))
+        && query.failure.is_none_or(|v| {
+            event
+                .attributes
+                .get("failure")
+                .and_then(serde_json::Value::as_bool)
+                == Some(v)
+        })
 }
 
 fn matches_source(event: &AuditEvent, query: &AuditQuery) -> bool {
@@ -1413,6 +1428,40 @@ mod tests {
         };
 
         assert!(matches_query(&event, &query));
+    }
+
+    #[test]
+    fn evaluator_and_failure_filters_select_evaluator_outcomes() {
+        let store = InMemoryAuditStore::new(10);
+        for (operation, evaluator, failure) in [
+            ("gate-failed", Some("gate"), Some(true)),
+            ("gate-passed", Some("gate"), Some(false)),
+            ("other-failed", Some("other"), Some(true)),
+            ("no-attribute", None, None),
+        ] {
+            let mut event = decision_event(operation);
+            event.evaluator = evaluator.map(str::to_owned);
+            if let Some(failure) = failure {
+                event
+                    .attributes
+                    .insert("failure".to_owned(), serde_json::json!(failure));
+            }
+            store.record(event);
+        }
+        for (evaluator, failure, expected) in [
+            (Some("gate"), Some(true), vec!["gate-failed"]),
+            (Some("gate"), None, vec!["gate-passed", "gate-failed"]),
+            (None, Some(true), vec!["other-failed", "gate-failed"]),
+            (None, Some(false), vec!["gate-passed"]),
+        ] {
+            let page = store.query(&AuditQuery {
+                evaluator: evaluator.map(str::to_owned),
+                failure,
+                ..AuditQuery::default()
+            });
+            let operations: Vec<_> = page.events.iter().map(|e| e.operation.as_str()).collect();
+            assert_eq!(operations, expected);
+        }
     }
 
     #[test]

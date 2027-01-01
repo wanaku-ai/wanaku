@@ -547,12 +547,14 @@ const fn ingest_semantic_audit() {}
         ("decision" = Option<AuditDecision>, Query),
         ("reason_code" = Option<String>, Query),
         ("correlation_id" = Option<String>, Query, description = "Request correlation ID for a retained timeline. Results are ordered by sequence, newest first."),
+        ("evaluator" = Option<String>, Query, description = "Evaluator name"),
+        ("failure" = Option<bool>, Query, description = "Value of the evaluator `failure` attribute. `true` selects evaluator failures, also when failure handling allowed the request."),
         ("offset" = Option<usize>, Query),
         ("limit" = Option<usize>, Query),
     ),
     responses(
         (status = 200, description = "Audit event page", body = WanakuResponse<AuditPage>),
-        (status = 400, description = "Invalid category, decision, offset or limit", body = ManagementErrorResponse),
+        (status = 400, description = "Invalid category, decision, failure, offset or limit", body = ManagementErrorResponse),
     )
 )]
 const fn list_audit_events() {}
@@ -1683,11 +1685,14 @@ mod tests {
                 "disabled"
             ]))
         );
-        assert!(
-            value
-                .pointer("/components/schemas/MetricsSnapshot/properties/evaluator_governance")
-                .is_some()
-        );
+        for property in [
+            "MetricsSnapshot/properties/evaluator_governance",
+            "MetricsSnapshot/properties/collected_since",
+            "WasmSnapshot/properties/failures",
+        ] {
+            let pointer = format!("/components/schemas/{property}");
+            assert!(value.pointer(&pointer).is_some(), "missing {pointer}");
+        }
     }
 
     /// Each binding mutation with its documented response statuses.

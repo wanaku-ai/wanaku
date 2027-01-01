@@ -241,6 +241,27 @@ If another revision became active, the server returns HTTP `409`. The edit dialo
 
 Rollback creates a new revision. It does not change historical data. Only a superseded revision has the **Activate as new revision** action.
 
+### Inspect one evaluator in the Admin UI
+
+Each evaluator has a detail page. To open it, select the evaluator name on the **Evaluators** page or in the evaluator table of the dashboard. The page has these sections:
+
+| Section | Content |
+|---------|---------|
+| **Definition** | The trigger, engine, connection, prompt, result schema, and processor path in the active revision. |
+| **Active revision** | The identifier, status, origin, dates, checksum, and actor of the active revision. |
+| **Metrics** | Decision counts, LLM calls, LLM errors, empty results, average LLM latency, schema retries, WASM failures, and average pipeline duration. |
+| **Recent failures** | The retained audit events for failures of this evaluator. Select a time range to filter the list. Select **View evidence** to open the event on the Audit page. |
+| **Troubleshooting** | The first checks for common problems. |
+
+Read the metrics with these rules:
+
+- The metrics start at zero when the server starts. The page shows the start time.
+- Wanaku counts metrics by evaluator name. The metrics include all revisions. If you delete an evaluator and create another evaluator with the same name, the metrics continue.
+- Decision counts show the action that Wanaku applied. In `audit` mode, Wanaku counts each result as `pass`. A failure counts as `pass` or `block`, as `on_failure` specifies.
+- WASM failures count modules that did not start or did not complete. A rejection with the reason `processor_overloaded` is not a WASM failure, because the module did not run.
+
+The failure list and the metrics can show different totals. The audit store keeps a limited number of events. With persistence, it also keeps events from before the server start.
+
 ### List LLM Connections
 
 ```bash

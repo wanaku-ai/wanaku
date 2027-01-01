@@ -410,7 +410,7 @@ Replace the example host with your upstream host in both requests. See [Credenti
 | `GET` | `/api/v1/audit/health` | Get audit-store health and the dropped-event count. |
 | `POST` | `/api/v1/audit/semantic` | Accept one semantic audit event from an external producer, such as WSR. |
 
-`GET /api/v1/audit/events` returns `400` when `category`, `decision`, `offset`, or `limit` has an invalid value. Use `correlation_id` to retrieve the retained events for an [MCP request timeline](../govern/audit-trail.md#mcp-request-timeline).
+`GET /api/v1/audit/events` returns `400` when `category`, `decision`, `failure`, `offset`, or `limit` has an invalid value. Use `evaluator=<name>&failure=true` to list the failures of one evaluator. Use `correlation_id` to retrieve the retained events for an [MCP request timeline](../govern/audit-trail.md#mcp-request-timeline).
 
 `POST /api/v1/audit/semantic` returns `404` unless `WANAKU_AUDIT_INGESTION_ENABLED=true`. See [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md).
 
@@ -446,6 +446,8 @@ The default MCP and inference chains include the `wanaku_conversation_trace` fil
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/api/v1/metrics` | Get filter, evaluator, LLM, WASM, and pipeline metrics. |
+
+The counters are in memory. They start at zero when the server starts. `collected_since` contains the start time in UTC. In `evaluators.<name>.wasm`, `failures` counts executions in which the module did not start or did not complete. `not_found` counts requests for which no compiled module was available.
 
 ### Evaluators
 
