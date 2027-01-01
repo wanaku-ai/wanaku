@@ -456,6 +456,7 @@ The default MCP and inference chains include the `wanaku_conversation_trace` fil
 | `PUT` | `/api/v1/evaluators` | Replace evaluator definitions. The body uses the `evaluators` configuration schema. |
 | `GET` | `/api/v1/evaluators/llm-connections` | List configured LLM connection names only, never the model, URL, or credential. Connections are config-only. Set them in `wanaku.yaml`, not through this API. |
 | `POST` | `/api/v1/evaluators/patronus/models/{model}/install` | Download and install a pinned Patronus model and tokenizer on the router. |
+| `GET` | `/api/v1/evaluators/patronus/install` | Read the progress of the current or most recent Patronus installation. |
 | `GET` | `/api/v1/evaluators/patronus/downloads` | Read the live router-side download setting. |
 | `PUT` | `/api/v1/evaluators/patronus/downloads` | Apply a router-side download setting. Send `{"enabled": false}` to disable downloads. |
 | `GET` | `/api/v1/evaluators/revisions` | List evaluator revision metadata. |
@@ -468,6 +469,30 @@ The `PUT /api/v1/evaluators` body is `{"evaluators": [...], "expected_revision":
 The `activate` body is optional. To prevent a lost update, send `{"expected_revision": N}`. A mismatch returns `409`.
 
 For a Patronus install, use `wolf-defender` or `tiger-guard` as `{model}`. The request has no body. A successful response contains `data.model_dir`. Use that value in the evaluator configuration. A disabled router returns `403`. A concurrent install returns `409`. A download, verification, or storage error returns `502`. Save the evaluator separately to create a revision. A server built without the `patronus` Cargo feature does not have the Patronus routes and returns `404`. See [Patronus Protect](../govern/evaluator-engines.md#patronus-protect) for storage settings.
+
+To follow an installation, send `GET /api/v1/evaluators/patronus/install` while the install request runs:
+
+```json
+{
+  "data": {
+    "model": "wolf-defender",
+    "stage": "downloading_model",
+    "downloaded_bytes": 241172480,
+    "total_bytes": 597503789
+  }
+}
+```
+
+| Stage | Meaning |
+| --- | --- |
+| `idle` | No installation has started since the router started. The response has no `model`. |
+| `downloading_model` | The router downloads the model. |
+| `downloading_tokenizer` | The router downloads the tokenizer. |
+| `verifying` | The router checks the size and digest of a file. This stage occurs after each download. |
+| `succeeded` | The files are installed. The response contains `model_dir`. |
+| `failed` | The installation failed. The router logs contain the cause. |
+
+The byte counts include the model and the tokenizer. If the files are already installed, the router only verifies them and `downloaded_bytes` stays `0`. The router keeps the result until the next installation starts or the process stops. If the client disconnects from the install request, the installation continues. Each router process reports only its own installations.
 
 See [Evaluator Engine](../govern/evaluators.md) for the evaluator configuration schema.
 

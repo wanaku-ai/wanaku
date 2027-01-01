@@ -20,8 +20,8 @@ use wanaku_feature_action_policy::{
 };
 use wanaku_feature_evaluator::api::{
     ActivateRevisionRequest as ActivateEvaluatorRevisionRequest, EvaluatorReadiness,
-    EvaluatorRevisionResponse, EvaluatorStatus, PatronusDownloads, PatronusInstallResponse,
-    UpdateEvaluatorsRequest,
+    EvaluatorRevisionResponse, EvaluatorStatus, PatronusDownloads, PatronusInstallProgress,
+    PatronusInstallResponse, PatronusInstallStage, UpdateEvaluatorsRequest,
 };
 use wanaku_feature_evaluator::config::{
     EvaluatorDef, LlmDef, LlmOperation, NoulCriteria, NoulDef, OpaDef, PatronusDef, PatronusModel,
@@ -642,6 +642,11 @@ const fn update_evaluators() {}
 )]
 const fn install_patronus_model() {}
 
+#[utoipa::path(get, path = "/api/v1/evaluators/patronus/install", tag = "Evaluators",
+    responses((status = 200, description = "Progress of the current or most recent installation", body = WanakuResponse<PatronusInstallProgress>))
+)]
+const fn get_patronus_install_progress() {}
+
 #[utoipa::path(get, path = "/api/v1/evaluators/patronus/downloads", tag = "Evaluators",
     responses((status = 200, description = "Current download setting", body = WanakuResponse<PatronusDownloads>))
 )]
@@ -918,6 +923,7 @@ const fn delete_policy_replay() {}
         get_evaluator_status,
         update_evaluators,
         install_patronus_model,
+        get_patronus_install_progress,
         get_patronus_downloads,
         update_patronus_downloads,
         list_evaluator_llm_connections,
@@ -999,6 +1005,8 @@ const fn delete_policy_replay() {}
         OpaDef,
         PatronusDef,
         PatronusInstallResponse,
+        PatronusInstallProgress,
+        PatronusInstallStage,
         PatronusDownloads,
         PatronusModel,
         ProcessorRef,
@@ -1543,11 +1551,12 @@ mod tests {
     }
 
     /// Evaluator, action-policy, and plugin routes.
-    const GOVERNANCE_PATHS: [&str; 18] = [
+    const GOVERNANCE_PATHS: [&str; 19] = [
         "/api/v1/evaluators",
         "/api/v1/evaluators/status",
         "/api/v1/evaluators/llm-connections",
         "/api/v1/evaluators/patronus/models/{model}/install",
+        "/api/v1/evaluators/patronus/install",
         "/api/v1/evaluators/patronus/downloads",
         "/api/v1/evaluators/revisions",
         "/api/v1/evaluators/revisions/active",
@@ -1565,7 +1574,7 @@ mod tests {
     ];
 
     /// Plugin, evaluator, action-policy, error, and audit schemas.
-    const GOVERNANCE_SCHEMAS: [&str; 24] = [
+    const GOVERNANCE_SCHEMAS: [&str; 26] = [
         "PluginManifest",
         "PluginCatalogEntry",
         "InstallPluginRequest",
@@ -1574,6 +1583,8 @@ mod tests {
         "OpaDef",
         "PatronusDef",
         "PatronusInstallResponse",
+        "PatronusInstallProgress",
+        "PatronusInstallStage",
         "PatronusDownloads",
         "PatronusModel",
         "EvaluatorStatus",

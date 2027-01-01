@@ -31,6 +31,7 @@ pub(crate) enum EvaluatorRoute {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum PatronusRoute {
     InstallModel(PatronusModel),
+    InstallProgress,
     GetDownloads,
     UpdateDownloads,
 }
@@ -76,6 +77,7 @@ fn resolve_patronus_route(method: &str, suffix: &str) -> Option<PatronusRoute> {
     match (method, suffix) {
         ("GET", "/patronus/downloads") => return Some(PatronusRoute::GetDownloads),
         ("PUT", "/patronus/downloads") => return Some(PatronusRoute::UpdateDownloads),
+        ("GET", "/patronus/install") => return Some(PatronusRoute::InstallProgress),
         ("POST", _) => {}
         _ => return None,
     }
@@ -387,6 +389,13 @@ mod tests {
             resolve("POST", &format!("{prefix}/unknown/install")),
             EvaluatorRoute::NotFound
         );
+
+        let progress = "/api/v1/evaluators/patronus/install";
+        assert_eq!(
+            resolve("GET", progress),
+            EvaluatorRoute::Patronus(PatronusRoute::InstallProgress)
+        );
+        assert_eq!(resolve("POST", progress), EvaluatorRoute::NotFound);
     }
 
     fn resolve(method: &str, path: &str) -> EvaluatorRoute {

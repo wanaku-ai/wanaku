@@ -35,6 +35,7 @@ import type {
   GetEvaluatorStatusParams,
   GetInfo200,
   GetPatronusDownloads200,
+  GetPatronusInstallProgress200,
   GetPolicyReplay200,
   GetPromptParams,
   GetResourceParams,
@@ -1455,6 +1456,34 @@ export const updatePatronusDownloads = async (
         options?.headers,
       ),
       body: JSON.stringify(patronusDownloads),
+    },
+  );
+};
+
+export type getPatronusInstallProgressResponse200 = {
+  data: GetPatronusInstallProgress200;
+  status: 200;
+};
+
+export type getPatronusInstallProgressResponseSuccess =
+  getPatronusInstallProgressResponse200 & {
+    headers: Headers;
+  };
+export type getPatronusInstallProgressResponse =
+  getPatronusInstallProgressResponseSuccess;
+
+export const getGetPatronusInstallProgressUrl = () => {
+  return `/api/v1/evaluators/patronus/install`;
+};
+
+export const getPatronusInstallProgress = async (
+  options?: Parameters<typeof customFetch>[1],
+): Promise<getPatronusInstallProgressResponse> => {
+  return customFetch<getPatronusInstallProgressResponse>(
+    getGetPatronusInstallProgressUrl(),
+    {
+      ...options,
+      method: "GET",
     },
   );
 };
