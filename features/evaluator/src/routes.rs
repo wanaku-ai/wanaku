@@ -173,6 +173,7 @@ struct UpdateEvaluatorsRequest {
 pub(crate) async fn handle_update_evaluators(
     state: &EvaluatorState,
     body: &str,
+    actor: Option<String>,
 ) -> Response<Vec<u8>> {
     let (evaluators, expected_revision) = match parse_update_request(body) {
         Ok(parsed) => parsed,
@@ -187,7 +188,7 @@ pub(crate) async fn handle_update_evaluators(
 
     let state = state.clone();
     run_activation(move || {
-        state.try_activate(evaluators, RevisionOrigin::Api, None, expected_revision)
+        state.try_activate(evaluators, RevisionOrigin::Api, actor, expected_revision)
     })
     .await
 }
@@ -221,6 +222,7 @@ pub(crate) async fn handle_activate_revision(
     state: &EvaluatorState,
     source_id: u64,
     body: &str,
+    actor: Option<String>,
 ) -> Response<Vec<u8>> {
     let expected_revision = match parse_activate_request(body) {
         Ok(rev) => rev,
@@ -228,7 +230,7 @@ pub(crate) async fn handle_activate_revision(
     };
 
     let state = state.clone();
-    run_activation(move || state.rollback(source_id, expected_revision)).await
+    run_activation(move || state.rollback(source_id, actor, expected_revision)).await
 }
 
 async fn run_activation(
@@ -327,7 +329,7 @@ mod tests {
     #[tokio::test]
     async fn misspelled_update_does_not_clear_configuration() {
         let state = EvaluatorState::new();
-        let response = handle_update_evaluators(&state, r#"{"evalutors": []}"#).await;
+        let response = handle_update_evaluators(&state, r#"{"evalutors": []}"#, None).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(state.revision_store().active_revision_id().is_none());
     }

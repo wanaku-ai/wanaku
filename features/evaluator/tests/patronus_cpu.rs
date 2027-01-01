@@ -245,7 +245,7 @@ async fn patronus_reuses_the_active_session_for_edits_and_rollbacks() {
         .unwrap();
     assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
     state
-        .rollback(alias_revision, Some(edited.metadata.id))
+        .rollback(alias_revision, None, Some(edited.metadata.id))
         .unwrap();
     assert_enforcement(&state, "wolf-defender", BENIGN, None).await;
 }

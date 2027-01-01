@@ -98,6 +98,8 @@ pub struct CredentialAuditRecord {
     pub expiry_category: ExpiryCategory,
     /// A stable failure reason code, when the outcome was denied or failed.
     pub failure_reason: Option<String>,
+    /// The redacted label of the verified caller, when the request has one.
+    pub actor: Option<String>,
 }
 
 impl CredentialAuditRecord {
@@ -135,6 +137,7 @@ impl CredentialAuditRecord {
             purpose,
             expiry_category: ExpiryCategory::NotCached,
             failure_reason: Some(reason_code.to_owned()),
+            actor: None,
         }
     }
 }
@@ -422,6 +425,7 @@ impl CredentialBroker {
             purpose,
             expiry_category: ExpiryCategory::NotCached,
             failure_reason: Some(kind.reason_code()),
+            actor: None,
         };
         BrokerError { kind, audit }
     }
@@ -498,6 +502,7 @@ impl Resolution {
                 purpose,
                 expiry_category: self.expiry_category,
                 failure_reason: None,
+                actor: None,
             },
         })
     }

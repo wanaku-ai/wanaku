@@ -161,6 +161,7 @@ impl ActionPolicyState {
     pub fn rollback(
         &self,
         source_id: u64,
+        actor: Option<String>,
         expected_revision: Option<u64>,
     ) -> Result<ActionPolicyRevision, RevisionError> {
         let policy = self
@@ -170,7 +171,7 @@ impl ActionPolicyState {
             policy,
             ActivatePolicyParams {
                 origin: RevisionOrigin::Api,
-                actor: None,
+                actor,
                 expected_revision,
             },
         )
@@ -332,7 +333,7 @@ mod tests {
         let first = activate(&state, policy("first"), None).expect("first");
         let second = activate(&state, policy("second"), Some(first.metadata.id)).expect("second");
         let restored = state
-            .rollback(first.metadata.id, Some(second.metadata.id))
+            .rollback(first.metadata.id, None, Some(second.metadata.id))
             .expect("rollback");
         assert!(restored.metadata.id > second.metadata.id);
         assert_eq!(restored.policy.rules[0].id, "first");

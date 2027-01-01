@@ -24,6 +24,8 @@ Create a `"finance"` namespace:
 wanaku namespaces create finance --no-auth
 ```
 
+To deny requests that have no verified caller, set `authRequired` on the namespace. See [Require an identity](../operate/authentication.md#require-an-identity).
+
 Register a forward in the `finance` namespace:
 
 ```bash

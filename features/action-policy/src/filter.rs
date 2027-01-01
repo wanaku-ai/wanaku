@@ -12,6 +12,7 @@ use wanaku_types::audit::{AuditCategory, AuditDecision, AuditEvent, AuditHandle,
 use wanaku_types::governance::{
     EnforcementMode, FailureBehavior, GovernanceConfig, GovernancePosture, NoMatchBehavior,
 };
+use wanaku_types::identity::RequestIdentity;
 use wanaku_types::metadata::VIRTUAL_NAMESPACE_METADATA_KEY;
 use wanaku_types::registry::{DEFAULT_NAMESPACE, ToolRegistry};
 use wanaku_types::{PROMPTS_GET, RESOURCES_READ, TOOLS_CALL};
@@ -193,6 +194,7 @@ struct RequestEvaluation<'a> {
     concrete_namespace: Option<&'a str>,
     selected_tool: Option<&'a wanaku_types::registry::ToolEntry>,
     selected_resource: Option<&'a ResourceResolution>,
+    identity: Option<&'a RequestIdentity>,
 }
 
 impl<'a> RequestEvaluation<'a> {
@@ -219,6 +221,7 @@ impl<'a> RequestEvaluation<'a> {
             registry,
             id,
             agent: ctx.get_metadata("wanaku.a2a.agent"),
+            identity: ctx.extensions.get(),
         }
     }
 }
@@ -235,6 +238,7 @@ struct DecisionAuditContext<'a> {
     virtual_namespace: Option<&'a str>,
     concrete_namespace: Option<&'a str>,
     invocation: Option<&'a wanaku_types::wasm::InvocationContext>,
+    identity: Option<&'a RequestIdentity>,
 }
 
 impl<'a> DecisionAuditContext<'a> {
@@ -261,6 +265,7 @@ impl<'a> DecisionAuditContext<'a> {
             invocation: ctx
                 .extensions
                 .get::<wanaku_types::wasm::InvocationContext>(),
+            identity: ctx.extensions.get(),
         })
     }
 }
@@ -341,6 +346,9 @@ fn scoped_action_context(
         input.registry,
         input.selected_resource,
     )?;
+    if let Some(identity) = input.identity {
+        context = context.with_actor(identity.into());
+    }
     match (input.method, input.selected_tool) {
         (TOOLS_CALL, Some(tool)) => context = context.with_labels(to_labels(&tool.labels)),
         _ => {}
@@ -577,6 +585,7 @@ fn record_event(
     event.namespace = namespace.map(str::to_owned);
     add_scope_attributes(&mut event, audit);
     event.filter = Some("wanaku_action_policy".to_owned());
+    event.attribute_to(audit.identity);
     event.target_type = target_type(&event.operation).map(str::to_owned);
     event.policy_revision.clone_from(&audit.policy_revision);
     event.target = audit.target.map(str::to_owned);
@@ -835,6 +844,7 @@ mod tests {
             concrete_namespace: None,
             selected_tool: None,
             selected_resource: None,
+            identity: None,
         }
     }
 
@@ -856,6 +866,7 @@ mod tests {
             virtual_namespace: None,
             concrete_namespace: None,
             invocation: None,
+            identity: None,
         }
     }
 
@@ -1030,6 +1041,7 @@ mod tests {
             agent: None,
             selected_tool: Some(&selected),
             selected_resource: None,
+            identity: None,
         });
         assert_denied(action, DEFAULT_DENY_REASON_CODE);
     }
@@ -1056,6 +1068,7 @@ mod tests {
             agent: None,
             selected_tool: None,
             selected_resource: None,
+            identity: None,
         });
         assert!(matches!(action, FilterAction::Continue));
         Ok(())
@@ -1470,6 +1483,54 @@ mod tests {
                 ..basic_evaluation("SendMessage", &body, &policy, (&posture, &registry, &id))
             }),
             "agent_denied",
+        );
+    }
+
+    fn verified_identity() -> wanaku_types::identity::RequestIdentity {
+        let root = serde_yaml::from_str(
+            "identity: {issuer: 'https://idp.example', trusted_proxies: ['192.0.2.1']}",
+        )
+        .expect("yaml");
+        let adapter = wanaku_types::identity::TrustedProxyAdapter::from_config(
+            Some(&root),
+            wanaku_types::startup::AuthBoundary::TrustedProxy,
+        )
+        .expect("valid configuration")
+        .expect("adapter");
+        let mut headers = http::HeaderMap::new();
+        headers.insert("x-forwarded-user", "user-1".parse().expect("header"));
+        headers.insert("x-forwarded-groups", "role:admin".parse().expect("header"));
+        adapter
+            .resolve("192.0.2.1".parse().ok(), &headers)
+            .expect("identity")
+    }
+
+    #[test]
+    fn verified_identity_populates_the_policy_actor() {
+        let identity = verified_identity();
+        let registry = RuntimeRegistry::new();
+        let policy = compile_policy(&serde_json::json!({
+            "id": "allow", "effect": "allow", "selectors": {"operation": "tools/call"}
+        }));
+        let posture = GovernancePosture::default();
+        let id = serde_json::json!(7);
+        let body = request(TOOLS_CALL, &serde_json::json!({"name": "echo"}));
+        let view = McpRequestView::parse(Some(&body)).expect("valid request");
+        let input = RequestEvaluation {
+            identity: Some(&identity),
+            ..basic_evaluation(TOOLS_CALL, &body, &policy, (&posture, &registry, &id))
+        };
+        let context = scoped_action_context(&input, &view).expect("valid action");
+        let actor = context.actor().expect("actor");
+        assert_eq!(actor.principal_id(), "user-1");
+        assert_eq!(actor.issuer(), "https://idp.example");
+        assert_eq!(
+            serde_json::json!(actor.attributes()),
+            serde_json::json!({
+                "roles": ["role:admin"],
+                "authentication_method": "trusted_proxy",
+                "claims": {},
+            })
         );
     }
 

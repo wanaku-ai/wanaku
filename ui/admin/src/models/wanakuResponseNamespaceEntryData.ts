@@ -10,7 +10,10 @@ import type { WanakuResponseNamespaceEntryDataLabels } from "./wanakuResponseNam
 export type WanakuResponseNamespaceEntryData = {
   /** @nullable */
   audience?: string | null;
-  /** @nullable */
+  /**
+   * Deny MCP and A2A requests to this namespace without a verified identity.
+   * @nullable
+   */
   authRequired?: boolean | null;
   labels?: WanakuResponseNamespaceEntryDataLabels;
   /**

@@ -685,6 +685,7 @@ fn record(
         "MCP content inspection completed.",
     );
     event.filter = Some(FILTER.to_owned());
+    event.attribute_to(ctx.extensions.get());
     event.namespace = Some(namespace.to_owned());
     event.request_id = ctx.request_id().map(str::to_owned);
     if let Some(execution) = ctx.extensions.get::<wanaku_types::audit::McpExecutionId>() {

@@ -14,6 +14,7 @@ use praxis_protocol::http::pingora::context::PingoraRequestCtx;
 use serde_json::{Value, json};
 use wanaku_infra::{mcp_client::McpInvoker, registry::RuntimeRegistry, trace::LocalParent};
 use wanaku_types::{
+    identity::RequestIdentity,
     registry::ToolRegistry,
     wasm::{HostError, HostErrorKind, InvocationContext, McpHostClient, McpHostFactory},
 };
@@ -68,6 +69,7 @@ impl McpHostFactory for HostFactory {
                 .extensions
                 .get::<praxis_filter::AuthenticatedIdentity>()
                 .cloned(),
+            request_identity: ctx.extensions.get::<RequestIdentity>().cloned(),
         }))
     }
 }
@@ -131,6 +133,7 @@ struct ScopedClient {
     trace_parent: Option<LocalParent>,
     identity: Option<praxis_filter::AuthenticatedIdentity>,
     external_authorization: Option<wanaku_types::authorization::ExternalAuthorization>,
+    request_identity: Option<RequestIdentity>,
 }
 
 #[async_trait::async_trait]
@@ -277,6 +280,9 @@ impl ScopedClient {
             protocol.extensions.insert(parent.clone());
         }
         if let Some(identity) = &self.identity {
+            protocol.extensions.insert(identity.clone());
+        }
+        if let Some(identity) = &self.request_identity {
             protocol.extensions.insert(identity.clone());
         }
         if let Some(invoker) = &self.invoker {

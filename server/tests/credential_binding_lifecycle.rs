@@ -65,6 +65,7 @@ fn app(rotation: Arc<AtomicUsize>) -> Result<App, Error> {
             pipeline: &pipeline,
             wanaku_config: None,
             governance,
+            identity: None,
             plugins_dir: None,
         },
         AppResources {

@@ -7326,6 +7326,7 @@ name = "wanaku-server"
 version = "0.4.0-dev"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "bytes",
  "clap",
  "form_urlencoded",
@@ -7376,9 +7377,11 @@ name = "wanaku-types"
 version = "0.4.0-dev"
 dependencies = [
  "async-trait",
+ "base64 0.22.1",
  "futures",
  "hex",
  "http",
+ "ipnet",
  "praxis-proxy-filter",
  "rand 0.10.5",
  "serde",

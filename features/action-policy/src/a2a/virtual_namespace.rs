@@ -1,5 +1,6 @@
 use bytes::Bytes;
 use praxis_filter::{FilterAction, HttpFilterContext};
+use wanaku_filters::identity::{identity_missing, unauthorized};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::registry::NamespaceRegistry;
 
@@ -19,21 +20,36 @@ pub(super) fn catalog(ctx: &HttpFilterContext<'_>, public_origin: &str) -> Optio
             "use GET to list virtual namespace agents",
         ));
     }
-    let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
-        return Some(super::route_error(503, "registry unavailable"));
+    let registry = match catalog_registry(ctx, name) {
+        Ok(registry) => registry,
+        Err(action) => return Some(action),
     };
-    if registry
-        .get_namespace(name)
-        .is_none_or(|entry| !entry.is_virtual())
-    {
-        return Some(super::route_error(404, "virtual namespace not found"));
-    }
     let agents = catalog_entries(registry, name, public_origin);
     Some(FilterAction::Reject(
         wanaku_filters::response::json_response(Bytes::from(
             serde_json::json!({"agents": agents}).to_string(),
         )),
     ))
+}
+
+/// The registry, when the virtual namespace exists and the caller can list it.
+fn catalog_registry<'a>(
+    ctx: &'a HttpFilterContext<'_>,
+    name: &str,
+) -> Result<&'a RuntimeRegistry, FilterAction> {
+    let Some(registry) = ctx.extensions.get::<RuntimeRegistry>() else {
+        return Err(super::route_error(503, "registry unavailable"));
+    };
+    if registry
+        .get_namespace(name)
+        .is_none_or(|entry| !entry.is_virtual())
+    {
+        return Err(super::route_error(404, "virtual namespace not found"));
+    }
+    if identity_missing(ctx, "a2a", "discovery", name, None) {
+        return Err(FilterAction::Reject(unauthorized()));
+    }
+    Ok(registry)
 }
 
 /// The agents of a virtual namespace with their proxy URLs, sorted by name.

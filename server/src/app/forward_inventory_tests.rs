@@ -123,6 +123,7 @@ fn app() -> Result<App, TestError> {
             pipeline: &pipeline,
             wanaku_config: None,
             governance,
+            identity: None,
             plugins_dir: None,
         },
         AppResources {

@@ -78,6 +78,7 @@ tracing-opentelemetry = { workspace = true }
 stats_alloc = "0.1.10"
 bytes = { workspace = true }
 tracing-subscriber = "0.3"
+base64 = "0.22"
 wiremock = "0.6"
 
 [[example]]

@@ -16,6 +16,7 @@ pub use handlers::{
 pub use persistence::{RegistryPersistenceService, registry_persistence_service};
 pub use reconnect::{ForwardReconnectService, reconnect_service};
 
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -26,6 +27,9 @@ use pingora_core::protocols::http::ServerSession;
 use wanaku_infra::credentials::{CredentialAuditSink, CredentialBroker};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::feature::{Feature, HttpContext};
+use wanaku_types::identity::{
+    MANAGEMENT_LISTENER, RequestIdentity, TrustedProxyAdapter, strip_identity_headers,
+};
 
 use self::handlers::{
     handle_binding_delete, handle_binding_get, handle_binding_list, handle_binding_write,
@@ -54,6 +58,7 @@ pub struct WanakuManagementService {
     broker: Arc<CredentialBroker>,
     audit_sink: Option<Arc<dyn CredentialAuditSink>>,
     features: Arc<Vec<Box<dyn Feature>>>,
+    identity: Option<Arc<TrustedProxyAdapter>>,
     #[cfg(feature = "ui")]
     ui_path: Option<std::path::PathBuf>,
 }
@@ -78,9 +83,48 @@ impl WanakuManagementService {
             audit_sink,
             features: Arc::new(features),
             writers: Arc::new(tokio::sync::Semaphore::new(16)),
+            identity: None,
             #[cfg(feature = "ui")]
             ui_path,
         }
+    }
+
+    /// Attach the configured request identity adapter.
+    #[must_use]
+    pub fn with_identity(mut self, identity: Option<Arc<TrustedProxyAdapter>>) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// Establish the identity of one request and remove its identity headers.
+    /// Returns an HTTP 401 response when the listener requires an identity.
+    fn identify(
+        &self,
+        peer: Option<IpAddr>,
+        path: &str,
+        headers: &mut http::HeaderMap,
+    ) -> Result<Option<RequestIdentity>, Response<Vec<u8>>> {
+        let adapter = self.identity.as_ref();
+        let identity = adapter.and_then(|adapter| adapter.resolve(peer, headers));
+        strip_identity_headers(headers);
+        let required = adapter.is_some_and(|adapter| adapter.requires(MANAGEMENT_LISTENER));
+        if required && identity.is_none() && !matches!(path, "/health" | "/healthz") {
+            return Err(json_err(
+                StatusCode::UNAUTHORIZED,
+                wanaku_filters::identity::IDENTITY_REQUIRED_MESSAGE,
+            ));
+        }
+        Ok(identity)
+    }
+
+    /// The embedded admin UI response, when the path belongs to the UI.
+    #[cfg(feature = "ui")]
+    fn ui_response(&self, path: &str) -> Option<Response<Vec<u8>>> {
+        if path == "/" {
+            return Some(redirect_response("/admin/"));
+        }
+        path.starts_with("/admin")
+            .then(|| ui::serve_ui(&self.ui_path, path))
     }
 
     /// Dispatch one management API request.
@@ -100,11 +144,13 @@ impl WanakuManagementService {
         let query = ctx.query.map(str::to_owned);
         let body = ctx.body.map(str::to_owned);
         let headers = ctx.headers.clone();
+        let identity = ctx.identity.cloned();
         // Feature handlers can use synchronous stores. Keep all mutation
         // handling off runtime workers, including the registry commit wait.
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers);
+            let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers)
+                .with_identity(identity.as_ref());
             service.write(&ctx)
         })
         .await
@@ -172,6 +218,14 @@ fn registry_write(ctx: &HttpContext<'_>) -> bool {
         || matches!(resolve_forward_route(method, path), ForwardRoute::Delete(_))
 }
 
+/// The address of the TCP peer, without any forwarded address.
+fn peer_ip(session: &ServerSession) -> Option<IpAddr> {
+    session
+        .client_addr()
+        .and_then(|address| address.as_inet())
+        .map(std::net::SocketAddr::ip)
+}
+
 #[async_trait]
 impl ServeHttp for WanakuManagementService {
     async fn response(&self, http_session: &mut ServerSession) -> Response<Vec<u8>> {
@@ -180,17 +234,15 @@ impl ServeHttp for WanakuManagementService {
         let path = uri.path().to_owned();
         let query = uri.query().map(std::borrow::ToOwned::to_owned);
         let method = req.method.as_str().to_owned();
-        let headers = req.headers.clone();
+        let mut headers = req.headers.clone();
+        let identity = match self.identify(peer_ip(http_session), &path, &mut headers) {
+            Ok(identity) => identity,
+            Err(response) => return response,
+        };
 
         #[cfg(feature = "ui")]
-        {
-            if path == "/" {
-                return redirect_response("/admin/");
-            }
-
-            if path.starts_with("/admin") {
-                return ui::serve_ui(&self.ui_path, &path);
-            }
+        if let Some(response) = self.ui_response(&path) {
+            return response;
         }
 
         let body = match method.as_str() {
@@ -203,7 +255,8 @@ impl ServeHttp for WanakuManagementService {
             _ => None,
         };
 
-        let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers);
+        let ctx = HttpContext::new(&method, &path, query.as_deref(), body.as_deref(), &headers)
+            .with_identity(identity.as_ref());
         self.dispatch(&ctx).await
     }
 }

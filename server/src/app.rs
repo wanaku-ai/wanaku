@@ -21,6 +21,7 @@ use wanaku_types::audit::{AuditHandle, AuditPersistence};
 use wanaku_types::credentials::CredentialBinding;
 use wanaku_types::feature::Feature;
 use wanaku_types::governance::GovernanceConfig;
+use wanaku_types::identity::TrustedProxyAdapter;
 use wanaku_types::persistence::PersistenceBackend;
 use wanaku_types::registry::{ForwardEntry, ForwardRegistry, NamespaceEntry};
 
@@ -35,6 +36,8 @@ pub struct AppSettings<'a> {
     pub wanaku_config: Option<&'a serde_yaml::Value>,
     /// Validated governance posture configuration.
     pub governance: GovernanceConfig,
+    /// Adapter that builds the request identity, when one is configured.
+    pub identity: Option<TrustedProxyAdapter>,
     /// Directory that contains the UI plugin subdirectories.
     pub plugins_dir: Option<PathBuf>,
 }
@@ -135,7 +138,8 @@ impl App {
             broker.clone(),
             Some(core.audit_sink.clone()),
             core.features,
-        );
+        )
+        .with_identity(core.identity);
 
         Ok(Self {
             registry: core.registry,
@@ -156,6 +160,7 @@ struct CoreRuntime {
     audit_store: InMemoryAuditStore,
     audit_sink: Arc<dyn CredentialAuditSink>,
     features: Vec<Box<dyn Feature>>,
+    identity: Option<Arc<TrustedProxyAdapter>>,
 }
 
 fn build_core(
@@ -175,39 +180,37 @@ fn build_core(
     );
     let audit_store = audit.store();
     let audit_sink = audit.credential_audit_sink();
+    let identity = settings
+        .identity
+        .clone()
+        .map(|adapter| Arc::new(adapter.with_redactor(audit.redactor())));
     let features = build_features(audit, &metrics_store, settings, &registry, persistence)?;
 
-    configure_features(
-        settings.wanaku_config,
-        &registry,
-        broker,
-        &audit_sink,
-        &features,
-    )?;
-    Ok(CoreRuntime {
+    let core = CoreRuntime {
         registry,
         audit_store,
         audit_sink,
         features,
-    })
+        identity,
+    };
+    configure_features(settings.wanaku_config, &core, broker)?;
+    Ok(core)
 }
 
 /// Load the bootstrap configuration, then let each feature validate it.
 fn configure_features(
     wanaku_config: Option<&serde_yaml::Value>,
-    registry: &RuntimeRegistry,
+    core: &CoreRuntime,
     broker: &Arc<CredentialBroker>,
-    audit_sink: &Arc<dyn CredentialAuditSink>,
-    features: &[Box<dyn Feature>],
 ) -> Result<(), String> {
     load_config(
         wanaku_config,
-        registry,
+        &core.registry,
         broker,
-        Some(audit_sink.clone()),
-        features,
+        Some(core.audit_sink.clone()),
+        &core.features,
     )?;
-    for feature in features {
+    for feature in &core.features {
         feature.validate_startup()?;
     }
     Ok(())
@@ -253,7 +256,8 @@ fn build_pipelines(
             &settings.governance,
             broker,
             &core.features,
-        ),
+        )
+        .with_identity(core.identity.clone()),
     )
     .map_err(|error| error.to_string())?;
     Ok((health_registry, kv_stores, pipelines))

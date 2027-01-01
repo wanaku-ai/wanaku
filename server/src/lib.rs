@@ -273,6 +273,10 @@ fn register_wanaku_filters(registry: &mut praxis_filter::FilterRegistry) {
 fn register_protocol_filters(registry: &mut praxis_filter::FilterRegistry) {
     praxis_filter::register_filters!(
         @register registry,
+        http "wanaku_identity" => wanaku_filters::IdentityFilter::from_config
+    );
+    praxis_filter::register_filters!(
+        @register registry,
         http "wanaku_conversation_trace" => wanaku_filters::trace::ConversationTraceFilter::from_config
     );
     praxis_filter::register_filters!(

@@ -193,9 +193,9 @@ The MCP evaluator is not part of the initial A2A pipeline. A2A policy allows do 
 
 ## Identity and follow-up work
 
-The initial implementation does not populate a trusted actor identity. A deployment can protect the A2A listener with an external authentication proxy. That authentication does not supply a verified actor context to Wanaku's policy engine.
+When you configure a [request identity](../operate/authentication.md#request-identity), Wanaku supplies the verified actor to the policy engine and to the audit events of A2A requests. A namespace with `authRequired: true` denies A2A requests that have no identity. Policy rules cannot select an actor yet.
 
-Complete the initial A2A implementation in [#383](https://github.com/wanaku-ai/wanaku/issues/383) first. Resolve trusted identity and authorization in [#503](https://github.com/wanaku-ai/wanaku/issues/503) next. Then implement these follow-up tasks:
+Complete the initial A2A implementation in [#383](https://github.com/wanaku-ai/wanaku/issues/383) first. Resolve identity-based authorization in [#503](https://github.com/wanaku-ai/wanaku/issues/503) next. Then implement these follow-up tasks:
 
 - [#2069](https://github.com/wanaku-ai/wanaku/issues/2069): A2A-to-MCP bridging and verified parent task context.
 - [#2070](https://github.com/wanaku-ai/wanaku/issues/2070): A2A integration with the shared approval workflow in [#1967](https://github.com/wanaku-ai/wanaku/issues/1967).

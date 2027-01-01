@@ -83,6 +83,7 @@ macro_rules! body_filter_boilerplate {
 }
 
 pub mod credentials;
+pub mod identity;
 pub mod integrity;
 pub mod invoker;
 pub mod json_rpc;
@@ -101,6 +102,7 @@ pub mod tool_list;
 pub mod trace;
 pub mod wasm;
 
+pub use identity::IdentityFilter;
 pub use mcp_id::McpIdFilter;
 pub use mcp_init::McpInitFilter;
 pub use namespace::NamespaceFilter;

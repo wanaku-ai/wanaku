@@ -118,6 +118,106 @@ The management proxy accepts the same bearer tokens for `/api/` requests. It pro
 
 Every namespace endpoint requires a token. Wanaku has no unauthenticated `public` namespace. A namespace named `public` requires a token, like all other namespaces. The proxy permits requests without a token only for OAuth discovery (`/.well-known/`), `/authorize`, `/token`, `/register`, and CORS preflight (`OPTIONS`) requests.
 
+## Request identity
+
+oauth2-proxy verifies each caller. Wanaku can read the result and use it as the identity of the request. Wanaku does not validate tokens, and it does not become an identity provider.
+
+The identity states who made the request. It does not grant access by itself. Wanaku uses it to attribute audit events and revisions, to supply the actor to the policy engine, and to deny requests that have no identity where you require one.
+
+### Configure the identity boundary
+
+1. Restrict each Wanaku listener to its proxy with network controls. See [Secure a Wanaku deployment](secure-a-deployment.md#identity-boundary).
+2. Set `WANAKU_AUTH_BOUNDARY=trusted_proxy`.
+3. Add an `identity` section to `wanaku.yaml`:
+
+```yaml
+identity:
+  issuer: "http://localhost:8543/realms/wanaku"
+  trusted_proxies: ["127.0.0.1/32"]
+  required_listeners: [management]
+  tenant_claim: "organization_id"
+  workload_claim: "azp"
+  claims: ["department"]
+```
+
+| Key | Required | Description |
+|---|---|---|
+| `issuer` | Yes | Issuer URL of the identity provider that the proxy trusts. Use the same value as `OAUTH2_PROXY_OIDC_ISSUER_URL`. |
+| `trusted_proxies` | Yes | IP addresses or CIDR ranges of the proxies. A range that contains every address is invalid. Hostnames are invalid. |
+| `required_listeners` | No | Names of the HTTP listeners that reject each request without an identity. Use `management` for the management API, and the pipeline listener names, for example `mcp`, `inference`, and `a2a`, for the other listeners. |
+| `tenant_claim` | No | Token claim that holds the tenant or organization. The claim value must be a string. |
+| `workload_claim` | No | Token claim that holds the agent or workload identifier. The claim value must be a string. |
+| `claims` | No | Names of a maximum of 16 more token claims to copy. Each value must be a string, a number, a boolean, or a list of strings. |
+
+Wanaku stops at startup when the section is invalid, when a listener name is unknown, or when `WANAKU_AUTH_BOUNDARY` is not `trusted_proxy`. Without the section, no request has an identity.
+
+### Identity fields
+
+| Field | Source |
+|---|---|
+| Issuer | `identity.issuer`. The proxy sends no issuer header, so each proxy must trust one issuer only. |
+| Subject | `X-Forwarded-User`. oauth2-proxy sets it to the `sub` claim. |
+| Roles | `X-Forwarded-Groups`, without changes. Keycloak roles have the `role:` prefix, and client roles have the `role:<client>:` prefix. Commas separate the values, so do not use a comma in a role name or a group name. |
+| Tenant | The `tenant_claim` claim of the token in `Authorization`. |
+| Agent or workload | The `workload_claim` claim of the token in `Authorization`. |
+| Authentication method | `trusted_proxy`. |
+| Projected claims | The `claims` names, from the token in `Authorization`. |
+
+Wanaku never stores the token in the identity.
+
+The same headers apply to the two types of caller:
+
+- **User session.** `X-Forwarded-User` is the subject of the user. With `OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=true`, `Authorization` contains the ID token of the session.
+- **Service-account bearer token.** `OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS=true` lets the proxy accept the token. `X-Forwarded-User` is the subject of the service account. In Keycloak, this is the ID of its service-account user. `Authorization` contains the token of the caller. The token must have an audience that the proxy accepts.
+
+An ID token and an access token can contain different claims. Map each claim that you configure into both tokens.
+
+### Proxy requirements
+
+- Keep `OAUTH2_PROXY_PASS_USER_HEADERS=true`. The proxy then replaces the `X-Forwarded-User` and `X-Forwarded-Groups` values that a caller sends.
+- Keep `OAUTH2_PROXY_SKIP_AUTH_STRIP_HEADERS` at its default value, `true`. The proxy then removes these headers on routes that skip authentication.
+- Do not set `OAUTH2_PROXY_PREFER_EMAIL_TO_USER`. An email address is not a stable subject.
+- Set `tenant_claim`, `workload_claim`, or `claims` only when `OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=true`. Wanaku does not check the token signature. If the proxy passes the `Authorization` value of the caller without verification, a caller can forge the claims.
+
+### When Wanaku ignores identity headers
+
+Wanaku compares the TCP peer address with `trusted_proxies`. It does not use `X-Forwarded-For`. If the address is not in the list, Wanaku ignores the identity headers.
+
+Wanaku also supplies no identity, and logs `trusted proxy identity rejected` with a reason, in these conditions:
+
+- An identity header or `Authorization` occurs more than one time.
+- A value is not valid text or is longer than 256 bytes, or a projected claim is larger than 1024 bytes.
+- The request has more than 128 roles.
+- The `iss` or `sub` claim of the token does not agree with the issuer or with `X-Forwarded-User`.
+- A configured claim has an unsupported type.
+
+Wanaku never reads `X-Auth-Request-*`, `X-Forwarded-Email`, `X-Forwarded-Preferred-Username`, or `X-Forwarded-Access-Token`. oauth2-proxy does not remove `X-Auth-Request-*` headers from a request, so a caller can forge them.
+
+After it reads the identity, Wanaku removes all of these headers from every request, also from a trusted proxy. An upstream cannot receive them, and `WANAKU_FORWARD_HEADERS` cannot forward them.
+
+### Require an identity
+
+Set `authRequired: true` on a namespace through the management API, or `auth_required: true` in the `namespaces` section of `wanaku.yaml`. Wanaku then denies each MCP and A2A request to the namespace that has no identity:
+
+- MCP requests get the JSON-RPC error `-32001` with the message `authentication required`.
+- A2A requests, which include agent cards, get HTTP 401.
+
+A virtual namespace requires an identity when its own entry or one of its members requires it.
+
+Use `required_listeners` for the management and inference listeners, which have no namespaces. A request without an identity gets HTTP 401. CORS preflight requests, the management health checks, and the OAuth discovery and login routes of the MCP listener stay public.
+
+Each denial on a pipeline listener creates an audit event with the reason code `identity_required`.
+
+> **Upgrade note:** earlier versions stored `authRequired` and did not enforce it. A namespace that has `authRequired: true` now denies all requests until you configure the `identity` section.
+
+### Audit events and revisions
+
+Wanaku sets `actor` to `<issuer>#<subject>` and `workload` to the workload identifier. The actor occurs in policy, evaluator, integrity, routing, credential, simulation, and administrative audit events, and in the action-policy and evaluator revisions that the requester creates or restores. Wanaku applies the [audit redaction rules](../govern/redaction.md) before it stores the value. Startup revisions have no actor.
+
+### Inference listener
+
+The inference listener sends the `Authorization` header of the request to the model provider. With `OAUTH2_PROXY_PASS_AUTHORIZATION_HEADER=true`, the proxy replaces the provider key with the token of the user, and the provider receives that token. Use a separate oauth2-proxy instance without this option for port 8083. Requests through that instance have a subject and roles, but the token must not supply claims. Thus, do not configure the claim keys on a Wanaku instance that receives inference requests through such a proxy.
+
 ## Logging out
 
 `wanaku auth logout` clears the CLI's saved credentials. It does not end a browser session or revoke a token that was already issued.

@@ -11,6 +11,7 @@ pub mod credentials;
 pub mod feature;
 pub mod governance;
 pub mod http_response;
+pub mod identity;
 pub mod integrity;
 pub mod interactions;
 pub mod mcp;

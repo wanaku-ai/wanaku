@@ -32,6 +32,7 @@ pub use wanaku_infra::credentials::CredentialRedactor;
 use wanaku_types::credentials::CredentialPurpose;
 use wanaku_types::credentials::binding::{CredentialBinding, UseScope};
 use wanaku_types::credentials::injection::detect_collisions;
+use wanaku_types::identity::RequestIdentity;
 use wanaku_types::registry::{BindingRegistry, ForwardEntry};
 
 use crate::routing_audit::RoutingAudit;
@@ -240,15 +241,37 @@ pub async fn inject_forward_credentials(
     let audit_sink = ctx
         .extensions
         .get::<Arc<dyn CredentialAuditSink>>()
-        .map(AsRef::as_ref);
+        .map(|sink| AttributedSink {
+            sink: sink.as_ref(),
+            actor: ctx
+                .extensions
+                .get::<RequestIdentity>()
+                .map(|identity| identity.actor().to_owned()),
+        });
     inject_forward_credentials_inner(
         broker.as_ref(),
         registry,
-        audit_sink,
+        audit_sink
+            .as_ref()
+            .map(|sink| sink as &dyn CredentialAuditSink),
         request,
         forward_headers,
     )
     .await
+}
+
+/// Adds the verified caller to each brokerage record of one request.
+struct AttributedSink<'a> {
+    sink: &'a dyn CredentialAuditSink,
+    actor: Option<String>,
+}
+
+impl CredentialAuditSink for AttributedSink<'_> {
+    fn record_credential_audit(&self, record: &CredentialAuditRecord) {
+        let mut record = record.clone();
+        record.actor.clone_from(&self.actor);
+        self.sink.record_credential_audit(&record);
+    }
 }
 
 /// The pure brokerage core, independent of the filter context.

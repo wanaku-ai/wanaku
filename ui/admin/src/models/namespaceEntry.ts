@@ -10,7 +10,10 @@ import type { NamespaceEntryLabels } from "./namespaceEntryLabels";
 export interface NamespaceEntry {
   /** @nullable */
   audience?: string | null;
-  /** @nullable */
+  /**
+   * Deny MCP and A2A requests to this namespace without a verified identity.
+   * @nullable
+   */
   authRequired?: boolean | null;
   labels?: NamespaceEntryLabels;
   /**

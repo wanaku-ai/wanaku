@@ -63,6 +63,7 @@ fn build_with_governance(
             pipeline,
             wanaku_config,
             governance,
+            identity: None,
             plugins_dir: None,
         },
         AppResources {
@@ -113,6 +114,7 @@ fn embedding_filter_is_available_to_the_assembled_pipeline() {
             pipeline: &pipeline,
             wanaku_config: None,
             governance: GovernanceConfig::default(),
+            identity: None,
             plugins_dir: None,
         },
         AppResources {
@@ -601,6 +603,74 @@ async fn audit_events(app: &App) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn protected_members_deny_virtual_and_a2a_requests_without_identity() {
+    let app = build_app();
+    for body in [
+        json!({"name":"open"}),
+        json!({"name":"secure","authRequired":true}),
+    ] {
+        let body = body.to_string();
+        let (status, _) = manage(&app, "POST", "/api/v1/namespaces", Some(&body)).await;
+        assert_eq!(status, 200);
+    }
+    create_integration_namespace(&app, &["open", "secure"]).await;
+    register_worker_agent(&app, "secure").await;
+
+    let list = json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}});
+    for (path, code) in [
+        ("/open/mcp", None),
+        ("/secure/mcp", Some(-32001)),
+        ("/virtual-ns/integration/mcp", Some(-32001)),
+    ] {
+        let response = mcp_at(&app, path, &list).await.unwrap();
+        assert_eq!(response["error"]["code"].as_i64(), code, "{response}");
+    }
+    for path in [
+        "/virtual-ns/integration/a2a",
+        "/secure/a2a/worker/.well-known/agent-card.json",
+    ] {
+        let response = protocol_request(&app, "a2a", http::Method::GET, path, &Value::Null)
+            .await
+            .unwrap();
+        assert_eq!(response["error"], "authentication required", "{path}");
+    }
+}
+
+#[test]
+fn identity_requires_known_listener_names() {
+    let pipeline = wanaku_server::load_config(None).unwrap();
+    for (listener, valid) in [
+        ("inference", true),
+        ("management", true),
+        ("infrence", false),
+    ] {
+        let config = serde_yaml::from_str(&format!(
+            "identity: {{issuer: 'https://idp.example', trusted_proxies: ['192.0.2.1'], required_listeners: [{listener}]}}"
+        ))
+        .unwrap();
+        let identity = wanaku_types::identity::TrustedProxyAdapter::from_config(
+            Some(&config),
+            wanaku_types::startup::AuthBoundary::TrustedProxy,
+        )
+        .unwrap();
+        let app = App::build(
+            &AppSettings {
+                pipeline: &pipeline,
+                wanaku_config: Some(&config),
+                governance: GovernanceConfig::default(),
+                identity,
+                plugins_dir: None,
+            },
+            AppResources {
+                persistence: AppPersistence::default(),
+                broker: Arc::new(CredentialBroker::new(ResolverRegistry::new())),
+            },
+        );
+        assert_eq!(app.is_ok(), valid, "{listener}");
+    }
+}
+
+#[tokio::test]
 async fn management_tool_toggle_is_reflected_in_mcp_tools_list() {
     let app = build_app();
     register_tool(&app, "weather");
@@ -727,6 +797,7 @@ fn build_with_registry_backend(backend: Arc<dyn PersistenceBackend>) -> Result<A
             pipeline: &pipeline,
             wanaku_config: Some(&config),
             governance: GovernanceConfig::default(),
+            identity: None,
             plugins_dir: None,
         },
         AppResources {
@@ -1018,6 +1089,7 @@ fn tracing_app() -> App {
             pipeline: &pipeline,
             wanaku_config: None,
             governance,
+            identity: None,
             plugins_dir: None,
         },
         AppResources {

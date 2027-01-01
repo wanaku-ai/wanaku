@@ -212,14 +212,14 @@ impl Feature for EvaluatorFeature {
             EvaluatorRoute::Status => handle_status(&self.state, &self.governance, ctx.query),
             EvaluatorRoute::ListEvaluators => handle_list_evaluators(&self.state),
             EvaluatorRoute::UpdateEvaluators => {
-                handle_update_evaluators(&self.state, ctx.body.unwrap_or("")).await
+                handle_update_evaluators(&self.state, ctx.body.unwrap_or(""), ctx.actor()).await
             }
             EvaluatorRoute::ListLlmConnections => handle_list_llm_connections(&self.state),
             EvaluatorRoute::ListRevisions => handle_list_revisions(&self.state),
             EvaluatorRoute::ActiveRevision => handle_active_revision(&self.state),
             EvaluatorRoute::GetRevision(id) => handle_get_revision(&self.state, id),
             EvaluatorRoute::ActivateRevision(id) => {
-                handle_activate_revision(&self.state, id, ctx.body.unwrap_or("")).await
+                handle_activate_revision(&self.state, id, ctx.body.unwrap_or(""), ctx.actor()).await
             }
             EvaluatorRoute::NotFound => return None,
         };
@@ -320,6 +320,7 @@ fn administrative_event(
         explanation,
     );
     event.protocol = "http".to_owned();
+    event.attribute_to(ctx.identity);
     event.target_type = Some("evaluator_configuration".to_owned());
     event.target = Some(ctx.path.to_owned());
     event.response_status = Some(status.as_u16());

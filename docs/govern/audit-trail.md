@@ -7,7 +7,7 @@ description: Record Wanaku governance decisions in the audit store, configure re
 
 Wanaku records governance decisions in a dedicated audit store. Audit events are separate from interaction records and metrics. The stable event schema lets operators correlate a request with the controls that evaluated it and the result of the evaluation.
 
-The current schema version is `1.0`. Each event contains an event ID, a stream ID, a sequence number, an ISO 8601 UTC timestamp, a correlation ID, a decision, and a reason code. An event can also contain the namespace, operation, normalized target, actor, evaluator or filter, policy revision, response status, and duration. Administrative events use a separate category.
+The current schema version is `1.0`. Each event contains an event ID, a stream ID, a sequence number, an ISO 8601 UTC timestamp, a correlation ID, a decision, and a reason code. An event can also contain the namespace, operation, normalized target, actor, evaluator or filter, policy revision, response status, and duration. Administrative events use a separate category. The actor is the verified caller, as `<issuer>#<subject>`. It is absent when the request has no [request identity](../operate/authentication.md#request-identity).
 
 Wanaku records action-policy and evaluator decisions. Wanaku also records evaluator configuration updates and revision activations. Action-policy events retain all matched rule IDs and deny reason codes. The response to the caller still contains only the selected safe reason.
 
