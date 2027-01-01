@@ -7,8 +7,6 @@
  */
 
 export type DeleteToolParams = {
-  /**
-   * Namespace of the tool. Default: `default`
-   */
+  /** Namespace of the tool. Default: `default` */
   namespace?: string;
 };

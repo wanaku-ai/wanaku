@@ -12,13 +12,9 @@ export type ListAuditEventsParams = {
   category?: AuditCategory;
   source_instance_id?: string;
   source_event_id?: string;
-  /**
-   * Inclusive ISO 8601 start time
-   */
+  /** Inclusive ISO 8601 start time */
   from?: string;
-  /**
-   * Inclusive ISO 8601 end time
-   */
+  /** Inclusive ISO 8601 end time */
   to?: string;
   namespace?: string;
   actor?: string;
@@ -26,16 +22,10 @@ export type ListAuditEventsParams = {
   target?: string;
   decision?: AuditDecision;
   reason_code?: string;
-  /**
-   * Request correlation ID for a retained timeline. Results are ordered by sequence, newest first.
-   */
+  /** Request correlation ID for a retained timeline. Results are ordered by sequence, newest first. */
   correlation_id?: string;
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   offset?: number;
-  /**
-   * @minimum 0
-   */
+  /** @minimum 0 */
   limit?: number;
 };

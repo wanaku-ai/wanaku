@@ -6,11 +6,7 @@ import { ApiError } from '../custom-fetch';
  * malformed request, and `unexpected` is any other failure.
  */
 export type RevisionErrorKind =
-  | 'not_found'
-  | 'conflict'
-  | 'validation'
-  | 'invalid_request'
-  | 'unexpected';
+  'not_found' | 'conflict' | 'validation' | 'invalid_request' | 'unexpected';
 
 /** Classifies a failure by HTTP status only. It never uses the error message. */
 export const revisionErrorKind = (error: unknown): RevisionErrorKind => {

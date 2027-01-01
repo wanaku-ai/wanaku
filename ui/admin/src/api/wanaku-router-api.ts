@@ -111,13 +111,68 @@ type UnionToIntersection<U> = (U extends any ? (k: U) => void : never) extends (
 type DistributeReadOnlyOverUnions<T> = T extends any ? NonReadonly<T> : never;
 
 type Writable<T> = Pick<T, WritableKeys<T>>;
-type NonReadonly<T> = [T] extends [UnionToIntersection<T>]
-  ? {
-      [P in keyof Writable<T>]: T[P] extends object
-        ? NonReadonly<NonNullable<T[P]>>
-        : T[P];
+type NonReadonly<T> = T extends
+  string | number | boolean | bigint | symbol | null | undefined
+  ? T
+  : T extends (...args: never[]) => unknown
+    ? T
+    : T extends Blob
+      ? T
+      : T extends readonly unknown[]
+        ? number extends T["length"]
+          ? "0" extends keyof T
+            ? { [P in keyof T]: NonReadonly<T[P]> }
+            : T extends readonly [...unknown[], unknown]
+              ? { [P in keyof T]: NonReadonly<T[P]> }
+              : T extends unknown[]
+                ? Array<NonReadonly<T[number]>>
+                : ReadonlyArray<NonReadonly<T[number]>>
+          : { [P in keyof T]: NonReadonly<T[P]> }
+        : T extends object
+          ? [T] extends [UnionToIntersection<T>]
+            ? {
+                [P in keyof Writable<T>]: NonReadonly<T[P]>;
+              }
+            : DistributeReadOnlyOverUnions<T>
+          : T;
+
+const getHeaders = (
+  ...sources: (
+    | RequestInit["headers"]
+    | Record<
+        string,
+        string | number | boolean | bigint | readonly string[] | undefined
+      >
+  )[]
+) => {
+  const seen = new Set<string>();
+  const layers: [string, string | readonly string[]][][] = [];
+  for (const source of sources.reverse()) {
+    if (!source) continue;
+    const entries =
+      source instanceof Headers
+        ? source.entries()
+        : Symbol.iterator in source
+          ? Array.from(
+              source as Iterable<Iterable<string>>,
+              (entry) => Array.from(entry) as [string, string],
+            )
+          : Object.entries<
+              string | number | boolean | bigint | readonly string[] | undefined
+            >(source);
+    const layer: [string, string | readonly string[]][] = [];
+    for (const [name, value] of entries) {
+      if (value !== undefined && !seen.has(name.toLowerCase()))
+        layer.push([name, typeof value === "object" ? value : String(value)]);
     }
-  : DistributeReadOnlyOverUnions<T>;
+    for (const [name] of layer) seen.add(name.toLowerCase());
+    layers.push(layer);
+  }
+  return Object.fromEntries(layers.reverse().flat()) as Extract<
+    RequestInit["headers"],
+    Record<string, unknown>
+  >;
+};
 
 export type getEffectiveActionPolicyResponse200 = {
   data: GetEffectiveActionPolicy200;
@@ -197,8 +252,7 @@ export type updateActionPolicyResponseError = (
 };
 
 export type updateActionPolicyResponse =
-  | updateActionPolicyResponseSuccess
-  | updateActionPolicyResponseError;
+  updateActionPolicyResponseSuccess | updateActionPolicyResponseError;
 
 export const getUpdateActionPolicyUrl = () => {
   return `/api/v1/action-policies`;
@@ -208,34 +262,13 @@ export const updateActionPolicy = async (
   updateActionPolicyRequest: UpdateActionPolicyRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updateActionPolicyResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updateActionPolicyResponse>(getUpdateActionPolicyUrl(), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(updateActionPolicyRequest),
   });
 };
@@ -327,8 +360,7 @@ export type getActionPolicyRevisionResponseError =
   };
 
 export type getActionPolicyRevisionResponse =
-  | getActionPolicyRevisionResponseSuccess
-  | getActionPolicyRevisionResponseError;
+  getActionPolicyRevisionResponseSuccess | getActionPolicyRevisionResponseError;
 
 export const getGetActionPolicyRevisionUrl = (id: number) => {
   return `/api/v1/action-policies/revisions/${id}`;
@@ -404,36 +436,15 @@ export const activateActionPolicyRevision = async (
   activateRevisionRequest?: ActivateRevisionRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<activateActionPolicyRevisionResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<activateActionPolicyRevisionResponse>(
     getActivateActionPolicyRevisionUrl(id),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/json" },
+        options?.headers,
+      ),
       body: JSON.stringify(activateRevisionRequest),
     },
   );
@@ -463,16 +474,13 @@ export type listAgentsResponseSuccess = listAgentsResponse200 & {
   headers: Headers;
 };
 export type listAgentsResponseError = (
-  | listAgentsResponse400
-  | listAgentsResponse404
-  | listAgentsResponse409
+  listAgentsResponse400 | listAgentsResponse404 | listAgentsResponse409
 ) & {
   headers: Headers;
 };
 
 export type listAgentsResponse =
-  | listAgentsResponseSuccess
-  | listAgentsResponseError;
+  listAgentsResponseSuccess | listAgentsResponseError;
 
 export const getListAgentsUrl = (params?: ListAgentsParams) => {
   const normalizedParams = new URLSearchParams();
@@ -538,8 +546,7 @@ export type createAgentResponseError = (
 };
 
 export type createAgentResponse =
-  | createAgentResponseSuccess
-  | createAgentResponseError;
+  createAgentResponseSuccess | createAgentResponseError;
 
 export const getCreateAgentUrl = () => {
   return `/api/v1/agents`;
@@ -549,34 +556,13 @@ export const createAgent = async (
   agentEntry: AgentEntry,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<createAgentResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<createAgentResponse>(getCreateAgentUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(agentEntry),
   });
 };
@@ -605,9 +591,7 @@ export type getAgentResponseSuccess = getAgentResponse200 & {
   headers: Headers;
 };
 export type getAgentResponseError = (
-  | getAgentResponse400
-  | getAgentResponse404
-  | getAgentResponse409
+  getAgentResponse400 | getAgentResponse404 | getAgentResponse409
 ) & {
   headers: Headers;
 };
@@ -667,8 +651,7 @@ export type updateAgentResponseError = (
 };
 
 export type updateAgentResponse =
-  | updateAgentResponseSuccess
-  | updateAgentResponseError;
+  updateAgentResponseSuccess | updateAgentResponseError;
 
 export const getUpdateAgentUrl = (namespace: string, name: string) => {
   return `/api/v1/agents/${namespace}/${name}`;
@@ -680,34 +663,13 @@ export const updateAgent = async (
   agentEntry: AgentEntry,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updateAgentResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updateAgentResponse>(getUpdateAgentUrl(namespace, name), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(agentEntry),
   });
 };
@@ -750,8 +712,7 @@ export type deleteAgentResponseError = (
 };
 
 export type deleteAgentResponse =
-  | deleteAgentResponseSuccess
-  | deleteAgentResponseError;
+  deleteAgentResponseSuccess | deleteAgentResponseError;
 
 export const getDeleteAgentUrl = (namespace: string, name: string) => {
   return `/api/v1/agents/${namespace}/${name}`;
@@ -789,8 +750,7 @@ export type listAuditEventsResponseError = listAuditEventsResponse400 & {
 };
 
 export type listAuditEventsResponse =
-  | listAuditEventsResponseSuccess
-  | listAuditEventsResponseError;
+  listAuditEventsResponseSuccess | listAuditEventsResponseError;
 
 export const getListAuditEventsUrl = (params?: ListAuditEventsParams) => {
   const normalizedParams = new URLSearchParams();
@@ -836,8 +796,7 @@ export type getAuditEventResponseError = getAuditEventResponse404 & {
 };
 
 export type getAuditEventResponse =
-  | getAuditEventResponseSuccess
-  | getAuditEventResponseError;
+  getAuditEventResponseSuccess | getAuditEventResponseError;
 
 export const getGetAuditEventUrl = (id: string) => {
   return `/api/v1/audit/events/${id}`;
@@ -950,8 +909,7 @@ export type ingestSemanticAuditResponseError = (
 };
 
 export type ingestSemanticAuditResponse =
-  | ingestSemanticAuditResponseSuccess
-  | ingestSemanticAuditResponseError;
+  ingestSemanticAuditResponseSuccess | ingestSemanticAuditResponseError;
 
 export const getIngestSemanticAuditUrl = () => {
   return `/api/v1/audit/semantic`;
@@ -961,34 +919,13 @@ export const ingestSemanticAudit = async (
   semanticAuditEnvelope: SemanticAuditEnvelope,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<ingestSemanticAuditResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<ingestSemanticAuditResponse>(getIngestSemanticAuditUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(semanticAuditEnvelope),
   });
 };
@@ -1054,8 +991,7 @@ export type createBindingResponseError = (
 };
 
 export type createBindingResponse =
-  | createBindingResponseSuccess
-  | createBindingResponseError;
+  createBindingResponseSuccess | createBindingResponseError;
 
 export const getCreateBindingUrl = () => {
   return `/api/v1/bindings`;
@@ -1068,34 +1004,13 @@ export const createBinding = async (
   credentialBinding: CredentialBinding,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<createBindingResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<createBindingResponse>(getCreateBindingUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(credentialBinding),
   });
 };
@@ -1118,8 +1033,7 @@ export type getBindingResponseError = getBindingResponse404 & {
 };
 
 export type getBindingResponse =
-  | getBindingResponseSuccess
-  | getBindingResponseError;
+  getBindingResponseSuccess | getBindingResponseError;
 
 export const getGetBindingUrl = (id: string) => {
   return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
@@ -1179,8 +1093,7 @@ export type updateBindingResponseError = (
 };
 
 export type updateBindingResponse =
-  | updateBindingResponseSuccess
-  | updateBindingResponseError;
+  updateBindingResponseSuccess | updateBindingResponseError;
 
 export const getUpdateBindingUrl = (id: string) => {
   return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
@@ -1194,34 +1107,13 @@ export const updateBinding = async (
   credentialBinding: CredentialBinding,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updateBindingResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updateBindingResponse>(getUpdateBindingUrl(id), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(credentialBinding),
   });
 };
@@ -1245,15 +1137,13 @@ export type deleteBindingResponseSuccess = deleteBindingResponse200 & {
   headers: Headers;
 };
 export type deleteBindingResponseError = (
-  | deleteBindingResponse404
-  | deleteBindingResponse503
+  deleteBindingResponse404 | deleteBindingResponse503
 ) & {
   headers: Headers;
 };
 
 export type deleteBindingResponse =
-  | deleteBindingResponseSuccess
-  | deleteBindingResponseError;
+  deleteBindingResponseSuccess | deleteBindingResponseError;
 
 export const getDeleteBindingUrl = (id: string) => {
   return `/api/v1/bindings/${encodeURIComponent(String(id))}`;
@@ -1290,8 +1180,7 @@ export type listConversationsResponseError = listConversationsResponse400 & {
 };
 
 export type listConversationsResponse =
-  | listConversationsResponseSuccess
-  | listConversationsResponseError;
+  listConversationsResponseSuccess | listConversationsResponseError;
 
 export const getListConversationsUrl = (params?: ListConversationsParams) => {
   const normalizedParams = new URLSearchParams();
@@ -1342,15 +1231,13 @@ export type getConversationTimelineResponseSuccess =
     headers: Headers;
   };
 export type getConversationTimelineResponseError = (
-  | getConversationTimelineResponse400
-  | getConversationTimelineResponse404
+  getConversationTimelineResponse400 | getConversationTimelineResponse404
 ) & {
   headers: Headers;
 };
 
 export type getConversationTimelineResponse =
-  | getConversationTimelineResponseSuccess
-  | getConversationTimelineResponseError;
+  getConversationTimelineResponseSuccess | getConversationTimelineResponseError;
 
 export const getGetConversationTimelineUrl = (
   id: string,
@@ -1446,8 +1333,7 @@ export type updateEvaluatorsResponseError = (
 };
 
 export type updateEvaluatorsResponse =
-  | updateEvaluatorsResponseSuccess
-  | updateEvaluatorsResponseError;
+  updateEvaluatorsResponseSuccess | updateEvaluatorsResponseError;
 
 export const getUpdateEvaluatorsUrl = () => {
   return `/api/v1/evaluators`;
@@ -1457,34 +1343,13 @@ export const updateEvaluators = async (
   updateEvaluatorsRequest: UpdateEvaluatorsRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updateEvaluatorsResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updateEvaluatorsResponse>(getUpdateEvaluatorsUrl(), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(updateEvaluatorsRequest),
   });
 };
@@ -1564,15 +1429,13 @@ export type updatePatronusDownloadsResponseSuccess =
     headers: Headers;
   };
 export type updatePatronusDownloadsResponseError = (
-  | updatePatronusDownloadsResponse400
-  | updatePatronusDownloadsResponse503
+  updatePatronusDownloadsResponse400 | updatePatronusDownloadsResponse503
 ) & {
   headers: Headers;
 };
 
 export type updatePatronusDownloadsResponse =
-  | updatePatronusDownloadsResponseSuccess
-  | updatePatronusDownloadsResponseError;
+  updatePatronusDownloadsResponseSuccess | updatePatronusDownloadsResponseError;
 
 export const getUpdatePatronusDownloadsUrl = () => {
   return `/api/v1/evaluators/patronus/downloads`;
@@ -1582,36 +1445,15 @@ export const updatePatronusDownloads = async (
   patronusDownloads: PatronusDownloads,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updatePatronusDownloadsResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updatePatronusDownloadsResponse>(
     getUpdatePatronusDownloadsUrl(),
     {
       ...options,
       method: "PUT",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/json" },
+        options?.headers,
+      ),
       body: JSON.stringify(patronusDownloads),
     },
   );
@@ -1668,8 +1510,7 @@ export type installPatronusModelResponseError = (
 };
 
 export type installPatronusModelResponse =
-  | installPatronusModelResponseSuccess
-  | installPatronusModelResponseError;
+  installPatronusModelResponseSuccess | installPatronusModelResponseError;
 
 export const getInstallPatronusModelUrl = (model: PatronusModel) => {
   return `/api/v1/evaluators/patronus/models/${model}/install`;
@@ -1775,8 +1616,7 @@ export type getEvaluatorRevisionResponseError =
   };
 
 export type getEvaluatorRevisionResponse =
-  | getEvaluatorRevisionResponseSuccess
-  | getEvaluatorRevisionResponseError;
+  getEvaluatorRevisionResponseSuccess | getEvaluatorRevisionResponseError;
 
 export const getGetEvaluatorRevisionUrl = (id: number) => {
   return `/api/v1/evaluators/revisions/${id}`;
@@ -1852,36 +1692,15 @@ export const activateEvaluatorRevision = async (
   activateRevisionRequest?: ActivateRevisionRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<activateEvaluatorRevisionResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<activateEvaluatorRevisionResponse>(
     getActivateEvaluatorRevisionUrl(id),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/json" },
+        options?.headers,
+      ),
       body: JSON.stringify(activateRevisionRequest),
     },
   );
@@ -1988,8 +1807,7 @@ export type createForwardResponseError = (
 };
 
 export type createForwardResponse =
-  | createForwardResponseSuccess
-  | createForwardResponseError;
+  createForwardResponseSuccess | createForwardResponseError;
 
 export const getCreateForwardUrl = (params?: CreateForwardParams) => {
   const normalizedParams = new URLSearchParams();
@@ -2012,34 +1830,13 @@ export const createForward = async (
   params?: CreateForwardParams,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<createForwardResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<createForwardResponse>(getCreateForwardUrl(params), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(forwardEntry),
   });
 };
@@ -2062,8 +1859,7 @@ export type getForwardResponseError = getForwardResponse404 & {
 };
 
 export type getForwardResponse =
-  | getForwardResponseSuccess
-  | getForwardResponseError;
+  getForwardResponseSuccess | getForwardResponseError;
 
 export const getGetForwardUrl = (name: string) => {
   return `/api/v1/forwards/${name}`;
@@ -2103,16 +1899,13 @@ export type deleteForwardResponseSuccess = deleteForwardResponse200 & {
   headers: Headers;
 };
 export type deleteForwardResponseError = (
-  | deleteForwardResponse404
-  | deleteForwardResponse409
-  | deleteForwardResponse503
+  deleteForwardResponse404 | deleteForwardResponse409 | deleteForwardResponse503
 ) & {
   headers: Headers;
 };
 
 export type deleteForwardResponse =
-  | deleteForwardResponseSuccess
-  | deleteForwardResponseError;
+  deleteForwardResponseSuccess | deleteForwardResponseError;
 
 export const getDeleteForwardUrl = (name: string) => {
   return `/api/v1/forwards/${name}`;
@@ -2163,8 +1956,7 @@ export type refreshForwardResponseError = (
 };
 
 export type refreshForwardResponse =
-  | refreshForwardResponseSuccess
-  | refreshForwardResponseError;
+  refreshForwardResponseSuccess | refreshForwardResponseError;
 
 export const getRefreshForwardUrl = (name: string) => {
   return `/api/v1/forwards/${name}/refreshes`;
@@ -2304,8 +2096,7 @@ export type createNamespaceResponseError = (
 };
 
 export type createNamespaceResponse =
-  | createNamespaceResponseSuccess
-  | createNamespaceResponseError;
+  createNamespaceResponseSuccess | createNamespaceResponseError;
 
 export const getCreateNamespaceUrl = () => {
   return `/api/v1/namespaces`;
@@ -2315,34 +2106,13 @@ export const createNamespace = async (
   namespaceEntry: NamespaceEntry,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<createNamespaceResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<createNamespaceResponse>(getCreateNamespaceUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(namespaceEntry),
   });
 };
@@ -2365,8 +2135,7 @@ export type getNamespaceResponseError = getNamespaceResponse404 & {
 };
 
 export type getNamespaceResponse =
-  | getNamespaceResponseSuccess
-  | getNamespaceResponseError;
+  getNamespaceResponseSuccess | getNamespaceResponseError;
 
 export const getGetNamespaceUrl = (name: string) => {
   return `/api/v1/namespaces/${name}`;
@@ -2401,15 +2170,13 @@ export type updateNamespaceResponseSuccess = updateNamespaceResponse200 & {
   headers: Headers;
 };
 export type updateNamespaceResponseError = (
-  | updateNamespaceResponse400
-  | updateNamespaceResponse503
+  updateNamespaceResponse400 | updateNamespaceResponse503
 ) & {
   headers: Headers;
 };
 
 export type updateNamespaceResponse =
-  | updateNamespaceResponseSuccess
-  | updateNamespaceResponseError;
+  updateNamespaceResponseSuccess | updateNamespaceResponseError;
 
 export const getUpdateNamespaceUrl = (name: string) => {
   return `/api/v1/namespaces/${name}`;
@@ -2423,34 +2190,13 @@ export const updateNamespace = async (
   namespaceEntry: NamespaceEntry,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<updateNamespaceResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<updateNamespaceResponse>(getUpdateNamespaceUrl(name), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(namespaceEntry),
   });
 };
@@ -2487,8 +2233,7 @@ export type deleteNamespaceResponseError = (
 };
 
 export type deleteNamespaceResponse =
-  | deleteNamespaceResponseSuccess
-  | deleteNamespaceResponseError;
+  deleteNamespaceResponseSuccess | deleteNamespaceResponseError;
 
 export const getDeleteNamespaceUrl = (name: string) => {
   return `/api/v1/namespaces/${name}`;
@@ -2545,8 +2290,7 @@ export type listPluginCatalogResponseError = listPluginCatalogResponse502 & {
 };
 
 export type listPluginCatalogResponse =
-  | listPluginCatalogResponseSuccess
-  | listPluginCatalogResponseError;
+  listPluginCatalogResponseSuccess | listPluginCatalogResponseError;
 
 export const getListPluginCatalogUrl = () => {
   return `/api/v1/plugins/catalog`;
@@ -2599,8 +2343,7 @@ export type installPluginResponseError = (
 };
 
 export type installPluginResponse =
-  | installPluginResponseSuccess
-  | installPluginResponseError;
+  installPluginResponseSuccess | installPluginResponseError;
 
 export const getInstallPluginUrl = () => {
   return `/api/v1/plugins/install`;
@@ -2610,34 +2353,13 @@ export const installPlugin = async (
   installPluginRequest: InstallPluginRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<installPluginResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<installPluginResponse>(getInstallPluginUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(installPluginRequest),
   });
 };
@@ -2674,8 +2396,7 @@ export type configurePluginResponseError = (
 };
 
 export type configurePluginResponse =
-  | configurePluginResponseSuccess
-  | configurePluginResponseError;
+  configurePluginResponseSuccess | configurePluginResponseError;
 
 export const getConfigurePluginUrl = (id: string) => {
   return `/api/v1/plugins/${id}/config`;
@@ -2686,34 +2407,13 @@ export const configurePlugin = async (
   configurePluginRequest: ConfigurePluginRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<configurePluginResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<configurePluginResponse>(getConfigurePluginUrl(id), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(configurePluginRequest),
   });
 };
@@ -2768,8 +2468,7 @@ export type startPolicyReplayResponseError = (
 };
 
 export type startPolicyReplayResponse =
-  | startPolicyReplayResponseSuccess
-  | startPolicyReplayResponseError;
+  startPolicyReplayResponseSuccess | startPolicyReplayResponseError;
 
 export const getStartPolicyReplayUrl = () => {
   return `/api/v1/policy-simulations/replays`;
@@ -2779,34 +2478,13 @@ export const startPolicyReplay = async (
   replayRequest: ReplayRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<startPolicyReplayResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<startPolicyReplayResponse>(getStartPolicyReplayUrl(), {
     ...options,
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(replayRequest),
   });
 };
@@ -2830,15 +2508,13 @@ export type getPolicyReplayResponseSuccess = getPolicyReplayResponse200 & {
   headers: Headers;
 };
 export type getPolicyReplayResponseError = (
-  | getPolicyReplayResponse404
-  | getPolicyReplayResponse503
+  getPolicyReplayResponse404 | getPolicyReplayResponse503
 ) & {
   headers: Headers;
 };
 
 export type getPolicyReplayResponse =
-  | getPolicyReplayResponseSuccess
-  | getPolicyReplayResponseError;
+  getPolicyReplayResponseSuccess | getPolicyReplayResponseError;
 
 export const getGetPolicyReplayUrl = (id: string) => {
   return `/api/v1/policy-simulations/replays/${id}`;
@@ -2874,15 +2550,13 @@ export type deletePolicyReplayResponseSuccess =
     headers: Headers;
   };
 export type deletePolicyReplayResponseError = (
-  | deletePolicyReplayResponse404
-  | deletePolicyReplayResponse503
+  deletePolicyReplayResponse404 | deletePolicyReplayResponse503
 ) & {
   headers: Headers;
 };
 
 export type deletePolicyReplayResponse =
-  | deletePolicyReplayResponseSuccess
-  | deletePolicyReplayResponseError;
+  deletePolicyReplayResponseSuccess | deletePolicyReplayResponseError;
 
 export const getDeletePolicyReplayUrl = (id: string) => {
   return `/api/v1/policy-simulations/replays/${id}`;
@@ -2918,15 +2592,13 @@ export type cancelPolicyReplayResponseSuccess =
     headers: Headers;
   };
 export type cancelPolicyReplayResponseError = (
-  | cancelPolicyReplayResponse404
-  | cancelPolicyReplayResponse503
+  cancelPolicyReplayResponse404 | cancelPolicyReplayResponse503
 ) & {
   headers: Headers;
 };
 
 export type cancelPolicyReplayResponse =
-  | cancelPolicyReplayResponseSuccess
-  | cancelPolicyReplayResponseError;
+  cancelPolicyReplayResponseSuccess | cancelPolicyReplayResponseError;
 
 export const getCancelPolicyReplayUrl = (id: string) => {
   return `/api/v1/policy-simulations/replays/${id}/cancel`;
@@ -2993,8 +2665,7 @@ export type simulatePolicyActionResponseError = (
 };
 
 export type simulatePolicyActionResponse =
-  | simulatePolicyActionResponseSuccess
-  | simulatePolicyActionResponseError;
+  simulatePolicyActionResponseSuccess | simulatePolicyActionResponseError;
 
 export const getSimulatePolicyActionUrl = () => {
   return `/api/v1/policy-simulations/simulate`;
@@ -3004,36 +2675,15 @@ export const simulatePolicyAction = async (
   simulationRequest: SimulationRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<simulatePolicyActionResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<simulatePolicyActionResponse>(
     getSimulatePolicyActionUrl(),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/json" },
+        options?.headers,
+      ),
       body: JSON.stringify(simulationRequest),
     },
   );
@@ -3084,8 +2734,7 @@ export type validatePolicyCandidateResponseError = (
 };
 
 export type validatePolicyCandidateResponse =
-  | validatePolicyCandidateResponseSuccess
-  | validatePolicyCandidateResponseError;
+  validatePolicyCandidateResponseSuccess | validatePolicyCandidateResponseError;
 
 export const getValidatePolicyCandidateUrl = () => {
   return `/api/v1/policy-simulations/validate`;
@@ -3095,36 +2744,15 @@ export const validatePolicyCandidate = async (
   validationRequest: ValidationRequest,
   options?: Parameters<typeof customFetch>[1],
 ): Promise<validatePolicyCandidateResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<validatePolicyCandidateResponse>(
     getValidatePolicyCandidateUrl(),
     {
       ...options,
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        ...getHeaders(options?.headers),
-      },
+      headers: getHeaders(
+        { "Content-Type": "application/json" },
+        options?.headers,
+      ),
       body: JSON.stringify(validationRequest),
     },
   );
@@ -3171,8 +2799,7 @@ export type getPromptResponseError = getPromptResponse404 & {
 };
 
 export type getPromptResponse =
-  | getPromptResponseSuccess
-  | getPromptResponseError;
+  getPromptResponseSuccess | getPromptResponseError;
 
 export const getGetPromptUrl = (name: string, params?: GetPromptParams) => {
   const normalizedParams = new URLSearchParams();
@@ -3220,15 +2847,13 @@ export type deletePromptResponseSuccess = deletePromptResponse200 & {
   headers: Headers;
 };
 export type deletePromptResponseError = (
-  | deletePromptResponse404
-  | deletePromptResponse503
+  deletePromptResponse404 | deletePromptResponse503
 ) & {
   headers: Headers;
 };
 
 export type deletePromptResponse =
-  | deletePromptResponseSuccess
-  | deletePromptResponseError;
+  deletePromptResponseSuccess | deletePromptResponseError;
 
 export const getDeletePromptUrl = (
   name: string,
@@ -3279,15 +2904,13 @@ export type disablePromptResponseSuccess = disablePromptResponse200 & {
   headers: Headers;
 };
 export type disablePromptResponseError = (
-  | disablePromptResponse404
-  | disablePromptResponse503
+  disablePromptResponse404 | disablePromptResponse503
 ) & {
   headers: Headers;
 };
 
 export type disablePromptResponse =
-  | disablePromptResponseSuccess
-  | disablePromptResponseError;
+  disablePromptResponseSuccess | disablePromptResponseError;
 
 export const getDisablePromptUrl = (
   name: string,
@@ -3338,15 +2961,13 @@ export type enablePromptResponseSuccess = enablePromptResponse200 & {
   headers: Headers;
 };
 export type enablePromptResponseError = (
-  | enablePromptResponse404
-  | enablePromptResponse503
+  enablePromptResponse404 | enablePromptResponse503
 ) & {
   headers: Headers;
 };
 
 export type enablePromptResponse =
-  | enablePromptResponseSuccess
-  | enablePromptResponseError;
+  enablePromptResponseSuccess | enablePromptResponseError;
 
 export const getEnablePromptUrl = (
   name: string,
@@ -3419,8 +3040,7 @@ export type getResourceResponseError = getResourceResponse404 & {
 };
 
 export type getResourceResponse =
-  | getResourceResponseSuccess
-  | getResourceResponseError;
+  getResourceResponseSuccess | getResourceResponseError;
 
 export const getGetResourceUrl = (name: string, params?: GetResourceParams) => {
   const normalizedParams = new URLSearchParams();
@@ -3468,15 +3088,13 @@ export type deleteResourceResponseSuccess = deleteResourceResponse200 & {
   headers: Headers;
 };
 export type deleteResourceResponseError = (
-  | deleteResourceResponse404
-  | deleteResourceResponse503
+  deleteResourceResponse404 | deleteResourceResponse503
 ) & {
   headers: Headers;
 };
 
 export type deleteResourceResponse =
-  | deleteResourceResponseSuccess
-  | deleteResourceResponseError;
+  deleteResourceResponseSuccess | deleteResourceResponseError;
 
 export const getDeleteResourceUrl = (
   name: string,
@@ -3530,15 +3148,13 @@ export type disableResourceResponseSuccess = disableResourceResponse200 & {
   headers: Headers;
 };
 export type disableResourceResponseError = (
-  | disableResourceResponse404
-  | disableResourceResponse503
+  disableResourceResponse404 | disableResourceResponse503
 ) & {
   headers: Headers;
 };
 
 export type disableResourceResponse =
-  | disableResourceResponseSuccess
-  | disableResourceResponseError;
+  disableResourceResponseSuccess | disableResourceResponseError;
 
 export const getDisableResourceUrl = (
   name: string,
@@ -3592,15 +3208,13 @@ export type enableResourceResponseSuccess = enableResourceResponse200 & {
   headers: Headers;
 };
 export type enableResourceResponseError = (
-  | enableResourceResponse404
-  | enableResourceResponse503
+  enableResourceResponse404 | enableResourceResponse503
 ) & {
   headers: Headers;
 };
 
 export type enableResourceResponse =
-  | enableResourceResponseSuccess
-  | enableResourceResponseError;
+  enableResourceResponseSuccess | enableResourceResponseError;
 
 export const getEnableResourceUrl = (
   name: string,
@@ -3653,8 +3267,7 @@ export type listToolHandlersResponseError = listToolHandlersResponse503 & {
 };
 
 export type listToolHandlersResponse =
-  | listToolHandlersResponseSuccess
-  | listToolHandlersResponseError;
+  listToolHandlersResponseSuccess | listToolHandlersResponseError;
 
 export const getListToolHandlersUrl = () => {
   return `/api/v1/tool-handlers`;
@@ -3702,8 +3315,7 @@ export type replaceToolHandlersResponseError = (
 };
 
 export type replaceToolHandlersResponse =
-  | replaceToolHandlersResponseSuccess
-  | replaceToolHandlersResponseError;
+  replaceToolHandlersResponseSuccess | replaceToolHandlersResponseError;
 
 export const getReplaceToolHandlersUrl = () => {
   return `/api/v1/tool-handlers`;
@@ -3716,34 +3328,13 @@ export const replaceToolHandlers = async (
   handlerDefinition: HandlerDefinition[],
   options?: Parameters<typeof customFetch>[1],
 ): Promise<replaceToolHandlersResponse> => {
-  const getHeaders = (
-    h?: NonNullable<RequestInit["headers"]>,
-  ): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(
-          h as Iterable<Iterable<string>>,
-          (entry) => Array.from(entry) as [string, string],
-        ),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<
-      string | readonly string[] | undefined
-    >(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
   return customFetch<replaceToolHandlersResponse>(getReplaceToolHandlersUrl(), {
     ...options,
     method: "PUT",
-    headers: {
-      "Content-Type": "application/json",
-      ...getHeaders(options?.headers),
-    },
+    headers: getHeaders(
+      { "Content-Type": "application/json" },
+      options?.headers,
+    ),
     body: JSON.stringify(handlerDefinition),
   });
 };
@@ -3767,15 +3358,13 @@ export type getToolHandlerResponseSuccess = getToolHandlerResponse200 & {
   headers: Headers;
 };
 export type getToolHandlerResponseError = (
-  | getToolHandlerResponse404
-  | getToolHandlerResponse503
+  getToolHandlerResponse404 | getToolHandlerResponse503
 ) & {
   headers: Headers;
 };
 
 export type getToolHandlerResponse =
-  | getToolHandlerResponseSuccess
-  | getToolHandlerResponseError;
+  getToolHandlerResponseSuccess | getToolHandlerResponseError;
 
 export const getGetToolHandlerUrl = (namespace: string, name: string) => {
   return `/api/v1/tool-handlers/${namespace}/${name}`;
@@ -3827,8 +3416,7 @@ export type deleteToolHandlerResponseError = (
 };
 
 export type deleteToolHandlerResponse =
-  | deleteToolHandlerResponseSuccess
-  | deleteToolHandlerResponseError;
+  deleteToolHandlerResponseSuccess | deleteToolHandlerResponseError;
 
 export const getDeleteToolHandlerUrl = (namespace: string, name: string) => {
   return `/api/v1/tool-handlers/${namespace}/${name}`;
@@ -3941,16 +3529,13 @@ export type deleteToolResponseSuccess = deleteToolResponse200 & {
   headers: Headers;
 };
 export type deleteToolResponseError = (
-  | deleteToolResponse404
-  | deleteToolResponse409
-  | deleteToolResponse503
+  deleteToolResponse404 | deleteToolResponse409 | deleteToolResponse503
 ) & {
   headers: Headers;
 };
 
 export type deleteToolResponse =
-  | deleteToolResponseSuccess
-  | deleteToolResponseError;
+  deleteToolResponseSuccess | deleteToolResponseError;
 
 export const getDeleteToolUrl = (name: string, params?: DeleteToolParams) => {
   const normalizedParams = new URLSearchParams();
@@ -4003,16 +3588,13 @@ export type disableToolResponseSuccess = disableToolResponse200 & {
   headers: Headers;
 };
 export type disableToolResponseError = (
-  | disableToolResponse404
-  | disableToolResponse409
-  | disableToolResponse503
+  disableToolResponse404 | disableToolResponse409 | disableToolResponse503
 ) & {
   headers: Headers;
 };
 
 export type disableToolResponse =
-  | disableToolResponseSuccess
-  | disableToolResponseError;
+  disableToolResponseSuccess | disableToolResponseError;
 
 export const getDisableToolUrl = (name: string, params?: DisableToolParams) => {
   const normalizedParams = new URLSearchParams();
@@ -4065,16 +3647,13 @@ export type enableToolResponseSuccess = enableToolResponse200 & {
   headers: Headers;
 };
 export type enableToolResponseError = (
-  | enableToolResponse404
-  | enableToolResponse409
-  | enableToolResponse503
+  enableToolResponse404 | enableToolResponse409 | enableToolResponse503
 ) & {
   headers: Headers;
 };
 
 export type enableToolResponse =
-  | enableToolResponseSuccess
-  | enableToolResponseError;
+  enableToolResponseSuccess | enableToolResponseError;
 
 export const getEnableToolUrl = (name: string, params?: EnableToolParams) => {
   const normalizedParams = new URLSearchParams();
@@ -4121,8 +3700,7 @@ export type clearTracesResponseError = clearTracesResponse503 & {
 };
 
 export type clearTracesResponse =
-  | clearTracesResponseSuccess
-  | clearTracesResponseError;
+  clearTracesResponseSuccess | clearTracesResponseError;
 
 export const getClearTracesUrl = () => {
   return `/api/v1/traces`;
@@ -4156,15 +3734,13 @@ export type getTraceTimelineResponseSuccess = getTraceTimelineResponse200 & {
   headers: Headers;
 };
 export type getTraceTimelineResponseError = (
-  | getTraceTimelineResponse400
-  | getTraceTimelineResponse404
+  getTraceTimelineResponse400 | getTraceTimelineResponse404
 ) & {
   headers: Headers;
 };
 
 export type getTraceTimelineResponse =
-  | getTraceTimelineResponseSuccess
-  | getTraceTimelineResponseError;
+  getTraceTimelineResponseSuccess | getTraceTimelineResponseError;
 
 export const getGetTraceTimelineUrl = (
   id: string,

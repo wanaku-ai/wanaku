@@ -7,5 +7,4 @@
  */
 
 export type WanakuResponseVecRevisionMetadataDataItemActivatedAt =
-  | string
-  | null;
+  string | null;

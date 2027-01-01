@@ -7,8 +7,6 @@
  */
 
 export type GetResourceParams = {
-  /**
-   * Namespace of the resource. Default: `default`
-   */
+  /** Namespace of the resource. Default: `default` */
   namespace?: string;
 };

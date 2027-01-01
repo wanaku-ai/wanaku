@@ -28,8 +28,7 @@ export type {
 
 /** The active-revision state. `absent` means that no evaluator revision is active. */
 export type ActiveEvaluatorRevision =
-  | { state: 'active'; revision: EvaluatorRevisionResponse }
-  | { state: 'absent' };
+  { state: 'active'; revision: EvaluatorRevisionResponse } | { state: 'absent' };
 
 export type EvaluatorErrorKind = RevisionErrorKind;
 

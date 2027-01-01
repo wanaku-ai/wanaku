@@ -7,8 +7,6 @@
  */
 
 export type GetPromptParams = {
-  /**
-   * Namespace of the prompt. Default: `default`
-   */
+  /** Namespace of the prompt. Default: `default` */
   namespace?: string;
 };
