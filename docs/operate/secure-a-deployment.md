@@ -10,6 +10,7 @@ Wanaku enforces policy on agent traffic, but the proxy itself also needs protect
 ## Authentication
 
 - Put an authenticating proxy in front of the MCP and management listeners. Wanaku does not validate tokens itself. Read [Authentication](authentication.md).
+- Require an administrator role on the management proxy. Read [Administrator role](authentication.md#administrator-role).
 - Use Keycloak or another OIDC provider as the issuer.
 - Change the default admin passwords after setup.
 - Regenerate the client secrets in the bundled realm, for example the `wanaku-service` client, before production use.
@@ -17,10 +18,12 @@ Wanaku enforces policy on agent traffic, but the proxy itself also needs protect
 
 ## Network exposure
 
+- Keep the management (8080), MCP (8081), inference (8083), and A2A (8084) listeners private. Permit only the authenticating proxies to connect to them. Read [Trusted-proxy boundary](authentication.md#trusted-proxy-boundary).
+- Set `WANAKU_AUTH_BOUNDARY=trusted_proxy` only when that restriction is in place. Do not use `public_unauthenticated_dev` in production.
 - Do not expose port 8080 outside a trusted network. The management API and the Admin UI have no built-in authentication. Read [Ports and endpoints](../reference/ports-and-endpoints.md#exposure).
 - Do not expose Keycloak or the Wanaku listeners directly to the internet without an authenticating proxy.
 - Use TLS for all external endpoints. You can add TLS to the listeners in `pipeline.yaml`, or end TLS at the proxy or the ingress. Read [Pipeline configuration file](../reference/pipeline-yaml.md).
-- Set `WANAKU_CORS_ORIGIN` to the origin of your UI. The default value is `*`. Read [Environment variables](../reference/environment-variables.md).
+- Set `WANAKU_CORS_ORIGIN` to the exact origin of your UI, for example `https://wanaku-admin.example.com`. The default value is `*`. Read [Environment variables](../reference/environment-variables.md).
 - Use network policies to restrict access between services.
 - Keep header forwarding off unless a downstream MCP server needs it. `WANAKU_FORWARD_HEADERS` is unset by default, and Wanaku then forwards no client headers. Read [Environment variables](../reference/environment-variables.md).
 - Keep `WANAKU_AUDIT_INGESTION_ENABLED` off unless you send Camel semantic audit records. The ingestion endpoint has no authentication. Read [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md).

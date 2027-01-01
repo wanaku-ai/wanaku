@@ -35,6 +35,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    networks: [identity, issuer]
 
   oauth2-proxy-mcp:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.9.0
@@ -49,6 +50,7 @@ services:
     depends_on:
       keycloak:
         condition: service_healthy
+    networks: [identity, backend]
 
   oauth2-proxy-mgmt:
     image: quay.io/oauth2-proxy/oauth2-proxy:v7.9.0
@@ -63,6 +65,7 @@ services:
     depends_on:
       keycloak:
         condition: service_healthy
+    networks: [identity, backend]
 
   wanaku-server:
     build:
@@ -73,12 +76,28 @@ services:
       WANAKU_AUTH_ISSUER: http://localhost:8543/realms/wanaku
       WANAKU_AUTH_UPSTREAM_ISSUER: http://keycloak:8080/realms/wanaku
       WANAKU_PERSIST_PATH: /data/registry
+      # Declares that only the proxies can reach the listeners. It does not authenticate requests.
+      WANAKU_AUTH_BOUNDARY: trusted_proxy
+      # The browser-facing origin of the admin UI
+      WANAKU_CORS_ORIGIN: http://localhost:4180
+      # No proxy serves these listeners, so they stay on the container loopback interface.
+      WANAKU_INFERENCE_LISTEN: 127.0.0.1:8083
+      WANAKU_A2A_LISTEN: 127.0.0.1:8084
     volumes:
       - wanaku-data:/data
     depends_on:
       oauth2-proxy-mcp:
         condition: service_started
-    # No ports exposed — only reachable via oauth2-proxy
+    # No published ports. Clients reach Wanaku only through the proxies.
+    networks: [backend, issuer]
+
+networks:
+  # Keycloak and the proxies
+  identity:
+  # The proxies and Wanaku
+  backend:
+  # Wanaku and Keycloak, for the /token proxy
+  issuer:
 
 volumes:
   wanaku-data:

@@ -113,6 +113,15 @@ The integration tests run in GitHub CI. How you start a run depends on your acce
 
 Read the [wanaku-tests documentation](https://github.com/wanaku-ai/wanaku-tests/blob/main/docs/index.md) to run the tests on your fork or locally, and to write new tests.
 
+## Authenticated deployment tests
+
+Two scripts check the files in `deploy/auth`:
+
+- `deploy/auth/test-realm.sh` checks the realm file and the proxy settings. It needs `jq`.
+- `deploy/auth/test-deployment.sh` checks the access rules of a running Compose stack. Read [Test the access rules](https://github.com/wanaku-ai/wanaku/blob/main/deploy/auth/README.md#test-the-access-rules).
+
+The `Authenticated Deployment` workflow runs both scripts for a pull request that changes `deploy/auth`, `Containerfile`, or the server files that set and check the listen addresses.
+
 ## Admin UI tests
 
 The Admin UI has unit tests in `ui/admin/src/` and Playwright end-to-end tests in `tests/e2e/ui/`. Read [Unit Tests](admin-ui.md#unit-tests) and [E2E Tests](admin-ui.md#e2e-tests) in the Admin UI development guide.
