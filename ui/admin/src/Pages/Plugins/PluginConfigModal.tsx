@@ -103,7 +103,7 @@ export const PluginConfigModal: React.FC<PluginConfigModalProps> = ({
     if (!canSubmit) {
       return;
     }
-    const formatted: Record<string, { target: string }> = {};
+    const formatted = Object.create(null) as Record<string, { target: string }>;
     for (const [svcId, target] of Object.entries(serviceTargets)) {
       if (target.trim()) {
         formatted[svcId] = { target: target.trim() };
