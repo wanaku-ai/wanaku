@@ -318,3 +318,27 @@ export const actionPolicy = {
     metadata: { owner: "platform" },
   }],
 };
+
+export const pluginData = {
+  id: 'installed-test',
+  name: 'Installed Test',
+  version: '1.0.0',
+  entrypoint: 'index.js',
+  requires: {
+    hostApi: '1',
+    services: [{ id: 'wanaku-backend', version: '1.0' }],
+  },
+};
+
+export const catalogPluginData = {
+  id: 'catalog-test',
+  name: 'Catalog Test',
+  version: '1.2.3',
+  description: 'A catalog test plugin',
+  publisher: 'Wanaku',
+  license: 'Apache-2.0',
+  dependencies: [{ id: 'base-plugin', version: '1.0' }],
+  requires: { hostApi: '1', services: [{ id: 'backend', version: '2.0' }] },
+  url: 'https://example.com/catalog-test.zip',
+  metadata: { category: 'Test tools' },
+};

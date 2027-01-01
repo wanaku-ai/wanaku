@@ -2475,6 +2475,45 @@
       }
     },
     "/api/v1/plugins/{id}/config": {
+      "get": {
+        "tags": [
+          "Plugins"
+        ],
+        "operationId": "get_plugin_config",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Plugin ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Effective plugin service configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WanakuResponse_PluginConfigResponse"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Plugin configuration unavailable",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ManagementErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
       "put": {
         "tags": [
           "Plugins"
@@ -5870,6 +5909,23 @@
           }
         }
       },
+      "PluginConfigResponse": {
+        "type": "object",
+        "required": [
+          "services"
+        ],
+        "properties": {
+          "services": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PluginServiceTarget"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
       "PluginManifest": {
         "type": "object",
         "required": [
@@ -8262,6 +8318,34 @@
             "properties": {
               "model_dir": {
                 "type": "string"
+              }
+            }
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WanakuResponse_PluginConfigResponse": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "type": "object",
+            "required": [
+              "services"
+            ],
+            "properties": {
+              "services": {
+                "type": "object",
+                "additionalProperties": {
+                  "$ref": "#/components/schemas/PluginServiceTarget"
+                },
+                "propertyNames": {
+                  "type": "string"
+                }
               }
             }
           },

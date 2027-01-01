@@ -6,7 +6,10 @@ use http::{Response, StatusCode};
 use tracing::warn;
 use wanaku_types::http_response::{json_err, json_ok};
 
-use crate::api::{ConfigurePluginRequest, InstallPluginRequest, InstallPluginResponse};
+use crate::api::{
+    ConfigurePluginRequest, InstallPluginRequest, InstallPluginResponse, PluginConfigResponse,
+    PluginServiceTarget,
+};
 use crate::installer::{InstallError, install_plugin_from_url};
 use crate::manifest::PluginManifest;
 use crate::persistence::{PluginConfigPersistence, PluginsConfigSnapshot};
@@ -78,6 +81,33 @@ fn save_config(
 fn parse_body<T: serde::de::DeserializeOwned>(body: Option<&str>) -> Result<T, String> {
     let raw = body.ok_or("request body required")?;
     serde_json::from_str(raw).map_err(|error| format!("invalid request JSON: {error}"))
+}
+
+pub(crate) fn handle_get_plugin_config(
+    plugin_id: &str,
+    service_map: &RwLock<HashMap<(String, String), String>>,
+) -> Response<Vec<u8>> {
+    let Ok(guard) = service_map.read() else {
+        return json_err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "plugin configuration unavailable",
+        );
+    };
+    let services = guard
+        .iter()
+        .filter(|((id, _), _)| id == plugin_id)
+        .map(|((_, service), target)| {
+            (
+                service.clone(),
+                PluginServiceTarget {
+                    target: target.clone(),
+                },
+            )
+        })
+        .collect();
+    let config = PluginConfigResponse { services };
+    let value = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    json_ok(&value)
 }
 
 pub(crate) fn handle_configure_plugin(
@@ -277,7 +307,49 @@ fn mime_for_path(path: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::mime_for_path;
+    use super::{handle_get_plugin_config, mime_for_path};
+
+    #[test]
+    fn get_plugin_config_returns_only_requested_plugin_services()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{HashMap, RwLock, StatusCode};
+        let services = RwLock::new(HashMap::from([
+            (
+                ("demo".to_owned(), "chat".to_owned()),
+                "http://chat.example:8080".to_owned(),
+            ),
+            (
+                ("other".to_owned(), "chat".to_owned()),
+                "http://other.example:8080".to_owned(),
+            ),
+        ]));
+        let response = handle_get_plugin_config("demo", &services);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&response.into_body())?;
+        assert_eq!(
+            body["data"]["services"]["chat"]["target"],
+            "http://chat.example:8080"
+        );
+        assert_eq!(
+            body["data"]["services"]
+                .as_object()
+                .map(serde_json::Map::len),
+            Some(1)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn get_plugin_config_returns_empty_services_for_unconfigured_plugin()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use super::{HashMap, RwLock, StatusCode};
+        let services = RwLock::new(HashMap::new());
+        let response = handle_get_plugin_config("demo", &services);
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(&response.into_body())?;
+        assert_eq!(body["data"]["services"], serde_json::json!({}));
+        Ok(())
+    }
 
     #[test]
     fn failed_write_keeps_previous_service_target() -> Result<(), Box<dyn std::error::Error>> {

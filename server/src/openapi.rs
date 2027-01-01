@@ -29,7 +29,7 @@ use wanaku_feature_evaluator::config::{
 };
 use wanaku_feature_plugins::api::{
     ConfigurePluginRequest, InstallPluginRequest, InstallPluginResponse, PluginCatalogEntry,
-    PluginServiceTarget,
+    PluginConfigResponse, PluginServiceTarget,
 };
 use wanaku_feature_plugins::manifest::{PluginManifest, PluginRequires, ServiceRequirement};
 use wanaku_types::revision::{ActivationStatus, RevisionMetadata, RevisionOrigin};
@@ -766,6 +766,15 @@ const fn list_plugin_catalog() {}
 )]
 const fn install_plugin() {}
 
+#[utoipa::path(get, path = "/api/v1/plugins/{id}/config", tag = "Plugins",
+    params(("id" = String, Path, description = "Plugin ID")),
+    responses(
+        (status = 200, description = "Effective plugin service configuration", body = WanakuResponse<PluginConfigResponse>),
+        (status = 500, description = "Plugin configuration unavailable", body = ManagementErrorResponse),
+    )
+)]
+const fn get_plugin_config() {}
+
 #[utoipa::path(put, path = "/api/v1/plugins/{id}/config", tag = "Plugins",
     params(("id" = String, Path, description = "Plugin ID")),
     request_body = ConfigurePluginRequest,
@@ -934,6 +943,7 @@ const fn delete_policy_replay() {}
         list_plugins,
         list_plugin_catalog,
         install_plugin,
+        get_plugin_config,
         configure_plugin,
         validate_policy_candidate,
         simulate_policy_action,
@@ -1027,6 +1037,7 @@ const fn delete_policy_replay() {}
         InstallPluginResponse,
         PluginServiceTarget,
         ConfigurePluginRequest,
+        PluginConfigResponse,
         ManagementErrorResponse,
         CandidateSelection, SyntheticAction, ValidationRequest, SimulationRequest, ReplayRequest,
         Diagnostic, PolicyIdentity, ValidationReport, StageDecision, SimulationReport,
@@ -1565,11 +1576,12 @@ mod tests {
     ];
 
     /// Plugin, evaluator, action-policy, error, and audit schemas.
-    const GOVERNANCE_SCHEMAS: [&str; 24] = [
+    const GOVERNANCE_SCHEMAS: [&str; 25] = [
         "PluginManifest",
         "PluginCatalogEntry",
         "InstallPluginRequest",
         "ConfigurePluginRequest",
+        "PluginConfigResponse",
         "EvaluatorDef",
         "OpaDef",
         "PatronusDef",

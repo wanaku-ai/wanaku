@@ -5,6 +5,7 @@ pub mod config_keys;
 mod connector_config;
 mod conversation_trace;
 pub mod http_response;
+pub mod import;
 pub mod management;
 pub mod openapi;
 pub mod persistence;

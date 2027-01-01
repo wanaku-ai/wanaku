@@ -3,6 +3,7 @@ pub(crate) enum PluginRoute {
     ListPlugins,
     Catalog,
     InstallPlugin,
+    GetPluginConfig(String),
     ConfigurePlugin(String),
     ServeFile(String, String),
     ProxyService(String, String, String),
@@ -35,18 +36,23 @@ fn management_route(method: &str, suffix: &str) -> PluginRoute {
     match (method, suffix) {
         ("GET", "/catalog" | "/catalog/") => PluginRoute::Catalog,
         ("GET", "" | "/") => PluginRoute::ListPlugins,
+        ("GET", rest) => config_plugin_id(rest)
+            .map(|plugin_id| PluginRoute::GetPluginConfig(plugin_id.to_owned()))
+            .unwrap_or(PluginRoute::NotFound),
         ("POST", "/install" | "/install/") => PluginRoute::InstallPlugin,
-        ("PUT", rest) => {
-            let rest = rest.strip_prefix('/').unwrap_or(rest);
-            if let Some(plugin_id) = rest.strip_suffix("/config").or_else(|| rest.strip_suffix("/config/")) {
-                if is_valid_segment(plugin_id) {
-                    return PluginRoute::ConfigurePlugin(plugin_id.to_owned());
-                }
-            }
-            PluginRoute::NotFound
-        }
+        ("PUT", rest) => config_plugin_id(rest)
+            .map(|plugin_id| PluginRoute::ConfigurePlugin(plugin_id.to_owned()))
+            .unwrap_or(PluginRoute::NotFound),
         _ => PluginRoute::NotFound,
     }
+}
+
+fn config_plugin_id(suffix: &str) -> Option<&str> {
+    let rest = suffix.strip_prefix('/')?;
+    let plugin_id = rest
+        .strip_suffix("/config")
+        .or_else(|| rest.strip_suffix("/config/"))?;
+    is_valid_segment(plugin_id).then_some(plugin_id)
 }
 
 fn serve_file_route(rest: &str) -> PluginRoute {
@@ -76,7 +82,6 @@ fn proxy_route(rest: &str) -> PluginRoute {
     }
     PluginRoute::ProxyService(id.to_owned(), service.to_owned(), proxy_path)
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -127,6 +132,26 @@ mod tests {
         assert_eq!(
             resolve_plugin_route("PUT", "/api/v1/plugins/my-plugin/config"),
             PluginRoute::ConfigurePlugin("my-plugin".to_owned())
+        );
+    }
+
+    #[test]
+    fn get_plugin_config_route() {
+        assert_eq!(
+            resolve_plugin_route("GET", "/api/v1/plugins/my-plugin/config"),
+            PluginRoute::GetPluginConfig("my-plugin".to_owned())
+        );
+    }
+
+    #[test]
+    fn get_plugin_config_route_rejects_invalid_id() {
+        assert_eq!(
+            resolve_plugin_route("GET", "/api/v1/plugins/../config"),
+            PluginRoute::NotFound
+        );
+        assert_eq!(
+            resolve_plugin_route("GET", "/api/v1/plugins/config"),
+            PluginRoute::NotFound
         );
     }
 

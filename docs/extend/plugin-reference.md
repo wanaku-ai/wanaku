@@ -258,7 +258,7 @@ The backend reads this on startup and registers the mappings.
 
 ### Option 2: Admin UI or Management API
 
-Open **Installed Plugins** in the admin UI and select **Configure** for the plugin. The **Configure Services** dialog sets the target URL of each service. The dialog calls `PUT /api/v1/plugins/{pluginId}/config`:
+Open **Installed Plugins** in the admin UI and select **Configure** for the plugin. The **Configure Services** dialog shows the current target URL of each service. The current targets include mappings from `wanaku.yaml` and saved mappings. The dialog also shows configured services that the plugin manifest does not declare. The dialog reads the current configuration with `GET /api/v1/plugins/{pluginId}/config` and saves it with `PUT /api/v1/plugins/{pluginId}/config`:
 
 ```bash
 curl -X PUT http://localhost:8080/api/v1/plugins/my-plugin/config \
@@ -266,7 +266,7 @@ curl -X PUT http://localhost:8080/api/v1/plugins/my-plugin/config \
   -d '{"services": {"customer-api": {"target": "http://customer-service:8080"}}}'
 ```
 
-The new mappings apply immediately. A save replaces all mappings for that plugin. When persistence is on, the server saves the mappings in `<WANAKU_PERSIST_PATH>/plugins-config.json`. At startup, the saved mappings override the `wanaku.yaml` mappings for the same plugin and service.
+The new mappings apply immediately. A save replaces all mappings for that plugin. If another administrator saves a configuration while this dialog is open, the changes of the other administrator are overwritten. The dialog saves all the targets that it shows, including targets from `wanaku.yaml`. After a save, a change to one of these targets in `wanaku.yaml` has no effect. If you clear a target that is also in `wanaku.yaml`, the server registers it again at the next restart. When persistence is on, the server saves the mappings in `<WANAKU_PERSIST_PATH>/plugins-config.json`. At startup, the saved mappings override the `wanaku.yaml` mappings for the same plugin and service.
 
 **Key point:** The plugin does not know the backend URL. The platform resolves it. The same plugin can run in development, staging, and production without a code change.
 

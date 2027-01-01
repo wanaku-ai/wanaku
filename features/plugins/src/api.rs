@@ -24,6 +24,12 @@ pub struct ConfigurePluginRequest {
 
 #[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
+pub struct PluginConfigResponse {
+    pub services: HashMap<String, PluginServiceTarget>,
+}
+
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct InstallPluginResponse {
     pub manifest: PluginManifest,
 }

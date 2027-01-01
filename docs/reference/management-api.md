@@ -558,11 +558,14 @@ The endpoint returns HTTP 502 if the selected source is unavailable or invalid. 
 | `GET` | `/api/v1/plugins` | List discovered UI plugin manifests. |
 | `GET` | `/api/v1/plugins/catalog` | List the plugins in the selected catalog. |
 | `POST` | `/api/v1/plugins/install` | Download a ZIP archive and install a plugin. The body is `{"id": "...", "version": "...", "url": "..."}`. |
+| `GET` | `/api/v1/plugins/{pluginId}/config` | Get the effective backend service mappings of a plugin. The response uses the `{"services": {"<serviceId>": {"target": "<url>"}}}` format. |
 | `PUT` | `/api/v1/plugins/{pluginId}/config` | Replace the backend service mappings of a plugin. The body is `{"services": {"<serviceId>": {"target": "<url>"}}}`. |
 | `GET` | `/plugins/{pluginId}/{path}` | Get a static plugin file. |
 | Any HTTP method | `/api/plugins/{pluginId}/{serviceId}/{path}` | Send a request through a configured plugin service mapping. |
 
 The plugin proxy accepts only plugin and service IDs that Wanaku loaded from configuration. It forwards the request method, body, query, and selected headers to the configured service. See [Backend configuration](../extend/plugin-reference.md#backend-configuration).
+
+`GET /api/v1/plugins/{pluginId}/config` returns the effective service mappings for the plugin. The result includes mappings from `wanaku.yaml` and saved mappings. A saved mapping overrides a `wanaku.yaml` mapping for the same service. The `services` object is empty when the plugin has no mappings. The endpoint returns HTTP 500 when the server cannot load or read the plugin configuration.
 
 ## Persistence
 
