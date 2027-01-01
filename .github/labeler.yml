@@ -24,7 +24,7 @@ ci:
           - .github/**/*
 
 # A change to Cargo.toml or Cargo.lock alone does not need a test.
-needs-test:
+needs-review:
   - changed-files:
       - all-globs-to-any-file:
           - '{actions,features,filters,infra,server,types}/**'
