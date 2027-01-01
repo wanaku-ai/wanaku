@@ -11,6 +11,14 @@ export interface WasmSnapshot {
   duration: DurationSnapshot;
   /** @minimum 0 */
   executions: number;
-  /** @minimum 0 */
+  /**
+   * Executions in which the module did not instantiate or did not complete.
+   * @minimum 0
+   */
+  failures: number;
+  /**
+   * Requests for which no compiled module was available.
+   * @minimum 0
+   */
   not_found: number;
 }

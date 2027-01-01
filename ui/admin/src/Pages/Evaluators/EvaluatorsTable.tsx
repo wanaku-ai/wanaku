@@ -4,6 +4,7 @@ import {
   AccordionItem,
   Button,
   DataTable,
+  Link,
   Table,
   TableBody,
   TableCell,
@@ -16,17 +17,12 @@ import {
 } from '@carbon/react';
 import { Add, Edit, TrashCan } from '@carbon/icons-react';
 import React from 'react';
+import { Link as RouterLink } from 'react-router-dom';
 import { EvaluatorDef } from '../../hooks/api/use-evaluators';
-import type { EvaluationEngine, LlmDef, SystemOneDef } from '../../models';
+import type { LlmDef, SystemOneDef } from '../../models';
+import { evaluatorDetailPath } from '../../router/links.models';
 import { TableEmptyState } from '../EmptyTableState';
-
-const ENGINE_LABELS: Record<EvaluationEngine['type'], string> = {
-  llm: 'LLM',
-  'typesafe-system-one': 'TypeSafe System One',
-  opa: 'Open Policy Agent',
-  patronus: 'Patronus Protect',
-  passthrough: 'Passthrough',
-};
+import { ENGINE_LABELS } from './evaluator-detail';
 
 interface EvaluatorsTableProps {
   evaluators: EvaluatorDef[];
@@ -116,7 +112,15 @@ export const EvaluatorsTable: React.FC<EvaluatorsTableProps> = ({
                   return (
                     <TableRow {...getRowProps({ row })}>
                       {row.cells.map((cell) => (
-                        <TableCell key={cell.id}>{cell.value}</TableCell>
+                        <TableCell key={cell.id}>
+                          {cell.info.header === 'name' ? (
+                            <Link as={RouterLink} to={evaluatorDetailPath(evaluator.name)}>
+                              {cell.value}
+                            </Link>
+                          ) : (
+                            cell.value
+                          )}
+                        </TableCell>
                       ))}
                       <TableCell>
                         <Accordion>

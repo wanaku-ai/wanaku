@@ -14,6 +14,8 @@ import type { PipelineSnapshot } from "./pipelineSnapshot";
 
 export interface MetricsSnapshot {
   audit: AuditSnapshot;
+  /** UTC time in RFC 3339 format at which the counters started at zero. */
+  collected_since: string;
   evaluator_governance: GovernanceMetric[];
   evaluators: MetricsSnapshotEvaluators;
   filters: MetricsSnapshotFilters;

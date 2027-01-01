@@ -757,6 +757,24 @@
             }
           },
           {
+            "name": "evaluator",
+            "in": "query",
+            "description": "Evaluator name",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "failure",
+            "in": "query",
+            "description": "Value of the evaluator `failure` attribute. `true` selects evaluator failures, also when failure handling allowed the request.",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          },
+          {
             "name": "offset",
             "in": "query",
             "required": false,
@@ -787,7 +805,7 @@
             }
           },
           "400": {
-            "description": "Invalid category, decision, offset or limit",
+            "description": "Invalid category, decision, failure, offset or limit",
             "content": {
               "application/json": {
                 "schema": {
@@ -5562,6 +5580,7 @@
       "MetricsSnapshot": {
         "type": "object",
         "required": [
+          "collected_since",
           "evaluator_governance",
           "filters",
           "evaluators",
@@ -5572,6 +5591,10 @@
         "properties": {
           "audit": {
             "$ref": "#/components/schemas/AuditSnapshot"
+          },
+          "collected_since": {
+            "type": "string",
+            "description": "UTC time in RFC 3339 format at which the counters started at zero."
           },
           "evaluator_governance": {
             "type": "array",
@@ -8990,6 +9013,7 @@
         "type": "object",
         "required": [
           "executions",
+          "failures",
           "not_found",
           "duration"
         ],
@@ -9002,9 +9026,16 @@
             "format": "int64",
             "minimum": 0
           },
+          "failures": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Executions in which the module did not instantiate or did not complete.",
+            "minimum": 0
+          },
           "not_found": {
             "type": "integer",
             "format": "int64",
+            "description": "Requests for which no compiled module was available.",
             "minimum": 0
           }
         }

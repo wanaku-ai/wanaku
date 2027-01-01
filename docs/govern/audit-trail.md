@@ -79,7 +79,11 @@ The metrics snapshot reports audit persistence failures in `audit.storage_failur
 
 ## Query events
 
-Use the management API to list events, get one event, inspect the schema version, or inspect store health. The list endpoint accepts time, namespace, actor, operation, target, decision, reason-code, and correlation-ID filters. It also accepts offset and limit pagination parameters.
+Use the management API to list events, get one event, inspect the schema version, or inspect store health. The list endpoint accepts time, namespace, actor, operation, target, decision, reason-code, correlation-ID, evaluator, and failure filters. It also accepts offset and limit pagination parameters.
+
+The `failure` filter compares the `failure` attribute of evaluator events. Use `failure=true` to find evaluator failures. Do not use `decision=error`, because an evaluator failure has the decision `allow` or `block`.
+
+To open one event in the Admin UI, use the address `/admin/#/audit?event=<event-id>`.
 
 Wanaku does not provide cryptographic verification in schema version `1.0`. Issue #1970 tracks canonical encoding, hash chaining, signatures, checkpoints, and offline verification.
 

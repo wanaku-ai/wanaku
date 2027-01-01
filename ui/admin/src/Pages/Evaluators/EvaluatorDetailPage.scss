@@ -1,0 +1,94 @@
+@use '@carbon/react/scss/spacing' as *;
+@use '@carbon/react/scss/theme' as *;
+
+.evaluator-detail__breadcrumb {
+  padding: $spacing-05 $spacing-07 0;
+}
+
+.evaluator-detail__heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: $spacing-05;
+  padding-right: $spacing-07;
+
+  .title {
+    overflow-wrap: anywhere;
+  }
+  .cds--btn {
+    margin-top: $spacing-05;
+  }
+}
+
+.evaluator-detail__section {
+  padding: 0 $spacing-07 $spacing-08;
+
+  h2 {
+    margin-bottom: $spacing-05;
+  }
+  > p,
+  .cds--select,
+  .cds--inline-notification {
+    margin-bottom: $spacing-05;
+  }
+  .cds--select {
+    max-width: 16rem;
+  }
+  ul {
+    margin-bottom: $spacing-05;
+    padding-inline-start: $spacing-05;
+    line-height: 1.43;
+    list-style: disc;
+  }
+  li + li {
+    margin-top: $spacing-03;
+  }
+}
+
+.evaluator-detail dt {
+  color: $text-secondary;
+}
+
+.evaluator-detail dd {
+  overflow-wrap: anywhere;
+  line-height: 1.43;
+  white-space: pre-wrap;
+}
+
+.evaluator-detail__fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  gap: $spacing-05;
+
+  dt {
+    margin-bottom: $spacing-02;
+  }
+  pre {
+    white-space: pre-wrap;
+  }
+}
+
+.evaluator-detail__wide {
+  grid-column: 1 / -1;
+}
+
+.evaluator-detail__metrics {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr));
+  gap: $spacing-05;
+
+  h3 {
+    margin-bottom: $spacing-04;
+  }
+  dl > div {
+    display: flex;
+    justify-content: space-between;
+    gap: $spacing-05;
+    padding: $spacing-02 0;
+  }
+  p {
+    margin-top: $spacing-04;
+    color: $text-secondary;
+  }
+}

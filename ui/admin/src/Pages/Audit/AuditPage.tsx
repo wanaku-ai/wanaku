@@ -1,6 +1,7 @@
 import { Button, InlineNotification, Tag } from '@carbon/react';
 import { Renew } from '@carbon/icons-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { ErrorNotification } from '../../components/ErrorNotification';
 import { PageSkeleton } from '../../components/PageSkeleton';
 import {
@@ -42,6 +43,8 @@ export const AuditPage = () => {
   const [selectedEvent, setSelectedEvent] = useState<AuditEvent>();
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string>();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const linkedEventId = searchParams.get('event');
   const eventsRequest = useRef(0);
   const detailRequest = useRef(0);
 
@@ -102,34 +105,44 @@ export const AuditPage = () => {
     setOffset(0);
   };
 
-  const openEvent = async (event: AuditEvent) => {
-    const request = ++detailRequest.current;
-    setSelectedEvent(event);
-    setDetailError(undefined);
-    setDetailLoading(true);
-    try {
-      const response = await getEvent(event.event_id);
-      if (request === detailRequest.current) {
-        setSelectedEvent(response.data);
+  /** Loads the details of an event. `preview` shows known data until the details arrive. */
+  const openEvent = useCallback(
+    async (eventId: string, preview?: AuditEvent) => {
+      const request = ++detailRequest.current;
+      setSelectedEvent(preview);
+      setDetailError(undefined);
+      setDetailLoading(true);
+      try {
+        const response = await getEvent(eventId);
+        if (request === detailRequest.current) {
+          setSelectedEvent(response.data);
+        }
+      } catch (error) {
+        if (request !== detailRequest.current) return;
+        const message = errorMessage(error, 'Failed to load the audit event');
+        setSelectedEvent(undefined);
+        setDetailError(
+          /not found|404/i.test(message) ? 'This audit event is no longer retained.' : message,
+        );
+      } finally {
+        if (request === detailRequest.current) {
+          setDetailLoading(false);
+        }
       }
-    } catch (error) {
-      if (request !== detailRequest.current) return;
-      const message = errorMessage(error, 'Failed to load the audit event');
-      setSelectedEvent(undefined);
-      setDetailError(
-        /not found|404/i.test(message) ? 'This audit event is no longer retained.' : message,
-      );
-    } finally {
-      if (request === detailRequest.current) {
-        setDetailLoading(false);
-      }
-    }
-  };
+    },
+    [getEvent],
+  );
+
+  // A link such as /audit?event=<id> opens the details of that event.
+  useEffect(() => {
+    if (linkedEventId) void openEvent(linkedEventId);
+  }, [linkedEventId, openEvent]);
 
   const closeEvent = () => {
     detailRequest.current += 1;
     setDetailLoading(false);
     setSelectedEvent(undefined);
+    if (linkedEventId) setSearchParams({}, { replace: true });
   };
 
   if (eventsState.status === 'loading') return <PageSkeleton title="Audit" />;
@@ -212,7 +225,7 @@ export const AuditPage = () => {
             limit={eventsState.data.limit}
             offset={eventsState.data.offset}
             total={eventsState.data.total}
-            onSelect={(event) => void openEvent(event)}
+            onSelect={(event) => void openEvent(event.event_id, event)}
             onPageChange={(nextOffset, nextLimit) => {
               setOffset(nextOffset);
               setLimit(nextLimit);

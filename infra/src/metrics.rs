@@ -11,12 +11,22 @@ pub struct MetricsStore(Arc<StoreInner>);
 
 #[derive(Default)]
 struct StoreInner {
+    collected_since: CollectedSince,
     filters: DashMap<String, FilterCounters>,
     evaluators: DashMap<String, EvaluatorCounters>,
     pipeline: PipelineCounters,
     gauges: GaugeValues,
     audit_storage_failures: AtomicCounter,
     governance: DashMap<(&'static str, GovernanceOutcome), AtomicCounter>,
+}
+
+/// The UTC time at which the counters started at zero.
+struct CollectedSince(String);
+
+impl Default for CollectedSince {
+    fn default() -> Self {
+        Self(wanaku_types::time::iso_now())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -124,6 +134,7 @@ struct EvaluatorCounters {
     schema_retries_failure: AtomicCounter,
 
     wasm_executions: AtomicCounter,
+    wasm_failures: AtomicCounter,
     wasm_duration: DurationAccumulator,
     wasm_not_found: AtomicCounter,
 
@@ -156,6 +167,7 @@ impl EvaluatorCounters {
             },
             wasm: WasmSnapshot {
                 executions: self.wasm_executions.get(),
+                failures: self.wasm_failures.get(),
                 not_found: self.wasm_not_found.get(),
                 duration: self.wasm_duration.snapshot(),
             },
@@ -382,6 +394,12 @@ impl MetricsStore {
         counters.wasm_duration.record(duration);
     }
 
+    /// Counts a processor that did not instantiate or did not complete.
+    pub fn record_wasm_failure(&self, evaluator: &str) {
+        let counters = self.0.evaluators.entry(evaluator.to_owned()).or_default();
+        counters.wasm_failures.increment();
+    }
+
     pub fn record_wasm_not_found(&self, evaluator: &str) {
         let counters = self.0.evaluators.entry(evaluator.to_owned()).or_default();
         counters.wasm_not_found.increment();
@@ -435,6 +453,7 @@ impl MetricsStore {
 
         let g = &self.0.gauges;
         MetricsSnapshot {
+            collected_since: self.0.collected_since.0.clone(),
             evaluator_governance: self.governance_snapshot(),
             filters,
             evaluators,
@@ -483,6 +502,8 @@ pub struct GovernanceMetric {
 #[derive(Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct MetricsSnapshot {
+    /// UTC time in RFC 3339 format at which the counters started at zero.
+    pub collected_since: String,
     pub evaluator_governance: Vec<GovernanceMetric>,
     pub filters: HashMap<String, FilterSnapshot>,
     pub evaluators: HashMap<String, EvaluatorSnapshot>,
@@ -571,6 +592,9 @@ pub struct SchemaSnapshot {
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 pub struct WasmSnapshot {
     pub executions: u64,
+    /// Executions in which the module did not instantiate or did not complete.
+    pub failures: u64,
+    /// Requests for which no compiled module was available.
     pub not_found: u64,
     pub duration: DurationSnapshot,
 }
@@ -692,6 +716,7 @@ mod tests {
         store.record_schema_validation("eval-1", false);
         store.record_schema_retry("eval-1", true);
         store.record_wasm_execution("eval-1", Duration::from_millis(5));
+        store.record_wasm_failure("eval-1");
         store.record_wasm_not_found("eval-2");
 
         let snap = store.snapshot();
@@ -700,6 +725,7 @@ mod tests {
         assert_eq!(e1.schema.validations_fail, 1);
         assert_eq!(e1.schema.retries_success, 1);
         assert_eq!(e1.wasm.executions, 1);
+        assert_eq!(e1.wasm.failures, 1);
 
         let e2 = &snap.evaluators["eval-2"];
         assert_eq!(e2.wasm.not_found, 1);
@@ -742,6 +768,19 @@ mod tests {
         let d = &snap.filters["f"].duration;
         assert_eq!(d.count, 2);
         assert!((d.avg_ms - 15.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn collection_start_is_stable_across_snapshots_and_clones() {
+        let store = MetricsStore::new();
+        let since = store.snapshot().collected_since;
+        assert!(
+            time::OffsetDateTime::parse(&since, &time::format_description::well_known::Rfc3339)
+                .is_ok(),
+            "{since}"
+        );
+        store.record_evaluator_decision("eval-1", "pass");
+        assert_eq!(store.clone().snapshot().collected_since, since);
     }
 
     #[test]

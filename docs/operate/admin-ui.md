@@ -29,7 +29,7 @@ The side navigation shows these pages. The last column links to the page that ex
 | Namespaces | Create, edit, and delete namespaces. Each namespace has its own MCP endpoint. | [Management API](../reference/management-api.md#create-a-namespace) |
 | Forwards | Add upstream MCP servers, and inspect what they expose. | [Management API](../reference/management-api.md#create-a-forward) |
 | A2A agents | Add, edit, and delete agents for the A2A proxy. | [A2A Proxy](../connect/a2a.md) |
-| Evaluators | Add evaluators, and bind namespaces to conversations. | [Evaluators](../govern/evaluators.md) |
+| Evaluators | Add evaluators, and bind namespaces to conversations. Select an evaluator name to see its definition, metrics, and failures. | [Evaluators](../govern/evaluators.md) |
 | CLI Downloads | Download the Wanaku CLI for your platform. | [Quickstart](../get-started/quickstart.md) |
 | Credential Bindings | Add, edit, and delete credential bindings. Each binding holds secret references, not secret values. | [Credential Brokerage](../govern/credential-brokerage.md#manage-bindings-in-the-admin-ui) |
 | Audit | Read governance audit events. | [Governance audit trail](../govern/audit-trail.md) |
