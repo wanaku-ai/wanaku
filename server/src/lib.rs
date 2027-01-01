@@ -189,14 +189,23 @@ fn try_apply_cors_to_chain(
     Ok(())
 }
 
-fn apply_a2a_config(yaml: &mut Value, env: &wanaku_types::config::WanakuEnv) {
-    if let Some(listener) = yaml
-        .get_mut("listeners")
-        .and_then(Value::as_sequence_mut)
-        .and_then(|listeners| find_named_entry_mut(listeners, "name", "a2a"))
-    {
-        listener["address"] = Value::String(env.a2a_listen.clone());
+fn apply_listen_addresses(yaml: &mut Value, env: &wanaku_types::config::WanakuEnv) {
+    let Some(listeners) = yaml.get_mut("listeners").and_then(Value::as_sequence_mut) else {
+        tracing::warn!("no listeners in pipeline config — listen address overrides skipped");
+        return;
+    };
+    for (name, address) in [
+        ("mcp", &env.mcp_listen),
+        ("inference", &env.inference_listen),
+        ("a2a", &env.a2a_listen),
+    ] {
+        if let Some(listener) = find_named_entry_mut(listeners, "name", name) {
+            listener["address"] = Value::String(address.clone());
+        }
     }
+}
+
+fn apply_a2a_config(yaml: &mut Value, env: &wanaku_types::config::WanakuEnv) {
     if let Some(filter) = yaml
         .get_mut("filter_chains")
         .and_then(Value::as_sequence_mut)
@@ -235,6 +244,7 @@ pub fn load_config_with_env(
 fn embedded_config(env: &wanaku_types::config::WanakuEnv) -> String {
     match serde_yaml::from_str::<Value>(DEFAULT_CONFIG) {
         Ok(mut yaml) => {
+            apply_listen_addresses(&mut yaml, env);
             apply_a2a_config(&mut yaml, env);
             apply_inference_config(&mut yaml, env);
             apply_inference_host_header(&mut yaml, env);
@@ -357,10 +367,12 @@ mod tests {
     fn env_with_path(upstream: &str, tls_sni: Option<&str>, path_prefix: &str) -> WanakuEnv {
         WanakuEnv {
             auth_boundary: Default::default(),
-            a2a_listen: "0.0.0.0:8084".to_owned(),
+            mcp_listen: "127.0.0.1:8081".to_owned(),
+            inference_listen: "127.0.0.1:8083".to_owned(),
+            a2a_listen: "127.0.0.1:8084".to_owned(),
             a2a_public_url: "http://127.0.0.1:8084/".to_owned(),
             mcp_public_url: None,
-            mgmt_listen: "0.0.0.0:8080".to_owned(),
+            mgmt_listen: "127.0.0.1:8080".to_owned(),
             inference_upstream: upstream.to_owned(),
             inference_path_prefix: path_prefix.to_owned(),
             inference_tls_sni: tls_sni.map(ToOwned::to_owned),

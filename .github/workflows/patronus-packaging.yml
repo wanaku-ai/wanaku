@@ -54,6 +54,7 @@ jobs:
         run: |
           docker build -f Containerfile --build-arg VARIANT=headless -t wanaku-patronus-smoke .
           container=$(docker run --detach -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+            --env WANAKU_AUTH_BOUNDARY=public_unauthenticated_dev \
             --mount "type=bind,source=$PWD/features/evaluator/tests/fixtures/pass.wat,target=/etc/wanaku/processor.wat,readonly" \
             wanaku-patronus-smoke)
           trap 'docker logs "$container"; docker rm -f "$container"' EXIT

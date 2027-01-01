@@ -16,7 +16,15 @@ lsof -ti :8081
 lsof -ti :8080
 ```
 
-Kill the process, or change the management listen address via `WANAKU_MGMT_LISTEN`. The MCP listener address is defined in the pipeline config — use a custom config file with `--pipeline-config` to override it.
+Kill the process, or change the management listen address via `WANAKU_MGMT_LISTEN`. Use `WANAKU_MCP_LISTEN` to change the MCP listen address. If you use `--pipeline-config`, change the address in that file.
+
+## "listeners without a declared authentication boundary" on startup
+
+A listener binds to a non-loopback address or a hostname, and `WANAKU_AUTH_BOUNDARY` is not set or has an unknown value. The message gives the listener names and addresses. Bind the listeners to `127.0.0.1`, or declare the boundary. Read [Startup listener checks](../reference/configuration.md#startup-listener-checks).
+
+## The server does not accept connections from other hosts
+
+The listeners bind to `127.0.0.1` by default. Put an authenticating proxy on the same host, or change the listen addresses. Read [Trusted-proxy boundary](authentication.md#trusted-proxy-boundary).
 
 ## Empty JSON-RPC response from MCP endpoint
 

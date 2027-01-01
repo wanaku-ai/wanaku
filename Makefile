@@ -81,6 +81,7 @@ minimal-config:  ## Create minimal wanaku config in temp dir
 
 # Classic dev run: uses wanaku.yaml from the repo root.
 # Management API binds to loopback by default; override DEV_MGMT_LISTEN to expose it.
+# A non-loopback address also needs WANAKU_AUTH_BOUNDARY=public_unauthenticated_dev.
 run-dev: wasm  ## Build WASM actions and start the server with the classic config
 	WANAKU_MGMT_LISTEN="$(DEV_MGMT_LISTEN)" cargo run
 

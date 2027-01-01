@@ -30,6 +30,9 @@ WorkingDirectory=/var/lib/wanaku
 
 Environment=HOME=/var/lib/wanaku
 Environment=WANAKU_PERSIST_PATH=/var/lib/wanaku
+# The listeners bind to loopback by default. Put an authenticating proxy on this
+# host in front of them. To bind to other addresses, set the WANAKU_*_LISTEN
+# variables and WANAKU_AUTH_BOUNDARY in the environment file.
 # Optional overrides. Put additional WANAKU_* variables in this file.
 EnvironmentFile=-/etc/wanaku/wanaku.env
 

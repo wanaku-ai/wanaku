@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use praxis_core::config::{ChainRef, Config, FilterEntry, ProtocolKind};
 use serde::Deserialize as _;
 use wanaku_types::config::WanakuEnv;
-use wanaku_types::startup::{ListenerSettings, StartupDiagnostic, validate_startup};
+use wanaku_types::startup::{AuthBoundary, ListenerSettings, StartupDiagnostic, validate_startup};
 
 type Chains<'a> = HashMap<&'a str, &'a [FilterEntry]>;
 
@@ -44,6 +44,35 @@ pub fn validate_listeners<'a>(
         std::iter::once(management).chain(listeners),
         env.auth_boundary,
     )
+}
+
+/// Refuse listeners that are not provably loopback when no authentication boundary is declared.
+///
+/// # Errors
+///
+/// Returns a message that names each undeclared listener and the accepted settings.
+pub fn require_declared_boundary(
+    diagnostics: &[StartupDiagnostic<'_>],
+    boundary: AuthBoundary,
+) -> Result<(), String> {
+    if boundary != AuthBoundary::Unspecified {
+        return Ok(());
+    }
+    let undeclared: Vec<_> = diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code.requires_declaration())
+        .map(|diagnostic| format!("{} ({})", diagnostic.listener, diagnostic.address))
+        .collect();
+    if undeclared.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "listeners without a declared authentication boundary: {}. \
+         Bind them to a loopback IP address such as 127.0.0.1, or set WANAKU_AUTH_BOUNDARY to \
+         'trusted_proxy' (only an authenticating proxy can reach them) or \
+         'public_unauthenticated_dev' (unauthenticated development access)",
+        undeclared.join(", ")
+    ))
 }
 
 fn chain_allows_any_origin<'a>(
@@ -137,7 +166,7 @@ fn static_response_allows_any_origin(config: &serde_yaml::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use wanaku_types::startup::{AuthBoundary, StartupCode};
+    use wanaku_types::startup::StartupCode;
 
     #[test]
     fn custom_static_response_warns_only_for_wildcard_cors() {
@@ -173,8 +202,72 @@ filter_chains:
     }
 
     #[test]
-    fn embedded_binds_are_reported_with_existing_defaults() {
+    fn embedded_defaults_start_without_a_declaration() {
         let env = WanakuEnv::from_lookup(|_| None);
+        let config = Config::load_from(None, &crate::embedded_config(&env)).unwrap();
+        assert_eq!(config.listeners.len(), 3);
+        let diagnostics = validate_listeners(&config, &env);
+        assert_eq!(diagnostics, []);
+        assert_eq!(
+            require_declared_boundary(&diagnostics, env.auth_boundary),
+            Ok(())
+        );
+    }
+
+    /// The bind addresses that the container image sets.
+    fn wildcard_binds_env(boundary: Option<&str>) -> WanakuEnv {
+        WanakuEnv::from_lookup(|key| match key {
+            "WANAKU_MGMT_LISTEN" => Some("0.0.0.0:8080".to_owned()),
+            "WANAKU_MCP_LISTEN" => Some("0.0.0.0:8081".to_owned()),
+            "WANAKU_INFERENCE_LISTEN" => Some("0.0.0.0:8083".to_owned()),
+            "WANAKU_A2A_LISTEN" => Some("0.0.0.0:8084".to_owned()),
+            "WANAKU_AUTH_BOUNDARY" => boundary.map(str::to_owned),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn wildcard_binds_start_only_with_a_known_declaration() {
+        for (boundary, accepted) in [
+            (None, false),
+            (Some("true"), false),
+            (Some("trusted_proxy"), true),
+            (Some("public_unauthenticated_dev"), true),
+        ] {
+            let env = wildcard_binds_env(boundary);
+            let config = Config::load_from(None, &crate::embedded_config(&env)).unwrap();
+            let result =
+                require_declared_boundary(&validate_listeners(&config, &env), env.auth_boundary);
+            assert_eq!(result.is_ok(), accepted, "{boundary:?}");
+        }
+    }
+
+    #[test]
+    fn management_bind_that_is_not_a_loopback_ip_needs_a_declaration() {
+        // The bind layer resolves names itself, so an unclassified address must not start.
+        for address in ["node.example:8080", "my_host:8080", "a..b:8080"] {
+            let mut env = WanakuEnv::from_lookup(|_| None);
+            env.mgmt_listen = address.to_owned();
+            let config = Config::load_from(None, &crate::embedded_config(&env)).unwrap();
+            let diagnostics = validate_listeners(&config, &env);
+            let error = require_declared_boundary(&diagnostics, env.auth_boundary).unwrap_err();
+            assert!(
+                error.contains(&format!("wanaku-management ({address})")),
+                "{error}"
+            );
+
+            env.auth_boundary = AuthBoundary::TrustedProxy;
+            let diagnostics = validate_listeners(&config, &env);
+            assert_eq!(
+                require_declared_boundary(&diagnostics, env.auth_boundary),
+                Ok(())
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_listen_overrides_are_reported_without_a_declaration() {
+        let env = wildcard_binds_env(None);
         let config = Config::load_from(None, &crate::embedded_config(&env)).unwrap();
         let diagnostics = validate_listeners(&config, &env);
         let listeners: Vec<_> = diagnostics

@@ -104,7 +104,7 @@ Start the server in the terminal where you exported `GITHUB_PAT`:
 wanaku-server --wanaku-config ./wanaku.yaml
 ```
 
-The server listens on these ports on all network interfaces:
+The server listens on these ports on the loopback interface:
 
 - `8080`: management API and admin UI
 - `8081`: MCP endpoint

@@ -39,7 +39,9 @@ The tag is always suffixed with the host architecture, for example:
 Run the locally built image with its suffixed tag:
 
 ```bash
-docker run --rm -p 8080:8080 -p 8081:8081 quay.io/wanaku/wanaku-server:latest-x86_64
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+  -e WANAKU_AUTH_BOUNDARY=public_unauthenticated_dev \
+  quay.io/wanaku/wanaku-server:latest-x86_64
 ```
 
 Pass `--push` to push the image to the registry after the build. Without `--push`,
@@ -191,7 +193,8 @@ cargo build-image --target minikube
 The plain tag (no arch suffix) is used so the image is immediately available to pods.
 
 ```bash
-kubectl run wanaku --image=quay.io/wanaku/wanaku-server:latest --image-pull-policy=Never
+kubectl run wanaku --image=quay.io/wanaku/wanaku-server:latest --image-pull-policy=Never \
+  --env=WANAKU_AUTH_BOUNDARY=public_unauthenticated_dev
 ```
 
 > [!NOTE]
