@@ -15,7 +15,7 @@ use wanaku_feature_plugins::persistence::{PluginConfigPersistence, PluginsConfig
 use wanaku_infra::redb_persistence::{
     DATABASE_FILE, RedbAuditPersistence, RedbRegistryPersistence, RedbStore,
 };
-use wanaku_server::persistence::GovernanceStore;
+use crate::persistence::GovernanceStore;
 use wanaku_types::audit::{AUDIT_SCHEMA_VERSION, AuditEvent, AuditPersistence};
 use wanaku_types::persistence::{PersistenceBackend, RegistrySnapshot};
 use wanaku_types::revision::{ActivationStatus, RevisionRecord, RevisionSnapshot};

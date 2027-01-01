@@ -5,8 +5,6 @@
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-mod import;
-
 use std::sync::Arc;
 
 use clap::{Parser, Subcommand};
@@ -19,6 +17,7 @@ use tracing::info;
 use wanaku_infra::credentials::{CredentialAuditSink, CredentialBroker};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
+use wanaku_server::import;
 use wanaku_types::credentials::{EnvResolver, ResolverRegistry};
 use wanaku_types::governance::GovernanceConfig;
 
