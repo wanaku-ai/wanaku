@@ -1,0 +1,46 @@
+name: Authenticated Deployment
+
+on:
+  pull_request:
+    branches:
+      - main
+      - '[0-9]+.[0-9]+.x'
+    paths:
+      - deploy/auth/**
+      - Containerfile
+      - types/src/config.rs
+      - types/src/startup.rs
+      - server/src/default.yaml
+      - server/src/lib.rs
+      - server/src/main.rs
+      - server/src/startup.rs
+      - .github/workflows/deploy-auth.yml
+
+permissions:
+  contents: read
+
+env:
+  COMPOSE_FILE: deploy/auth/docker-compose-auth.yml
+  COMPOSE_PROJECT_NAME: wanaku-auth
+
+jobs:
+  access-rules:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the realm file
+        run: bash deploy/auth/test-realm.sh
+      - name: Start the stack
+        run: |
+          WANAKU_MCPROUTER_SECRET=$(openssl rand -hex 32)
+          export WANAKU_MCPROUTER_SECRET
+          export OAUTH2_PROXY_CLIENT_SECRET=$WANAKU_MCPROUTER_SECRET
+          OAUTH2_PROXY_COOKIE_SECRET=$(openssl rand -hex 16)
+          export OAUTH2_PROXY_COOKIE_SECRET
+          docker compose up -d --build --wait --wait-timeout 300
+      - name: Check the access rules
+        run: bash deploy/auth/test-deployment.sh
+      - name: Show logs
+        if: ${{ failure() }}
+        run: docker compose logs --tail=100

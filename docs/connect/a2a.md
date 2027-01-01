@@ -99,7 +99,7 @@ Wanaku checks the request envelope and required message or task fields. The upst
 
 ## Configure the managed listener
 
-The embedded pipeline exposes registered agents on the A2A listener. The default listener address is `0.0.0.0:8084`. Set `WANAKU_A2A_LISTEN` to change it. Set `WANAKU_A2A_PUBLIC_URL` to the HTTP or HTTPS origin that clients can access. The default public origin is `http://127.0.0.1:8084/`.
+The embedded pipeline exposes registered agents on the A2A listener. The default listener address is `127.0.0.1:8084`. Set `WANAKU_A2A_LISTEN` to change it. A non-loopback address also requires `WANAKU_AUTH_BOUNDARY`. See [Startup listener checks](../reference/configuration.md#startup-listener-checks). Set `WANAKU_A2A_PUBLIC_URL` to the HTTP or HTTPS origin that clients can access. The default public origin is `http://127.0.0.1:8084/`.
 
 ```bash
 export WANAKU_A2A_PUBLIC_URL=https://agents.example.com/

@@ -47,6 +47,10 @@ The template uses these paths:
     journalctl -u wanaku -f
     ```
 
+## Listener addresses
+
+The listeners bind to loopback by default. Run the authenticating proxy on the same host, and connect it to `127.0.0.1:8080` and `127.0.0.1:8081`. If the proxy runs on a different host, set the `WANAKU_*_LISTEN` variables and `WANAKU_AUTH_BOUNDARY=trusted_proxy` in `/etc/wanaku/wanaku.env`. Permit only the proxy in the host firewall. Read [Trusted-proxy boundary](authentication.md#trusted-proxy-boundary).
+
 ## Next steps
 
 - [Pass secrets to the Wanaku server](secrets.md): put the secrets for `wanaku.yaml` in the environment file.

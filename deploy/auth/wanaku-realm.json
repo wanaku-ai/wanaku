@@ -86,6 +86,15 @@
         "clientRole": false,
         "containerId": "bd06421e-905a-4998-b620-21d16e53c3bd",
         "attributes": {}
+      },
+      {
+        "id": "5f0c2f5e-3d0b-4c0e-9a55-0c7b6f1f6a31",
+        "name": "wanaku-admin",
+        "description": "Access to the Wanaku management API and admin UI",
+        "composite": false,
+        "clientRole": false,
+        "containerId": "bd06421e-905a-4998-b620-21d16e53c3bd",
+        "attributes": {}
       }
     ],
     "client": {
@@ -885,14 +894,11 @@
       "clientAuthenticatorType": "client-secret",
       "secret": "${WANAKU_MCPROUTER_SECRET}",
       "redirectUris": [
-        "http://localhost:8080/*",
-        "http://localhost:4180/*",
-        "http://localhost:4181/*",
-        "*"
+        "http://localhost:4180/oauth2/callback",
+        "http://localhost:4181/oauth2/callback"
       ],
       "webOrigins": [
-        "http://localhost:8080/*",
-        "*"
+        "+"
       ],
       "notBefore": 0,
       "bearerOnly": false,
@@ -907,7 +913,7 @@
       "attributes": {
         "request.object.signature.alg": "any",
         "oauth2.jwt.authorization.grant.enabled": "false",
-        "post.logout.redirect.uris": "*",
+        "post.logout.redirect.uris": "+",
         "frontchannel.logout.session.required": "true",
         "oauth2.device.authorization.grant.enabled": "false",
         "use.jwks.url": "false",

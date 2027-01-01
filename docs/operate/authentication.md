@@ -12,11 +12,13 @@ Browser/CLI ──► oauth2-proxy-mgmt (:4180) ──► Wanaku Management API 
             └─► oauth2-proxy-mcp (:4181) ──► Wanaku MCP (:8081)
 ```
 
+The management proxy accepts only users with the `wanaku-admin` role. The MCP proxy accepts all users of the realm.
+
 Both proxies share a cookie secret. A browser login through either proxy then works on both ports. CLI requests use a Keycloak access token.
 
 ## Local Docker Compose setup
 
-Follow the [authenticated local deployment guide](https://github.com/wanaku-ai/wanaku/blob/main/deploy/auth/README.md). It starts Keycloak, Wanaku, and both proxies. It also creates a test user and demonstrates the `wanaku` and `wanaku-keycloak-admin` commands.
+Follow the [authenticated local deployment guide](https://github.com/wanaku-ai/wanaku/blob/main/deploy/auth/README.md). It starts Keycloak, Wanaku, and both proxies. It also creates a test user, grants the administrator role, and demonstrates the `wanaku` and `wanaku-keycloak-admin` commands.
 
 The bundled realm has three separate clients:
 
@@ -27,6 +29,57 @@ The bundled realm has three separate clients:
 The CLI logs in with the public `mcp-client`, which does not need a client secret. The `wanaku-mcp-router` secret belongs to the oauth2-proxy instances.
 
 The local realm enables the password grant for `mcp-client`. Use this grant only for local development. Production deployments should use an interactive OAuth flow and production Keycloak clients.
+
+## Trusted-proxy boundary
+
+Wanaku does not authenticate requests. A request that reaches a Wanaku listener directly has full access to that listener. Thus, the network must permit only the authenticating proxies to connect to Wanaku.
+
+Keep all Wanaku listeners private:
+
+| Listener | Port | Who can connect |
+|---|---|---|
+| Management API and admin UI | `8080` | The management proxy, which requires the administrator role |
+| MCP | `8081` | The MCP proxy |
+| Inference proxy | `8083` | No client, until you add an authenticating proxy for it |
+| A2A | `8084` | No client, until you add an authenticating proxy for it |
+
+To set up the boundary:
+
+1. Bind each listener to a loopback address when its proxy runs on the same host. This is the default.
+2. If the proxy runs on a different host or in a different container, bind to a private address. Use a firewall or a network policy to permit only the proxy. See [Restrict access to the proxies](kubernetes.md#restrict-access-to-the-proxies).
+3. Set `WANAKU_AUTH_BOUNDARY=trusted_proxy` when a listener uses a non-loopback address. Wanaku does not start without a declaration.
+4. Set `WANAKU_CORS_ORIGIN` to the exact origin of the admin UI, for example `https://wanaku-admin.example.com`. The default is `*`. Wanaku logs a warning when a trusted-proxy deployment permits all origins.
+
+`WANAKU_AUTH_BOUNDARY` records your intent. Wanaku does not check that the proxy exists, and the setting does not authenticate requests. For development without a proxy, see [Startup listener checks](../reference/configuration.md#startup-listener-checks).
+
+## Administrator role
+
+Each user who can use the management API can change tools, policies, and credential bindings. In `deploy/auth/oauth2-proxy-mgmt.env`, `OAUTH2_PROXY_ALLOWED_ROLES=wanaku-admin` restricts the management proxy to one Keycloak realm role. The rule applies to browser sessions and bearer tokens. A valid token audience does not replace the role. Without the setting, each user of the realm is a Wanaku administrator.
+
+The access token must contain the realm roles in the `realm_access.roles` claim. The default `roles` client scope of Keycloak adds this claim. With a different identity provider, use the equivalent group or role restriction of your proxy.
+
+The bundled realm defines the role but grants it to no user. To grant it, see the [local deployment guide](https://github.com/wanaku-ai/wanaku/blob/main/deploy/auth/README.md#grant-the-administrator-role). Before you enable the setting for an existing realm, create the role and grant it to an administrator.
+
+## Verified identity
+
+Wanaku does not read the identity of a user from request headers. It makes no authorization decision from `X-Forwarded-User`, `X-Forwarded-Groups`, or similar headers, because a client can send these headers.
+
+With the shipped configuration, oauth2-proxy treats the headers of a client request as follows:
+
+| Request header | Result at Wanaku |
+|---|---|
+| `X-Forwarded-User`, `X-Forwarded-Email`, `X-Forwarded-Groups`, `X-Forwarded-Preferred-Username` | The proxy removes the client value. For an authenticated request, it sets the verified value. |
+| `Authorization` | The proxy removes the client value. For an authenticated request, it sets a token that it verified. |
+| `X-Auth-Request-*`, `X-Forwarded-Access-Token` | The proxy forwards the client value without a change. Do not trust these headers. |
+
+`OAUTH2_PROXY_SET_XAUTHREQUEST` sets `X-Auth-Request-*` only on responses.
+
+Custom code that needs the identity of a user must use one of these sources:
+
+- The verified headers in the first two rows, only when the network lets no other client reach the listener.
+- A signed token that the code validates itself: signature, issuer, audience, and expiry.
+
+Trusted integration code supplies the result to Wanaku as an `ExternalAuthorization` request extension. The `wanaku_namespace_authorization` filter uses this extension to authorize namespaces. The shipped server has no component that creates it. Thus, the filter denies requests until you add an integration.
 
 ## Log in with the CLI
 
@@ -114,7 +167,7 @@ NGINX does not send a header with an empty value. Thus, other responses do not g
 
 The MCP proxy accepts bearer tokens with the configured Wanaku MCP audience. MCP endpoints use `/{namespace}/mcp`, such as `/default/mcp`. Pass the full endpoint to the CLI. The CLI does not infer or select a namespace from a bare server origin.
 
-The management proxy accepts the same bearer tokens for `/api/` requests. It protects the admin UI with a browser session. Set the proxy's allowed roles only when the realm maps the selected administrator role into access tokens.
+The management proxy accepts the same bearer tokens for `/api/` requests. It protects the admin UI with a browser session. Both methods require the [administrator role](#administrator-role).
 
 Every namespace endpoint requires a token. Wanaku has no unauthenticated `public` namespace. A namespace named `public` requires a token, like all other namespaces. The proxy permits requests without a token only for OAuth discovery (`/.well-known/`), `/authorize`, `/token`, `/register`, and CORS preflight (`OPTIONS`) requests.
 

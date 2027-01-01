@@ -12,8 +12,14 @@ use std::sync::LazyLock;
 
 use crate::startup::AuthBoundary;
 
-/// Management API listen address (default `0.0.0.0:8080`).
+/// Management API listen address (default `127.0.0.1:8080`).
 const WANAKU_MGMT_LISTEN: &str = "WANAKU_MGMT_LISTEN";
+
+/// MCP listen address in the embedded pipeline (default `127.0.0.1:8081`).
+const WANAKU_MCP_LISTEN: &str = "WANAKU_MCP_LISTEN";
+
+/// Inference listen address in the embedded pipeline (default `127.0.0.1:8083`).
+const WANAKU_INFERENCE_LISTEN: &str = "WANAKU_INFERENCE_LISTEN";
 
 /// Inference backend address (default `127.0.0.1:11434`).
 const WANAKU_INFERENCE_UPSTREAM: &str = "WANAKU_INFERENCE_UPSTREAM";
@@ -87,6 +93,10 @@ pub struct WanakuEnv {
     pub mgmt_listen: String,
     /// Operator declaration for the deployment authentication boundary.
     pub auth_boundary: AuthBoundary,
+    /// MCP listener address in the embedded pipeline.
+    pub mcp_listen: String,
+    /// Inference listener address in the embedded pipeline.
+    pub inference_listen: String,
     /// A2A listener address.
     pub a2a_listen: String,
     /// Public origin used for managed A2A URLs.
@@ -144,11 +154,14 @@ impl WanakuEnv {
                 Some("public_unauthenticated_dev") => AuthBoundary::PublicUnauthenticatedDev,
                 _ => AuthBoundary::Unspecified,
             },
-            a2a_listen: lookup("WANAKU_A2A_LISTEN").unwrap_or_else(|| "0.0.0.0:8084".to_owned()),
+            mcp_listen: lookup(WANAKU_MCP_LISTEN).unwrap_or_else(|| "127.0.0.1:8081".to_owned()),
+            inference_listen: lookup(WANAKU_INFERENCE_LISTEN)
+                .unwrap_or_else(|| "127.0.0.1:8083".to_owned()),
+            a2a_listen: lookup("WANAKU_A2A_LISTEN").unwrap_or_else(|| "127.0.0.1:8084".to_owned()),
             a2a_public_url: lookup("WANAKU_A2A_PUBLIC_URL")
                 .unwrap_or_else(|| "http://127.0.0.1:8084/".to_owned()),
             mcp_public_url: parse_mcp_public_url(lookup(WANAKU_MCP_PUBLIC_URL).as_deref()),
-            mgmt_listen: lookup(WANAKU_MGMT_LISTEN).unwrap_or_else(|| "0.0.0.0:8080".to_owned()),
+            mgmt_listen: lookup(WANAKU_MGMT_LISTEN).unwrap_or_else(|| "127.0.0.1:8080".to_owned()),
             inference_upstream: parsed.host_port,
             inference_path_prefix: parsed.path_prefix,
             inference_tls_sni: parsed.tls_sni,
@@ -297,8 +310,10 @@ mod snapshot_tests {
     #[test]
     fn snapshot_uses_defaults_without_process_environment() {
         let config = WanakuEnv::from_lookup(|_| None);
-        assert_eq!(config.mgmt_listen, "0.0.0.0:8080");
-        assert_eq!(config.a2a_listen, "0.0.0.0:8084");
+        assert_eq!(config.mgmt_listen, "127.0.0.1:8080");
+        assert_eq!(config.mcp_listen, "127.0.0.1:8081");
+        assert_eq!(config.inference_listen, "127.0.0.1:8083");
+        assert_eq!(config.a2a_listen, "127.0.0.1:8084");
         assert_eq!(config.inference_upstream, "127.0.0.1:11434");
         assert_eq!(config.cors_origin, "*");
         assert_eq!(config.auth_boundary, AuthBoundary::Unspecified);

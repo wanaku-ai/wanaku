@@ -13,9 +13,11 @@ These control core server behavior:
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `WANAKU_MGMT_LISTEN` | `0.0.0.0:8080` | Management API listen address (host:port) |
-| `WANAKU_AUTH_BOUNDARY` | Unset | Deployment-wide declaration. Use `trusted_proxy` or `public_unauthenticated_dev`. See [Startup listener checks](configuration.md#startup-listener-checks). |
-| `WANAKU_A2A_LISTEN` | `0.0.0.0:8084` | Registered A2A agents listen address in the embedded pipeline. |
+| `WANAKU_MGMT_LISTEN` | `127.0.0.1:8080` | Management API listen address (host:port) |
+| `WANAKU_MCP_LISTEN` | `127.0.0.1:8081` | MCP listen address in the embedded pipeline. |
+| `WANAKU_INFERENCE_LISTEN` | `127.0.0.1:8083` | Inference proxy listen address in the embedded pipeline. |
+| `WANAKU_AUTH_BOUNDARY` | Unset | Deployment-wide declaration. Required when a listener uses a non-loopback address. Use `trusted_proxy` or `public_unauthenticated_dev`. See [Startup listener checks](configuration.md#startup-listener-checks). |
+| `WANAKU_A2A_LISTEN` | `127.0.0.1:8084` | Registered A2A agents listen address in the embedded pipeline. |
 | `WANAKU_A2A_PUBLIC_URL` | `http://127.0.0.1:8084/` | Public HTTP or HTTPS origin for registered agent proxy URLs and Agent Cards. |
 | `WANAKU_MCP_PUBLIC_URL` | _(unset = admin UI host and port `8081`)_ | Public HTTP or HTTPS base URL of the MCP endpoint. The admin UI uses it to show namespace MCP addresses. The OAuth discovery metadata uses it as the base URL. See [Public MCP URL](#public-mcp-url). |
 | `WANAKU_INFERENCE_UPSTREAM` | `127.0.0.1:11434` | Upstream for the inference-proxy pipeline (port 8083), an OpenAI-compatible passthrough. Clients call this port directly and supply their own bearer token. |
@@ -28,10 +30,12 @@ These control core server behavior:
 | `WANAKU_FORWARD_HEADERS` | _(unset = none)_ | Comma-separated list of HTTP header names to forward from incoming MCP requests to downstream tool invocations (e.g., `Authorization,DPoP`). Per-tool overrides via the `wanaku.forward_headers` label. |
 | `WANAKU_FORWARD_HEALTHCHECK_INTERVAL` | `30` | Interval, in seconds, of the background loop that re-probes forwards currently marked unavailable and flips them back to available once they recover — no manual refresh required. Set to `0` to disable the loop. |
 
+The container image sets the four `WANAKU_*_LISTEN` variables to `0.0.0.0` with the same ports.
+
 **Example:**
 
 ```bash
-export WANAKU_MGMT_LISTEN=0.0.0.0:9091
+export WANAKU_MGMT_LISTEN=127.0.0.1:9091
 export WANAKU_PERSIST_BACKEND=file
 export WANAKU_PERSIST_PATH=/var/lib/wanaku/registry
 wanaku-server
@@ -41,25 +45,22 @@ wanaku-server
 
 The `WANAKU_MGMT_LISTEN` variable controls where the management API binds. Format: `host:port`.
 
-**Bind to all interfaces (default):**
-
-```bash
-export WANAKU_MGMT_LISTEN=0.0.0.0:8080
-```
-
-**Bind to localhost only:**
+**Bind to localhost only (default):**
 
 ```bash
 export WANAKU_MGMT_LISTEN=127.0.0.1:8080
 ```
 
-Useful when running Wanaku behind a reverse proxy (nginx, Envoy) that handles external traffic.
+Use this address for local development, or when an authenticating reverse proxy on the same host handles external traffic.
 
-**Bind to specific IP:**
+**Bind to a specific IP or to all interfaces:**
 
 ```bash
 export WANAKU_MGMT_LISTEN=10.0.1.42:8080
+export WANAKU_AUTH_BOUNDARY=trusted_proxy
 ```
+
+A non-loopback address requires `WANAKU_AUTH_BOUNDARY`. Permit only the authenticating proxy to connect to this address. See [Trusted-proxy boundary](../operate/authentication.md#trusted-proxy-boundary).
 
 ### Public MCP URL
 

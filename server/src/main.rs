@@ -32,7 +32,7 @@ fn main() {
         .unwrap_or_else(|e| fatal(&e));
 
     let _tracing_guard = praxis_core::logging::init_tracing(&config).unwrap_or_else(|e| fatal(&e));
-    warn_listener_diagnostics(&config, env);
+    check_listener_exposure(&config, env).unwrap_or_else(|e| fatal(&e));
     install_tls_provider();
 
     let wanaku_config = load_wanaku_yaml(&args.wanaku_config).unwrap_or_else(|error| fatal(&error));
@@ -57,11 +57,13 @@ fn main() {
     server.run()
 }
 
-fn warn_listener_diagnostics(
+/// Log every listener diagnostic, then refuse exposure that the operator did not declare.
+fn check_listener_exposure(
     config: &praxis_core::config::Config,
     env: &wanaku_types::config::WanakuEnv,
-) {
-    for diagnostic in wanaku_server::startup::validate_listeners(config, env) {
+) -> Result<(), String> {
+    let diagnostics = wanaku_server::startup::validate_listeners(config, env);
+    for diagnostic in &diagnostics {
         tracing::warn!(
             code = diagnostic.code.as_str(),
             listener = diagnostic.listener,
@@ -69,6 +71,7 @@ fn warn_listener_diagnostics(
             "startup listener configuration warning"
         );
     }
+    wanaku_server::startup::require_declared_boundary(&diagnostics, env.auth_boundary)
 }
 
 /// Praxis enables no built-in rustls provider. Install its OpenSSL-backed

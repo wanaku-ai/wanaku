@@ -105,7 +105,9 @@ wanaku-server
 Or with containers:
 
 ```bash
-docker run -p 8080:8080 -p 8081:8081 quay.io/wanaku/wanaku-server:0.3.0
+docker run -p 127.0.0.1:8080:8080 -p 127.0.0.1:8081:8081 \
+  -e WANAKU_AUTH_BOUNDARY=public_unauthenticated_dev \
+  quay.io/wanaku/wanaku-server:0.3.0
 ```
 
 **Key difference:** You run `wanaku-server` directly and register MCP servers as forwards. Wanaku does not start or manage downstream processes.
@@ -133,7 +135,7 @@ Wanaku has no properties files. It reads configuration from these sources:
 - CLI flags set file locations, for example `--wanaku-config` and `--plugins-path`.
 
 ```bash
-export WANAKU_MGMT_LISTEN=0.0.0.0:9080
+export WANAKU_MGMT_LISTEN=127.0.0.1:9080
 export WANAKU_PERSIST_PATH=/var/lib/wanaku
 wanaku-server --wanaku-config /etc/wanaku/wanaku.yaml
 ```
@@ -142,8 +144,8 @@ wanaku-server --wanaku-config /etc/wanaku/wanaku.yaml
 
 | Classic Property | Wanaku Env Var | Notes |
 |---|---|---|
-| `quarkus.http.port` (management) | `WANAKU_MGMT_LISTEN` | Wanaku requires `host:port`. |
-| `quarkus.http.port` (MCP) | Pipeline YAML file | No environment variable. Copy `server/src/default.yaml`, edit the `mcp` listener address, and pass the file with `--pipeline-config`. |
+| `quarkus.http.port` (management) | `WANAKU_MGMT_LISTEN` | Wanaku requires `host:port`. A non-loopback address requires `WANAKU_AUTH_BOUNDARY`. |
+| `quarkus.http.port` (MCP) | `WANAKU_MCP_LISTEN` | Wanaku requires `host:port`. A non-loopback address requires `WANAKU_AUTH_BOUNDARY`. With a custom pipeline (`--pipeline-config`), set the `mcp` listener address in that file instead. |
 | `wanaku.http.auth=keycloak` | `WANAKU_AUTH_ISSUER` | Use oauth2-proxy externally; see [Authentication](#authentication) |
 | `wanaku.http.auth=none` | _(default)_ | Auth is off by default in Wanaku |
 | `wanaku.persistence.infinispan.base-folder` | `WANAKU_PERSIST_PATH` | Wanaku defaults to `$HOME/.wanaku/server` |
@@ -558,7 +560,8 @@ If you prefer not to use the operator, deploy Wanaku as a standard Kubernetes `D
 1. Create a ConfigMap that contains `wanaku.yaml`.
 2. Create a Deployment. Mount the ConfigMap at `/etc/wanaku`, which is the working directory of the image.
 3. Mount a PersistentVolume at `/data/registry` for the registry snapshot.
-4. Create a Service for the MCP port (`8081`).
+4. Set `WANAKU_AUTH_BOUNDARY` on the container.
+5. Create a Service for the MCP port (`8081`).
 
 ## CLI Compatibility
 

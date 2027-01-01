@@ -23,17 +23,33 @@ This order applies to settings. For registry entries, an entry in `wanaku.yaml` 
 
 ## Startup listener checks
 
-Wanaku checks the management listener and every HTTP listener in the effective pipeline configuration, including custom pipeline YAML. The default management, MCP, inference, and A2A listeners bind to all IPv4 interfaces on ports 8080, 8081, 8083, and 8084, respectively. The default CORS origin is `*`. With a custom pipeline, its CORS filters supply the pipeline origins. Management and applicable Wanaku-generated responses still use `WANAKU_CORS_ORIGIN`.
+Wanaku checks the management listener and every HTTP listener in the effective pipeline configuration, including custom pipeline YAML. The default management, MCP, inference, and A2A listeners bind to `127.0.0.1` on ports 8080, 8081, 8083, and 8084, respectively. The default CORS origin is `*`. With a custom pipeline, its CORS filters supply the pipeline origins. Management and applicable Wanaku-generated responses still use `WANAKU_CORS_ORIGIN`.
 
 Set `WANAKU_AUTH_BOUNDARY` to declare how the deployment protects its listeners.
 
-- Leave the setting unset for loopback development. Wanaku warns for non-loopback IP addresses and hostname binds. It does not resolve hostnames during the check.
+- Leave the setting unset for loopback development. Wanaku then refuses to start with a non-loopback IP address or a hostname bind. It does not resolve hostnames during the check, so use `127.0.0.1` instead of `localhost`.
 - Use `trusted_proxy` when an external proxy authenticates requests and network controls restrict every non-loopback Wanaku listener to its designated proxy. Wanaku warns if a pipeline CORS filter, a static response, or an applicable Wanaku-generated response allows every origin. Use an explicit browser origin for an authenticated deployment.
 - Use `public_unauthenticated_dev` to acknowledge non-loopback exposure without an authentication proxy in a development environment.
 
-Wanaku treats unrecognized values as undeclared. Startup diagnostics include a reason code and listener name. An invalid management bind address produces a warning in any mode. Praxis still rejects invalid pipeline bind addresses during configuration loading. The startup checks are advisory.
+Wanaku treats unrecognized values as undeclared. Before it stops, Wanaku logs a warning for each affected listener. Startup diagnostics include a reason code and listener name. Praxis rejects invalid pipeline bind addresses during configuration loading. An invalid management bind address produces a warning in any mode. Without a declaration, it also stops the server, because Wanaku cannot confirm that the address is a loopback address. With a declaration, the address diagnostics are advisory. The CORS diagnostics are always advisory.
+
+The container image binds the listeners to all interfaces, because published ports cannot reach the container loopback interface. The image does not set `WANAKU_AUTH_BOUNDARY`. Set it when you start the container.
+
+For an authenticated deployment, set an explicit browser origin with the declaration:
+
+```bash
+export WANAKU_AUTH_BOUNDARY=trusted_proxy
+export WANAKU_CORS_ORIGIN=https://wanaku-admin.example.com
+```
 
 The proxy declaration records the operator's intent. It does not verify proxy reachability, authenticate a request, or grant trust to caller-supplied identity headers. Configure the authentication proxy and network controls separately. See [Authentication](../operate/authentication.md).
+
+### Upgrade from a version with wildcard defaults
+
+Earlier versions bound all listeners to `0.0.0.0` and only logged a warning. After the upgrade:
+
+- A server without listen settings accepts only local connections. To accept remote connections, set the `WANAKU_*_LISTEN` variables and `WANAKU_AUTH_BOUNDARY`.
+- A container, or a custom pipeline with non-loopback addresses, does not start until you set `WANAKU_AUTH_BOUNDARY`.
 
 ## Local persistence
 

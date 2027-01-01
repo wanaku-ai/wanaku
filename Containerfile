@@ -157,6 +157,14 @@ RUN microdnf install -y ca-certificates libstdc++ \
 
 ENV WANAKU_PERSIST_PATH=/data/registry
 
+# The server binds to loopback by default, which published ports cannot reach.
+# Non-loopback binds need a WANAKU_AUTH_BOUNDARY declaration at run time. The
+# image does not set one, so the operator must choose it explicitly.
+ENV WANAKU_MGMT_LISTEN=0.0.0.0:8080 \
+    WANAKU_MCP_LISTEN=0.0.0.0:8081 \
+    WANAKU_INFERENCE_LISTEN=0.0.0.0:8083 \
+    WANAKU_A2A_LISTEN=0.0.0.0:8084
+
 # Bundled evaluator actions. Reference them in wanaku.yaml as
 # /data/evaluators/<name>.wasm.
 COPY --from=actions-builder --chown=root:root --chmod=0444 /out/*.wasm /data/evaluators/

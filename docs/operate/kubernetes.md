@@ -89,6 +89,16 @@ spec:
           containerPort: 8080
         - name: mcp
           containerPort: 8081
+        env:
+        - name: WANAKU_AUTH_BOUNDARY
+          value: trusted_proxy
+        - name: WANAKU_CORS_ORIGIN
+          value: https://wanaku-admin.example.com
+        # No proxy serves these listeners, so they stay on the pod loopback interface.
+        - name: WANAKU_INFERENCE_LISTEN
+          value: "127.0.0.1:8083"
+        - name: WANAKU_A2A_LISTEN
+          value: "127.0.0.1:8084"
         envFrom:
         - secretRef:
             name: wanaku-secrets
@@ -105,6 +115,8 @@ spec:
         persistentVolumeClaim:
           claimName: wanaku-registry
 ```
+
+The image binds the listeners to all interfaces, so the server does not start without `WANAKU_AUTH_BOUNDARY`. The value `trusted_proxy` declares that only authenticating proxies can connect. The NetworkPolicy below enforces this. Set `WANAKU_CORS_ORIGIN` to the origin of your admin UI. For a development cluster without a proxy, use `public_unauthenticated_dev` instead.
 
 The image sets `WANAKU_PERSIST_PATH=/data/registry`, and file persistence is on by default. The Deployment does not set these values again.
 
@@ -129,7 +141,42 @@ spec:
     targetPort: mcp
 ```
 
-MCP clients in the cluster use `http://wanaku-server:8081/<namespace>/mcp`. To use the management API or the admin UI from your workstation, forward the port:
+The MCP proxy uses `http://wanaku-server:8081` as its upstream. Clients, also clients in the cluster, connect to the proxy. If you run a management proxy, add port `8080` to this Service after you apply the NetworkPolicy. Do not add a route, an ingress, or a LoadBalancer for the Wanaku Service.
+
+### Restrict access to the proxies
+
+This NetworkPolicy permits each proxy to connect only to its own listener. It blocks all other pods. Change the labels to the labels of your proxy pods:
+
+```yaml
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: wanaku-server
+spec:
+  podSelector:
+    matchLabels:
+      app: wanaku-server
+  policyTypes: [Ingress]
+  ingress:
+  - from:
+    - podSelector:
+        matchLabels:
+          app: oauth2-proxy-mgmt
+    ports:
+    - protocol: TCP
+      port: 8080
+  - from:
+    - podSelector:
+        matchLabels:
+          app: oauth2-proxy-mcp
+    ports:
+    - protocol: TCP
+      port: 8081
+```
+
+The cluster network plugin must support network policies. Without this support, Kubernetes accepts the policy but does not enforce it. Make sure that a pod without these labels cannot connect to ports `8080` and `8081`.
+
+To use the management API or the admin UI from your workstation, forward the port:
 
 ```bash
 kubectl port-forward deployment/wanaku-server 8080:8080

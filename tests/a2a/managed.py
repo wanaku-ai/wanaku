@@ -67,7 +67,7 @@ def main():
             directory = Path(directory)
             pipeline = (root / 'server/src/default.yaml').read_text()
             for original, actual in ports.items():
-                pipeline = pipeline.replace(f'0.0.0.0:{original}', f'127.0.0.1:{actual}')
+                pipeline = pipeline.replace(f'address: "127.0.0.1:{original}"', f'address: "127.0.0.1:{actual}"')
             pipeline = pipeline.replace('http://127.0.0.1:8084/', proxy + '/')
             pipeline = pipeline.replace('  skip_pipeline_validation: true\n', '')
             if '  allow_private_upstreams: true' not in pipeline:

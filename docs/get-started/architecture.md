@@ -468,7 +468,7 @@ Deploy Wanaku as a `Deployment` with:
 
 Mount a `PersistentVolume` on `WANAKU_PERSIST_PATH` (`/data/registry` in the image) for registry persistence across restarts. Refer to [Configuration](../operate/kubernetes.md) for the complete manifests.
 
-All listeners bind to all interfaces by default: the management API (8080), MCP (8081), the inference proxy (8083), and A2A (8084).
+The binary binds all listeners to loopback by default: the management API (8080), MCP (8081), the inference proxy (8083), and A2A (8084). The container image binds them to all interfaces, so it does not start until you set `WANAKU_AUTH_BOUNDARY`. See [Startup listener checks](../reference/configuration.md#startup-listener-checks).
 
 ## Performance Characteristics
 
@@ -500,7 +500,7 @@ Two oauth2-proxy instances with a shared cookie provide SSO across both endpoint
 - **oauth2-proxy-mgmt** (port 4180 → 8080) — protects admin UI and REST API
 - **oauth2-proxy-mcp** (port 4181 → 8081) — protects MCP endpoints
 
-The shipped configuration accepts each authenticated user of the realm. It does not require a role. To restrict the management proxy to a role, set `OAUTH2_PROXY_ALLOWED_ROLES` (commented out in `deploy/auth/oauth2-proxy-mgmt.env`). See [Authentication](../operate/authentication.md).
+The management proxy accepts only users with the `wanaku-admin` realm role (`OAUTH2_PROXY_ALLOWED_ROLES` in `deploy/auth/oauth2-proxy-mgmt.env`). The MCP proxy accepts each authenticated user of the realm. Only the proxies can connect to the Wanaku listeners. See [Trusted-proxy boundary](../operate/authentication.md#trusted-proxy-boundary).
 
 Users authenticate via oauth2-proxy's browser-based login flow (PKCE). CLI clients obtain tokens from Keycloak and pass them as `Authorization: Bearer <token>` headers — oauth2-proxy validates them before proxying to Wanaku.
 
@@ -511,7 +511,8 @@ The `features/mcp-metadata/` crate exposes RFC 9728 OAuth Protected Resource Met
 When auth is disabled:
 
 - Run Wanaku standalone on ports 8081/8080 without oauth2-proxy
-- **No authentication** on either endpoint
+- **No authentication** on either endpoint. The listeners bind to loopback by default
+- To bind to other addresses, set `WANAKU_AUTH_BOUNDARY`. Without it, the server does not start
 
 **CORS:**
 

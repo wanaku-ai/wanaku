@@ -63,6 +63,8 @@ Use the Wanaku management API `/healthz` route for health checks.
 
 ## Listener Configuration
 
+A listener with a non-loopback address requires `WANAKU_AUTH_BOUNDARY`. See [Startup listener checks](configuration.md#startup-listener-checks).
+
 **Change MCP port:**
 
 ```yaml

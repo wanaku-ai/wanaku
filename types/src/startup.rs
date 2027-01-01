@@ -37,6 +37,18 @@ impl StartupCode {
             Self::WildcardCorsWithTrustedProxy => "wildcard_cors_with_trusted_proxy",
         }
     }
+
+    /// Whether startup must stop until the operator declares an authentication boundary.
+    /// An address that cannot be classified counts as exposed: the bind layer can still accept it.
+    #[must_use]
+    pub const fn requires_declaration(self) -> bool {
+        matches!(
+            self,
+            Self::InvalidListenerAddress
+                | Self::UnacknowledgedNonLoopback
+                | Self::UnacknowledgedHostnameBind
+        )
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -97,7 +109,8 @@ fn is_hostname_bind(address: &str) -> bool {
                 && !label.ends_with('-')
                 && label
                     .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    // Resolvers accept underscores, for example in container names.
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         })
         && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok()
@@ -108,7 +121,7 @@ mod tests {
     use super::*;
 
     /// Each bind address with the diagnostic it gets without a boundary declaration.
-    const BIND_CASES: [(&str, Option<StartupCode>); 13] = {
+    const BIND_CASES: [(&str, Option<StartupCode>); 14] = {
         use StartupCode::{
             InvalidListenerAddress, UnacknowledgedHostnameBind, UnacknowledgedNonLoopback,
         };
@@ -122,6 +135,7 @@ mod tests {
             ("[2001:db8::1]:8080", Some(UnacknowledgedNonLoopback)),
             ("localhost:8080", Some(UnacknowledgedHostnameBind)),
             ("node-1.example.:8080", Some(UnacknowledgedHostnameBind)),
+            ("my_host:8080", Some(UnacknowledgedHostnameBind)),
             ("127.0.0.1", Some(InvalidListenerAddress)),
             ("0.0.0.0:65536", Some(InvalidListenerAddress)),
             ("[::1:8080", Some(InvalidListenerAddress)),
