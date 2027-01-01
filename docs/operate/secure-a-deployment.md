@@ -25,6 +25,20 @@ Wanaku enforces policy on agent traffic, but the proxy itself also needs protect
 - Keep header forwarding off unless a downstream MCP server needs it. `WANAKU_FORWARD_HEADERS` is unset by default, and Wanaku then forwards no client headers. Read [Environment variables](../reference/environment-variables.md).
 - Keep `WANAKU_AUDIT_INGESTION_ENABLED` off unless you send Camel semantic audit records. The ingestion endpoint has no authentication. Read [Ingest Camel semantic audit records](../connect/semantic-audit-ingestion.md).
 
+## Identity boundary
+
+Wanaku accepts identity headers only from the addresses in `identity.trusted_proxies`. Each process that can connect from one of these addresses can state any identity. The boundary is therefore only as strong as the network that protects it.
+
+- Run oauth2-proxy as a sidecar, bind Wanaku to loopback, and trust only `127.0.0.1/32`. This is the safest layout.
+- If the proxy runs on a different host or in a different container, give it a stable address and trust only that address. Do not trust a complete pod, node, or container network.
+- Use network policies so that only the designated proxy can connect to ports 8080, 8081, 8083, and 8084.
+- Do not put a load balancer or a service mesh proxy that changes the source address between oauth2-proxy and Wanaku. Wanaku checks the TCP peer address.
+- Set `WANAKU_AUTH_BOUNDARY=trusted_proxy`. This declaration alone gives no trust to a header.
+- Add `management` to `identity.required_listeners`, and set `authRequired` on each namespace that needs a known caller.
+- Send a request with a forged `X-Forwarded-User` header directly to each listener, and make sure that Wanaku does not accept it.
+
+Read [Request identity](authentication.md#request-identity) for the headers, the claims, and the configuration.
+
 ## Secrets
 
 - Do not commit secrets, passwords, or API keys to version control.

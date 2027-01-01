@@ -44,6 +44,23 @@ impl RuntimeRegistry {
         })
     }
 
+    /// Whether a namespace denies requests without a verified identity.
+    /// A virtual namespace also takes the requirement of each of its members.
+    pub fn requires_identity(&self, name: &str) -> bool {
+        let required = |name: &str| {
+            self.namespaces
+                .get(name)
+                .is_some_and(|entry| entry.auth_required == Some(true))
+        };
+        self.read_forward_publication(|| {
+            required(name)
+                || self
+                    .virtual_members_unlocked(name)
+                    .iter()
+                    .any(|member| required(member))
+        })
+    }
+
     pub fn virtual_members(&self, name: &str) -> Vec<String> {
         self.read_forward_publication(|| self.virtual_members_unlocked(name))
     }

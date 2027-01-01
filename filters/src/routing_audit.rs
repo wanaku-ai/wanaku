@@ -49,6 +49,7 @@ impl RoutingAudit {
                 .to_owned(),
         );
         event.target = target.map(str::to_owned);
+        event.attribute_to(ctx.extensions.get());
         event.upstream_id = upstream_id.map(str::to_owned);
         event.attributes.insert(
             "destination_kind".to_owned(),

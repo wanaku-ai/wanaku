@@ -21,6 +21,7 @@ use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_server::app::{App, AppPersistence, AppResources, AppSettings};
 use wanaku_types::credentials::{EnvResolver, ResolverRegistry};
 use wanaku_types::governance::GovernanceConfig;
+use wanaku_types::identity::TrustedProxyAdapter;
 
 fn main() {
     let args = ServerArgs::parse();
@@ -38,12 +39,16 @@ fn main() {
     let wanaku_config = load_wanaku_yaml(&args.wanaku_config).unwrap_or_else(|error| fatal(&error));
     let governance = load_governance_config(wanaku_config.as_ref()).unwrap_or_else(|e| fatal(&e));
 
+    let identity = TrustedProxyAdapter::from_config(wanaku_config.as_ref(), env.auth_boundary)
+        .unwrap_or_else(|e| fatal(&e));
+
     let resources = app_resources();
     // Feature status and pipeline filters use the same immutable startup posture.
     let settings = AppSettings {
         pipeline: &config,
         wanaku_config: wanaku_config.as_ref(),
         governance,
+        identity,
         plugins_dir: args.plugins_dir(),
     };
     let app = App::build(&settings, resources).unwrap_or_else(|e| fatal(&e));

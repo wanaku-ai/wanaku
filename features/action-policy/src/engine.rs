@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 
 use serde_json::Value;
+use wanaku_types::identity::RequestIdentity;
 
 use crate::{CompiledPolicy, CompiledRule, Effect, TargetType};
 
@@ -11,8 +12,9 @@ pub const DEFAULT_DENY_REASON_CODE: &str = "action_policy_denied";
 
 /// Trusted identity data for future actor selectors.
 ///
-/// Only a trusted proxy identity component must construct this value. Action
-/// request headers and parameters must not populate it directly.
+/// Production code converts it from a [`RequestIdentity`], which only a trusted
+/// adapter constructs. Action request headers and parameters must not populate
+/// it directly.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActorContext {
     principal_id: String,
@@ -47,6 +49,27 @@ impl ActorContext {
     #[must_use]
     pub const fn attributes(&self) -> &BTreeMap<String, Value> {
         &self.attributes
+    }
+}
+
+impl From<&RequestIdentity> for ActorContext {
+    fn from(identity: &RequestIdentity) -> Self {
+        let method = identity.authentication_method().as_str();
+        let attributes = [
+            ("tenant", identity.tenant().map(Value::from)),
+            ("workload", identity.workload().map(Value::from)),
+            ("roles", Some(Value::from(identity.roles()))),
+            ("authentication_method", Some(Value::from(method))),
+            ("claims", Some(serde_json::json!(identity.claims()))),
+        ];
+        Self::new(
+            identity.subject(),
+            identity.issuer(),
+            attributes
+                .into_iter()
+                .filter_map(|(name, value)| Some((name.to_owned(), value?)))
+                .collect(),
+        )
     }
 }
 

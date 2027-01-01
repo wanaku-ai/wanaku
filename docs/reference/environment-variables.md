@@ -132,6 +132,7 @@ When disabled, headers are forwarded only as raw HTTP headers on the downstream 
 
 **Security considerations:**
 
+- Wanaku removes the identity headers, for example `X-Forwarded-User`, before it applies the allowlist. You cannot forward them. See [Request identity](../operate/authentication.md#when-wanaku-ignores-identity-headers).
 - Headers that would corrupt the downstream HTTP request (`host`, `content-type`, `content-length`, `transfer-encoding`, `connection`) and rmcp-reserved headers (`accept`, `mcp-session-id`, `last-event-id`) are always blocked, even if they appear in the allowlist.
 - When `Authorization` forwarding is enabled, anyone with management API access can register a tool pointing to an arbitrary URL — the caller's bearer token would then be forwarded to that URL. Secure the management API (authentication, network isolation) before enabling credential forwarding in production.
 

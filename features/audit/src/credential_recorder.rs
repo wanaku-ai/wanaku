@@ -69,6 +69,7 @@ fn credential_audit_event(record: &CredentialAuditRecord) -> AuditEvent {
         explanation,
     );
     event.filter = Some(CREDENTIAL_FILTER.to_owned());
+    event.actor.clone_from(&record.actor);
     event.target = Some(record.forward_id.clone());
     event.target_type = Some("forward".to_owned());
     event.upstream_id = Some(record.upstream_origin.clone());
@@ -129,6 +130,7 @@ mod tests {
             purpose,
             expiry_category: ExpiryCategory::NotCached,
             failure_reason: None,
+            actor: None,
         }
     }
 

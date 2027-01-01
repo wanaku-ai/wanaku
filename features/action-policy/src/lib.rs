@@ -111,12 +111,14 @@ impl Feature for ActionPolicyFeature {
         Some(
             match routes::resolve_action_policy_route(ctx.method, ctx.path) {
                 ActionPolicyRoute::Effective => handle_effective(&self.state),
-                ActionPolicyRoute::Update => handle_update(&self.state, ctx.body.unwrap_or("")),
+                ActionPolicyRoute::Update => {
+                    handle_update(&self.state, ctx.body.unwrap_or(""), ctx.actor())
+                }
                 ActionPolicyRoute::ListRevisions => handle_list_revisions(&self.state),
                 ActionPolicyRoute::ActiveRevision => handle_active_revision(&self.state),
                 ActionPolicyRoute::GetRevision(id) => handle_get_revision(&self.state, id),
                 ActionPolicyRoute::ActivateRevision(id) => {
-                    handle_activate_revision(&self.state, id, ctx.body.unwrap_or(""))
+                    handle_activate_revision(&self.state, id, ctx.body.unwrap_or(""), ctx.actor())
                 }
                 ActionPolicyRoute::NotFound => return None,
             },

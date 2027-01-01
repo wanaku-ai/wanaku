@@ -73,6 +73,8 @@ filter_chains:
       - filter: static_response         # Catch-all: HTTP 200 with JSON-RPC error -32601
 ```
 
+Wanaku puts the `wanaku_identity` filter before the configured filters of every HTTP listener, also in a custom pipeline. It runs in the request-head phase, before any body filter. It builds the `RequestIdentity` request extension and removes the identity headers. See [Request identity](../operate/authentication.md#request-identity).
+
 ### Filter Execution Model
 
 Filters implement the `HttpFilter` trait from `praxis-filter`. Each filter can hook into multiple phases:
@@ -373,7 +375,7 @@ A managed pipeline proxies A2A JSON-RPC requests to registered upstream agents. 
 
 Agent entries use shared registry persistence. The management API and the **A2A agents** page support registration, editing, and deletion. Explicit agent paths preserve namespace and agent routing boundaries. The managed pipeline does not use the global Praxis task-ID routing store. A separate custom pipeline can still use static upstreams and Praxis task-owner routing.
 
-The upstream agent owns task execution and state. Wanaku does not translate A2A requests into MCP calls. The initial implementation does not support streaming, push notifications, trusted actor identity, or approval workflows. See [A2A Proxy](../connect/a2a.md) for configuration and follow-up work.
+The upstream agent owns task execution and state. Wanaku does not translate A2A requests into MCP calls. The initial implementation does not support streaming, push notifications, or approval workflows. See [A2A Proxy](../connect/a2a.md) for configuration and follow-up work.
 
 ## Management API
 
@@ -491,7 +493,7 @@ Registry is in-memory. Each tool/resource/prompt is ~1KB. A deployment with 10,0
 
 **Authentication:**
 
-Wanaku delegates authentication to [oauth2-proxy](https://github.com/oauth2-proxy/oauth2-proxy), an external reverse proxy that sits in front of the MCP and management API ports. Wanaku itself contains zero authentication code.
+Wanaku delegates authentication to [oauth2-proxy](https://github.com/oauth2-proxy/oauth2-proxy), an external reverse proxy that sits in front of the MCP and management API ports. Wanaku itself does not validate credentials. It can read the identity that a declared trusted proxy verified. See [Request identity](../operate/authentication.md#request-identity).
 
 **oauth2-proxy sidecar pattern:**
 

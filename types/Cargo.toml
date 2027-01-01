@@ -16,7 +16,9 @@ openapi = ["dep:utoipa"]
 
 [dependencies]
 async-trait = { workspace = true }
+base64 = "0.22"
 http = { workspace = true }
+ipnet = "2.12"
 rand = { workspace = true }
 serde = { workspace = true }
 praxis-filter = { workspace = true }

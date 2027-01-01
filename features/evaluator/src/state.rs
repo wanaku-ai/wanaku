@@ -562,12 +562,13 @@ impl EvaluatorState {
     pub fn rollback(
         &self,
         source_id: u64,
+        actor: Option<String>,
         expected_revision: Option<u64>,
     ) -> Result<Revision, RevisionError> {
         let defs = self
             .revisions
             .restore_revision(source_id, expected_revision)?;
-        self.try_activate(defs, RevisionOrigin::Api, None, expected_revision)
+        self.try_activate(defs, RevisionOrigin::Api, actor, expected_revision)
     }
 
     fn reject_config(&self, params: &RecordRevisionParams) -> Result<Revision, RevisionError> {

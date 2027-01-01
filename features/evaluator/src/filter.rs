@@ -564,6 +564,7 @@ fn outcome_event(
     add_scope_attributes(&mut event, ctx);
     event.evaluator = audit.evaluator.map(str::to_owned);
     event.filter = Some("wanaku_evaluator".to_owned());
+    event.attribute_to(ctx.extensions.get());
     event.policy_revision = audit.revision.map(|revision| revision.to_string());
     event.target = wanaku_filters::audit_target(ctx, audit.method).map(str::to_owned);
     event.target_type = target_type(audit.method).map(str::to_owned);

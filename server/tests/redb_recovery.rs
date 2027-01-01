@@ -81,6 +81,7 @@ fn write_namespace() -> Result<(), Box<dyn Error>> {
             pipeline: &wanaku_server::load_config(None)?,
             wanaku_config: None,
             governance: Default::default(),
+            identity: None,
             plugins_dir: None,
         },
         AppResources {

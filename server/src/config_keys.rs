@@ -18,6 +18,7 @@ use wanaku_feature_plugins::PluginConfig;
 use wanaku_feature_simulation::SimulationLimits;
 use wanaku_types::credentials::CredentialBinding;
 use wanaku_types::governance::GovernanceConfig;
+use wanaku_types::identity::IdentityConfig;
 use wanaku_types::registry::{ForwardEntry, NamespaceEntry};
 
 /// Reject unknown keys at any level of the Wanaku configuration.
@@ -77,6 +78,7 @@ fn section_unknown_keys(key: &str, value: &Value) -> Option<Vec<String>> {
         "action_policy" => unknown_keys::<ActionPolicy>(value),
         "simulation" => unknown_keys::<SimulationLimits>(value),
         "governance" => unknown_keys::<GovernanceConfig>(value),
+        "identity" => unknown_keys::<IdentityConfig>(value),
         "audit" => unknown_keys::<AuditConfig>(value),
         "plugins" => unknown_keys::<Vec<PluginConfig>>(value),
         "evaluator_startup_failure" => Vec::new(),

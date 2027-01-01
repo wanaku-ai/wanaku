@@ -147,6 +147,14 @@ impl AuditEvent {
             dropped_events: 0,
         }
     }
+
+    /// Attribute the event to the verified caller, if the request has one.
+    pub fn attribute_to(&mut self, identity: Option<&crate::identity::RequestIdentity>) {
+        if let Some(identity) = identity {
+            self.actor = Some(identity.actor().to_owned());
+            self.workload = identity.workload().map(str::to_owned);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]

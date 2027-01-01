@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use praxis_core::config::Config;
+use praxis_core::config::{Config, ProtocolKind};
 use praxis_filter::{FilterPipeline, FilterRegistry, PipelineExtension, RequestExtensions};
 use praxis_protocol::ListenerPipelines;
 use tracing::info;
 
+use wanaku_filters::identity::{IDENTITY_FILTER, IdentityFilterConfig};
 use wanaku_infra::credentials::CredentialBroker;
 use wanaku_infra::mcp_client::{McpInvoker, RmcpInvoker};
 use wanaku_infra::registry::RuntimeRegistry;
 use wanaku_types::feature::Feature;
 use wanaku_types::governance::GovernanceConfig;
+use wanaku_types::identity::{MANAGEMENT_LISTENER, TrustedProxyAdapter};
 
 /// Dependencies needed to build filter pipelines for all listeners.
 ///
@@ -28,6 +30,8 @@ pub struct PipelineDeps<'a> {
     pub broker: &'a Arc<CredentialBroker>,
     /// Wanaku feature crates that provide pipeline extensions and filters.
     pub features: &'a [Box<dyn Feature>],
+    /// Adapter that builds the request identity, when one is configured.
+    pub identity: Option<Arc<TrustedProxyAdapter>>,
 }
 
 /// The Praxis registries that every listener pipeline shares.
@@ -56,7 +60,25 @@ impl<'a> PipelineDeps<'a> {
             governance,
             broker,
             features,
+            identity: None,
         }
+    }
+
+    /// Attach the configured request identity adapter.
+    #[must_use]
+    pub fn with_identity(mut self, identity: Option<Arc<TrustedProxyAdapter>>) -> Self {
+        self.identity = identity;
+        self
+    }
+}
+
+struct IdentityExtension {
+    adapter: Arc<TrustedProxyAdapter>,
+}
+
+impl PipelineExtension for IdentityExtension {
+    fn prepare(&self, extensions: &mut RequestExtensions) {
+        extensions.insert(Arc::clone(&self.adapter));
     }
 }
 
@@ -117,6 +139,10 @@ pub fn resolve_pipelines(
         .map(|c| (c.name.as_str(), c.filters.as_slice()))
         .collect();
 
+    if let Some(identity) = &deps.identity {
+        check_required_listeners(config, identity)?;
+    }
+
     let mut pipelines = HashMap::with_capacity(config.listeners.len());
 
     for listener in &config.listeners {
@@ -146,6 +172,9 @@ fn build_listener_pipeline(
     deps: &PipelineDeps<'_>,
 ) -> Result<FilterPipeline, Box<dyn std::error::Error + Send + Sync>> {
     let mut entries = listener_entries(listener, chains)?;
+    if listener.protocol == ProtocolKind::Http {
+        entries.insert(0, identity_entry(listener, &entries, deps)?);
+    }
 
     let mut pipeline = FilterPipeline::build_with_chains(
         &mut entries,
@@ -166,6 +195,47 @@ fn build_listener_pipeline(
     pipeline.apply_insecure_options(&config.insecure_options);
     pipeline.set_allow_private_upstreams(config.insecure_options.allow_private_upstreams);
     Ok(pipeline)
+}
+
+/// A misspelled name would leave a listener open, so it stops startup.
+fn check_required_listeners(config: &Config, identity: &TrustedProxyAdapter) -> Result<(), String> {
+    let known = |name: &str| {
+        name == MANAGEMENT_LISTENER
+            || config
+                .listeners
+                .iter()
+                .any(|listener| listener.protocol == ProtocolKind::Http && listener.name == name)
+    };
+    match identity
+        .required_listeners()
+        .iter()
+        .find(|name| !known(name))
+    {
+        Some(name) => Err(format!(
+            "identity.required_listeners: unknown HTTP listener '{name}'"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The identity filter entry that the server puts first on an HTTP listener.
+/// A custom pipeline cannot omit it.
+fn identity_entry(
+    listener: &praxis_core::config::Listener,
+    entries: &[praxis_filter::FilterEntry],
+    deps: &PipelineDeps<'_>,
+) -> Result<praxis_filter::FilterEntry, serde_yaml::Error> {
+    let mut entry = serde_yaml::to_value(IdentityFilterConfig {
+        required: deps
+            .identity
+            .as_ref()
+            .is_some_and(|identity| identity.requires(&listener.name)),
+        oauth_routes: entries
+            .iter()
+            .any(|entry| entry.filter_type == "wanaku_well_known"),
+    })?;
+    entry["filter"] = IDENTITY_FILTER.into();
+    serde_yaml::from_value(entry)
 }
 
 /// The filter entries of every chain that the listener names, in order.
@@ -200,6 +270,11 @@ fn add_wanaku_extensions(pipeline: &mut FilterPipeline, deps: &PipelineDeps<'_>)
     pipeline.add_pipeline_extension(Box::new(RegistryExtension {
         registry: deps.wanaku_registry.clone(),
     }));
+    if let Some(adapter) = &deps.identity {
+        pipeline.add_pipeline_extension(Box::new(IdentityExtension {
+            adapter: Arc::clone(adapter),
+        }));
+    }
     pipeline.add_pipeline_extension(Box::new(GovernanceExtension {
         config: deps.governance.clone(),
     }));
@@ -244,7 +319,7 @@ mod tests {
 
     #[test]
     fn resolved_pipelines_apply_private_upstream_option() {
-        let filter_registry = FilterRegistry::with_builtins();
+        let filter_registry = crate::build_full_registry();
         let health_registry = praxis_core::health::build_health_registry(&[]);
         let kv_stores = praxis_core::kv::KvStoreRegistry::new();
         let registry = RuntimeRegistry::new();

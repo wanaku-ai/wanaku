@@ -89,7 +89,7 @@ impl SimulationFeature {
             .read()
             .map_or_else(|_| SimulationLimits::default(), |l| l.clone())
     }
-    fn audit(&self, operation: &str, result: &Response<Vec<u8>>) {
+    fn audit(&self, ctx: &HttpContext<'_>, operation: &str, result: &Response<Vec<u8>>) {
         let mut event = AuditEvent::new(
             AuditCategory::Administrative,
             if result.status().is_success() {
@@ -101,6 +101,7 @@ impl SimulationFeature {
             "policy_simulation_requested",
             "Transient policy simulation requested.",
         );
+        event.attribute_to(ctx.identity);
         event.response_status = Some(result.status().as_u16());
         event.policy_revision = self
             .deps
@@ -289,7 +290,7 @@ impl Feature for SimulationFeature {
             SimulationRoute::Delete(id) => ("policy_simulation_delete", self.jobs.delete(id)),
             SimulationRoute::NotFound => return None,
         };
-        self.audit(operation, &result);
+        self.audit(ctx, operation, &result);
         Some(result)
     }
 

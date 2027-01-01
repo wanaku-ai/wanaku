@@ -10,7 +10,10 @@ import type { UpdateNamespace200Labels } from "./updateNamespace200Labels";
 export type UpdateNamespace200 = {
   /** @nullable */
   audience?: string | null;
-  /** @nullable */
+  /**
+   * Deny MCP and A2A requests to this namespace without a verified identity.
+   * @nullable
+   */
   authRequired?: boolean | null;
   labels?: UpdateNamespace200Labels;
   /**

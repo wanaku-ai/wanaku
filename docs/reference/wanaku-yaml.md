@@ -45,6 +45,7 @@ Wanaku loads these top-level sections from `wanaku.yaml`:
 - `action_policy` — declarative action-policy rules. See [Action Policies](../govern/action-policies.md)
 - `simulation` — policy validation, simulation, and replay limits. See [Policy Simulation](../govern/policy-simulation.md#resource-limits)
 - `governance` — global governance posture and namespace overrides
+- `identity` — trusted proxies, issuer, and claim projection for the verified request identity. See [Request identity](../operate/authentication.md#request-identity)
 - `audit` — audit retention, payload capture, and redaction. See [Governance audit trail](../govern/audit-trail.md)
 - `plugins` — plugin service mappings owned by the plugins feature
 - `tool_handlers` — WASM tool definitions, component paths, capability grants, and execution limits. See [WASM tool handlers](../extend/wasm-tool-handlers.md).

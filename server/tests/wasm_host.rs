@@ -15,7 +15,9 @@ use wanaku_types::credentials::fake_resolver::FakeResolver;
 use wanaku_types::credentials::{CredentialBinding, ResolverRegistry};
 use wanaku_types::feature::HttpContext;
 use wanaku_types::governance::{FailureBehavior, GovernanceConfig, NoMatchBehavior};
+use wanaku_types::identity::{RequestIdentity, TrustedProxyAdapter};
 use wanaku_types::registry::{BindingRegistry, ForwardRegistry, ToolRegistry};
+use wanaku_types::startup::AuthBoundary;
 
 type Error = Box<dyn std::error::Error + Send + Sync>;
 type TestResult = Result<(), Error>;
@@ -121,6 +123,7 @@ fn app() -> Result<App, Error> {
             pipeline: &pipeline,
             wanaku_config: None,
             governance,
+            identity: None,
             plugins_dir: None,
         },
         AppResources {
@@ -231,12 +234,24 @@ async fn invoke(
     invoker: Arc<RecordingInvoker>,
     arguments: Value,
 ) -> Result<Value, Error> {
+    invoke_as(app, invoker, arguments, None).await
+}
+
+async fn invoke_as(
+    app: &App,
+    invoker: Arc<RecordingInvoker>,
+    arguments: Value,
+    identity: Option<RequestIdentity>,
+) -> Result<Value, Error> {
     let swap = app.pipelines.get("mcp").ok_or("missing MCP pipeline")?;
     let mut protocol = PingoraRequestCtx::default();
     let pipeline = protocol.pin_pipeline(swap);
     let request = virtual_request()?;
     let mut ctx = protocol.build_filter_context(&pipeline, &request, None);
     ctx.extensions.insert::<Arc<dyn McpInvoker>>(invoker);
+    if let Some(identity) = identity {
+        ctx.extensions.insert(identity);
+    }
     let mut body = Some(Bytes::from(json!({"jsonrpc":"2.0","id":17,"method":"tools/call","params":{"name":"handlers/composite","arguments":arguments}}).to_string()));
     match pipeline
         .execute_http_request_body(&mut ctx, &mut body, true)
@@ -333,6 +348,65 @@ async fn wasm_dispatch_preserves_typed_arguments_results_credentials_and_target_
             && event["attributes"]["concrete_namespace"] == "kafka"
             && event["attributes"]["virtual_namespace"] == "integration"),
         "{events:?}"
+    );
+    Ok(())
+}
+
+fn verified_identity() -> Result<RequestIdentity, Error> {
+    let config = serde_yaml::from_str(
+        "identity: {issuer: 'https://idp.example', trusted_proxies: ['192.0.2.1']}",
+    )?;
+    let adapter = TrustedProxyAdapter::from_config(Some(&config), AuthBoundary::TrustedProxy)?
+        .ok_or("missing identity adapter")?;
+    let mut headers = http::HeaderMap::new();
+    headers.insert("x-forwarded-user", HeaderValue::from_static("user-1"));
+    adapter
+        .resolve(Some("192.0.2.1".parse()?), &headers)
+        .ok_or_else(|| "missing identity".into())
+}
+
+#[tokio::test]
+async fn nested_calls_keep_the_identity_that_the_target_namespace_requires() -> TestResult {
+    let app = app()?;
+    setup(&app).await?;
+    let _component = activate(&app, "kafka").await?;
+    let protected = json!({"name":"kafka","authRequired":true});
+    manage(&app, "PUT", "/api/v1/namespaces/kafka", Some(protected)).await?;
+
+    let invoker = Arc::new(RecordingInvoker::new(tool_result(false)));
+    let response = invoke(&app, invoker.clone(), typed_arguments()).await?;
+    assert_eq!(response["error"]["code"], -32001, "{response}");
+    assert!(invoker.calls()?.is_empty());
+
+    let identity = Some(verified_identity()?);
+    let response = invoke_as(&app, invoker.clone(), typed_arguments(), identity).await?;
+    assert!(response.get("error").is_none(), "{response}");
+    assert_eq!(invoker.calls()?.len(), 1);
+    assert_nested_actor(&app).await
+}
+
+async fn assert_nested_actor(app: &App) -> TestResult {
+    let events = manage(app, "GET", "/api/v1/audit/events", None).await?;
+    let events = events["data"]["events"]
+        .as_array()
+        .ok_or("missing audit events")?;
+    let (denied, attributed): (Vec<_>, Vec<_>) = events
+        .iter()
+        .partition(|event| event["reason_code"] == "identity_required");
+    assert_eq!(denied.len(), 1, "{events:?}");
+    for operation in ["tools/call", "credential/invocation"] {
+        assert!(
+            attributed
+                .iter()
+                .any(|event| event["operation"] == operation),
+            "{operation}"
+        );
+    }
+    assert!(
+        attributed
+            .iter()
+            .all(|event| event["actor"] == "https://idp.example#user-1"),
+        "{attributed:?}"
     );
     Ok(())
 }

@@ -1,6 +1,8 @@
 use http::Response;
 use praxis_filter::{FilterRegistry, PipelineExtension};
 
+use crate::identity::RequestIdentity;
+
 /// Bundles the HTTP request components dispatched to [`Feature::handle_route`].
 ///
 /// Built once per management API request and shared across all features
@@ -18,6 +20,8 @@ pub struct HttpContext<'a> {
     pub body: Option<&'a str>,
     /// HTTP headers forwarded from the client.
     pub headers: &'a http::HeaderMap,
+    /// Verified identity of the requester. Never read it from `headers`.
+    pub identity: Option<&'a RequestIdentity>,
 }
 
 impl<'a> HttpContext<'a> {
@@ -36,7 +40,21 @@ impl<'a> HttpContext<'a> {
             query,
             body,
             headers,
+            identity: None,
         }
+    }
+
+    /// Attach the identity that a trusted adapter established.
+    #[must_use]
+    pub const fn with_identity(mut self, identity: Option<&'a RequestIdentity>) -> Self {
+        self.identity = identity;
+        self
+    }
+
+    /// The redacted requester label for revision records.
+    #[must_use]
+    pub fn actor(&self) -> Option<String> {
+        self.identity.map(|identity| identity.actor().to_owned())
     }
 }
 

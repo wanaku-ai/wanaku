@@ -14,6 +14,10 @@ it. Point it at a backend with `WANAKU_INFERENCE_UPSTREAM`:
 export WANAKU_INFERENCE_UPSTREAM=127.0.0.1:11434
 ```
 
+If you put an authentication proxy in front of this port, make sure that the proxy
+does not replace the `Authorization` header. See
+[Inference listener](../operate/authentication.md#inference-listener).
+
 The [Wanaku Debugger plugin](https://github.com/wanaku-ai/wanaku-barn/blob/main/docs/manage/deployment-debugger.md)
 provides the LLM Chat page. Install the plugin from the Admin UI Plugin Catalog.
 Open Debugger from the Developer navigation section. Select the LLM Chat tab.

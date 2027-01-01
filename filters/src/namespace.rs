@@ -89,8 +89,7 @@ impl NamespaceFilter {
             ));
         }
         ctx.set_metadata(NAMESPACE_METADATA_KEY, namespace);
-        pin_invocation(ctx, body);
-        Ok(FilterAction::Continue)
+        Ok(finish_resolution(ctx, body))
     }
 }
 
@@ -151,8 +150,26 @@ fn resolve_virtual_context(
         }
         None => ctx.set_metadata(NAMESPACE_METADATA_KEY, format!("virtual-ns/{group}")),
     }
+    Ok(finish_resolution(ctx, body))
+}
+
+/// Deny a request that lacks a required identity, then pin its target.
+fn finish_resolution(ctx: &mut HttpFilterContext<'_>, body: &Option<Bytes>) -> FilterAction {
+    let operation = ctx.get_metadata(crate::MCP_METHOD_KEY).unwrap_or("mcp");
+    let namespace = ctx.get_metadata(NAMESPACE_METADATA_KEY).unwrap_or_default();
+    let group = ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY);
+    if !crate::identity::is_cors_preflight(ctx.request)
+        && crate::identity::identity_missing(ctx, "mcp", operation, namespace, group)
+    {
+        let id = crate::response::json_rpc_id_from_metadata(ctx.get_metadata(crate::MCP_ID_KEY));
+        return crate::response::json_rpc_error(
+            &id,
+            -32001,
+            crate::identity::IDENTITY_REQUIRED_MESSAGE,
+        );
+    }
     pin_invocation(ctx, body);
-    Ok(FilterAction::Continue)
+    FilterAction::Continue
 }
 
 fn pin_invocation(ctx: &mut HttpFilterContext<'_>, body: &Option<Bytes>) {

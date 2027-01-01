@@ -5,6 +5,7 @@ use praxis_filter::{
 };
 use serde::Deserialize;
 use serde_json::Value;
+use wanaku_filters::identity::{identity_missing, is_cors_preflight, unauthorized};
 use wanaku_types::metadata::VIRTUAL_NAMESPACE_METADATA_KEY;
 
 mod discovery;
@@ -41,15 +42,6 @@ pub struct A2aFilter {
 }
 
 struct DiscoveryBody(BytesMut);
-
-// Body callbacks run before request callbacks; defer genuine preflights to CORS.
-fn is_cors_preflight(request: &praxis_filter::Request) -> bool {
-    request.method == http::Method::OPTIONS
-        && request.headers.contains_key(http::header::ORIGIN)
-        && request
-            .headers
-            .contains_key(http::header::ACCESS_CONTROL_REQUEST_METHOD)
-}
 
 fn is_discovery_request(ctx: &HttpFilterContext<'_>) -> bool {
     ctx.request.method == http::Method::GET
@@ -132,9 +124,7 @@ impl A2aFilter {
         {
             return action;
         }
-        if self.config.managed
-            && let Err(action) = self.select_agent(ctx)
-        {
+        if let Err(action) = self.admit(ctx) {
             return action;
         }
         if is_discovery_request(ctx) {
@@ -152,6 +142,22 @@ impl A2aFilter {
             ctx.set_metadata("wanaku.a2a.validated", "true");
         }
         action
+    }
+
+    /// Select the managed agent and check the identity its namespace requires.
+    fn admit(&self, ctx: &mut HttpFilterContext<'_>) -> Result<(), FilterAction> {
+        if self.config.managed {
+            self.select_agent(ctx)?;
+        }
+        let namespace = ctx
+            .get_metadata(wanaku_types::NAMESPACE_METADATA_KEY)
+            .unwrap_or(&self.config.namespace);
+        let group = ctx.get_metadata(VIRTUAL_NAMESPACE_METADATA_KEY);
+        let operation = ctx.get_metadata("a2a.method").unwrap_or("discovery");
+        if identity_missing(ctx, "a2a", operation, namespace, group) {
+            return Err(FilterAction::Reject(unauthorized()));
+        }
+        Ok(())
     }
 
     fn select_agent(&self, ctx: &mut HttpFilterContext<'_>) -> Result<(), FilterAction> {
@@ -397,6 +403,7 @@ impl HttpFilter for A2aFilter {
         &self,
         ctx: &mut HttpFilterContext<'_>,
     ) -> Result<FilterAction, FilterError> {
+        // Body callbacks run before request callbacks; defer genuine preflights to CORS.
         if is_cors_preflight(ctx.request) {
             return Ok(FilterAction::Continue);
         }

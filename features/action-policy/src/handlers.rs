@@ -16,7 +16,11 @@ struct UpdateRequest {
     expected_revision: Option<u64>,
 }
 
-pub(crate) fn handle_update(state: &ActionPolicyState, body: &str) -> Response<Vec<u8>> {
+pub(crate) fn handle_update(
+    state: &ActionPolicyState,
+    body: &str,
+    actor: Option<String>,
+) -> Response<Vec<u8>> {
     let request = match parse_update_request(body) {
         Ok(request) => request,
         Err(error) => {
@@ -30,7 +34,7 @@ pub(crate) fn handle_update(state: &ActionPolicyState, body: &str) -> Response<V
         request.policy,
         ActivatePolicyParams {
             origin: RevisionOrigin::Api,
-            actor: None,
+            actor,
             expected_revision: request.expected_revision,
         },
     ) {
@@ -68,6 +72,7 @@ pub(crate) fn handle_activate_revision(
     state: &ActionPolicyState,
     id: u64,
     body: &str,
+    actor: Option<String>,
 ) -> Response<Vec<u8>> {
     #[derive(serde::Deserialize, Default)]
     struct ActivateRequest {
@@ -87,7 +92,7 @@ pub(crate) fn handle_activate_revision(
             }
         }
     };
-    match state.rollback(id, request.expected_revision) {
+    match state.rollback(id, actor, request.expected_revision) {
         Ok(revision) => revision_ok(&revision),
         Err(error) => revision_error(error),
     }
@@ -136,7 +141,7 @@ mod tests {
     fn update_query_conflict_and_rollback() {
         let state = ActionPolicyState::new();
         assert_eq!(
-            handle_update(&state, &request("first")).status(),
+            handle_update(&state, &request("first"), None).status(),
             StatusCode::OK
         );
         assert_eq!(handle_effective(&state).status(), StatusCode::OK);
@@ -148,11 +153,11 @@ mod tests {
         );
         let conflict = serde_json::json!({"policy": {"rules": [{"id": "second", "effect": "allow", "selectors": {"operation": "prompts/get"}}]}, "expected_revision": 99}).to_string();
         assert_eq!(
-            handle_update(&state, &conflict).status(),
+            handle_update(&state, &conflict, None).status(),
             StatusCode::CONFLICT
         );
         assert_eq!(
-            handle_activate_revision(&state, 1, r#"{"expected_revision":1}"#).status(),
+            handle_activate_revision(&state, 1, r#"{"expected_revision":1}"#, None).status(),
             StatusCode::OK
         );
         assert_eq!(state.revision_store().active_revision_id(), Some(2));
@@ -162,12 +167,12 @@ mod tests {
     fn invalid_candidate_is_rejected_without_replacing_active() {
         let state = ActionPolicyState::new();
         assert_eq!(
-            handle_update(&state, &request("valid")).status(),
+            handle_update(&state, &request("valid"), None).status(),
             StatusCode::OK
         );
         let invalid = serde_json::json!({"policy": {"rules": [{"id": "invalid", "effect": "deny", "selectors": {}}]}}).to_string();
         assert_eq!(
-            handle_update(&state, &invalid).status(),
+            handle_update(&state, &invalid, None).status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(state.revision_store().active_revision_id(), Some(1));

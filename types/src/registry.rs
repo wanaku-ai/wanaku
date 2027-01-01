@@ -298,6 +298,7 @@ pub struct NamespaceEntry {
     pub name: String,
     #[serde(default)]
     pub labels: HashMap<String, String>,
+    /// Deny MCP and A2A requests to this namespace without a verified identity.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

@@ -49,16 +49,7 @@ impl AuditFeature {
     }
 
     fn with_config(config: config::AuditConfig, deps: AuditDeps<'_>) -> Self {
-        let redactor = AuditRedactor::new(
-            AuditRedactionRules {
-                include_defaults: config.include_default_redaction_rules,
-                sensitive_fields: config.sensitive_fields.clone(),
-                credential_markers: config.credential_markers.clone(),
-                token_prefixes: config.token_prefixes.clone(),
-            },
-            config.sensitive_json_pointers.clone(),
-            config.payload_max_bytes,
-        );
+        let redactor = redactor(&config);
         let store = InMemoryAuditStore::configured(
             config.max_records,
             deps.persistence,
@@ -89,11 +80,30 @@ impl AuditFeature {
         audit_handle(&self.store)
     }
 
+    /// The redactor with the configured audit rules.
+    #[must_use]
+    pub fn redactor(&self) -> AuditRedactor {
+        redactor(&self.config)
+    }
+
     /// A handle to the store that the audit API reads.
     #[must_use]
     pub fn store(&self) -> InMemoryAuditStore {
         self.store.clone()
     }
+}
+
+fn redactor(config: &config::AuditConfig) -> AuditRedactor {
+    AuditRedactor::new(
+        AuditRedactionRules {
+            include_defaults: config.include_default_redaction_rules,
+            sensitive_fields: config.sensitive_fields.clone(),
+            credential_markers: config.credential_markers.clone(),
+            token_prefixes: config.token_prefixes.clone(),
+        },
+        config.sensitive_json_pointers.clone(),
+        config.payload_max_bytes,
+    )
 }
 
 /// Read the `audit` YAML section. Invalid YAML gives the default configuration.
@@ -225,6 +235,7 @@ mod tests {
             purpose: CredentialPurpose::Discovery,
             expiry_category: ExpiryCategory::NotCached,
             failure_reason: None,
+            actor: None,
         }
     }
 
